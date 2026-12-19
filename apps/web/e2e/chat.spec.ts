@@ -1372,7 +1372,7 @@ test("F09: Google Photos Picker automatically completes after transient failure 
       },
     });
   });
-  await page.route("**/api/loomy/connections/*/photos/sessions/*", async (route) => {
+  await page.route("**/api/loomy/connections/*/photos/sessions/**", async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith("/cancel")) {
       return route.fulfill({
