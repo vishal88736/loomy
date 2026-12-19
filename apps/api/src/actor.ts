@@ -13,7 +13,7 @@ import { hasAllowance, usageMeter, usageSnapshot, limitMessage, noPlanMessage, s
 import { classifyTurnError, runPiTurn, recoverUsage } from "./pi.js";
 import { configuredConnections, configuredGmailConnections, executeCapability, invokeAdapter, ProviderError } from "@loomy/providers";
 import { resolveOwnerConnection, stageBoundWrite } from "./tools.js";
-import { createWorkflow, decideWorkflowGate, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, missingAppsForNodes, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
+import { createWorkflow, decideWorkflowGate, draftAndEmitWorkflow, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, missingAppsForNodes, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
 import type { AppId, CapabilityId, WorkflowStatus, WorkflowVersion } from "@loomy/contracts";
 
 const configuredEngine = (): "fixture" | "sarvam" | "bedrock" =>
@@ -488,20 +488,21 @@ export const owner = actor({
         for (const event of c.state.events) {
           if (event.runId === run.id && event.type === "answer") answers.set(event.questionId, event.answer);
         }
-        const latestWf = listWorkflows(c.state, run.botId)?.at(-1);
-        const planned = engine === "fixture" && !answers.size && !run.imageIds?.length ? planWorkflowFromChat(run.prompt, latestWf) : undefined;
-        if (planned) {
-          const saved = planned.kind === "create"
-            ? createWorkflow(c.state, run.botId, planned.draft)
-            : updateWorkflow(c.state, run.botId, planned.workflowId, planned.expectedVersion, planned.draft);
-          if (saved) {
-            const hydrated = await hydrateConnections(saved, configuredConnections(), c.key[0]);
-            await c.saveState({ immediate: true });
-            emit(c.state, run.id, { type: "workflow", workflow: hydrated });
-            emit(c.state, run.id, { type: "text", text: planned.reply });
-            setStatus(c.state, run, "completed");
-            return;
-          }
+        const drafted = engine === "fixture" && !answers.size && !run.imageIds?.length
+          ? await draftAndEmitWorkflow({
+              state: c.state,
+              connections: configuredConnections(),
+              ownerId: c.key[0],
+              botId: run.botId,
+              runId: run.id,
+              prompt: run.prompt,
+              save: () => c.saveState({ immediate: true }),
+            })
+          : null;
+        if (drafted) {
+          emit(c.state, run.id, { type: "text", text: drafted.reply });
+          setStatus(c.state, run, "completed");
+          return;
         }
         const schedule = answers.size || run.imageIds?.length ? undefined : await scheduleCommand(c, run.botId, run.prompt) ?? (engine === "fixture" ? await demoSchedule(c, run.botId, run.prompt) : undefined);
         if (run.status !== "running") return;
@@ -577,17 +578,16 @@ export const owner = actor({
               list: async () => JSON.stringify((listWorkflows(c.state, run.botId) ?? []).map(item => ({ id: item.workflow.id, name: item.version.name, version: item.workflow.currentVersion, status: item.workflow.status }))),
               draft: async (requestText: string) => {
                 if (run.status !== "running") return "Run is no longer active.";
-                const latest = listWorkflows(c.state, run.botId)?.at(-1);
-                const plan = planWorkflowFromChat(requestText, latest);
-                if (!plan) return "Could not parse a workflow graph from that request. Include trigger time, timezone, reads, and destination.";
-                const saved = plan.kind === "create"
-                  ? createWorkflow(c.state, run.botId, plan.draft)
-                  : updateWorkflow(c.state, run.botId, plan.workflowId, plan.expectedVersion, plan.draft);
-                if (!saved) return "Workflow could not be saved.";
-                const hydrated = await hydrateConnections(saved, configuredConnections(), c.key[0]);
-                emit(c.state, run.id, { type: "workflow", workflow: hydrated });
-                await c.saveState({ immediate: true });
-                return plan.reply;
+                const drafted = await draftAndEmitWorkflow({
+                  state: c.state,
+                  connections: configuredConnections(),
+                  ownerId: c.key[0],
+                  botId: run.botId,
+                  runId: run.id,
+                  prompt: requestText,
+                  save: () => c.saveState({ immediate: true }),
+                });
+                return drafted?.reply ?? "Could not parse a workflow graph from that request. Include trigger time, timezone, reads, and destination.";
               },
             },
             mail: gmail && {

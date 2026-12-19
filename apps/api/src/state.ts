@@ -1,6 +1,6 @@
 import { newPushState, queuePush, type PushState } from "./push.js";
 import { randomUUID } from "node:crypto";
-import { messageParts, type ReplyTarget, type ReplyQuote } from "@loomy/contracts";
+import { messageParts, TERMINAL_RUN_STATUSES, type ReplyTarget, type ReplyQuote } from "@loomy/contracts";
 import type { Approval, QuestionAnswer, Bot, BotScreen, ChatCursor, ChatPage, Run, RunEvent, RunStatus, Schedule, ScheduleReceipt } from "../../../packages/contracts/src/index.js";
 
 export type UsageReceipt = { id: string; at: number; botId: string; input: number; output: number };
@@ -49,8 +49,7 @@ export const newOwnerState = (): OwnerState => ({
   usage: [], usagePending: {}, bots: [], runs: [], events: [], approvals: [], schedules: [], receipts: [], nextEventId: 1, botEngines: {}, baseByRun: {},
 });
 
-export const terminal = (status: RunStatus) =>
-  ["completed", "failed", "cancelled", "interrupted"].includes(status);
+export const terminal = (status: RunStatus) => TERMINAL_RUN_STATUSES.includes(status);
 
 type WithoutEnvelope<T> = T extends unknown ? Omit<T, "id" | "runId" | "at"> : never;
 type EventPayload = WithoutEnvelope<RunEvent>;

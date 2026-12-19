@@ -1,6 +1,7 @@
 /** Authenticated same-origin API, with bearer refresh from the browser session. */
 import { createBrowserClient } from "@supabase/ssr";
 import type { ClientAuth } from "./supabase/gate";
+import { TERMINAL_RUN_STATUSES } from "@loomy/contracts";
 import type { Run, RunEvent, RunStatus } from "./contracts";
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -73,7 +74,7 @@ export function mergeEvents(previous: RunEvent[], incoming: RunEvent[]): RunEven
   return [...byId.values()].sort((a, b) => a.id - b.id);
 }
 
-export const terminalRunStatuses = new Set<RunStatus>(["completed", "failed", "cancelled", "interrupted"]);
+export const terminalRunStatuses = new Set<RunStatus>(TERMINAL_RUN_STATUSES);
 
 export type StreamConnection = "connecting" | "connected" | "reconnecting" | "unavailable";
 

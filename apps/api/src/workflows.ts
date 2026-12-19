@@ -332,6 +332,30 @@ export function planWorkflowFromChat(
   return undefined;
 }
 
+/** Single draft/save/hydrate/emit path shared by fixture chat turns and model workflow tools. */
+export async function draftAndEmitWorkflow(params: {
+  state: OwnerState;
+  connections: ConnectionService | undefined;
+  ownerId: string;
+  botId: string;
+  runId: string;
+  prompt: string;
+  save(): Promise<void>;
+}): Promise<{ workflow: WorkflowSnapshot; reply: string } | null> {
+  const { state, connections, ownerId, botId, runId, prompt, save } = params;
+  const latest = listWorkflows(state, botId)?.at(-1);
+  const plan = planWorkflowFromChat(prompt, latest);
+  if (!plan) return null;
+  const saved = plan.kind === "create"
+    ? createWorkflow(state, botId, plan.draft)
+    : updateWorkflow(state, botId, plan.workflowId, plan.expectedVersion, plan.draft);
+  if (!saved) return null;
+  const hydrated = await hydrateConnections(saved, connections, ownerId);
+  emit(state, runId, { type: "workflow", workflow: hydrated });
+  await save();
+  return { workflow: hydrated, reply: plan.reply };
+}
+
 function summarizeUpstream(upstream: Record<string, unknown>): string {
   const parts: string[] = [];
   for (const [key, value] of Object.entries(upstream)) {
