@@ -9,7 +9,7 @@ Loomy is an open source Grok Bot / Muse alternative built on [Rivet](https://riv
 - Read streaming replies with Markdown, including links, lists, tables, and code.
 - Search the public web and get links to sources when Tavily is configured.
 - Ask a bot to schedule work in chat. Pause or resume it from the schedule panel.
-- Connect Gmail, read inbox previews, and approve drafts before they’re created.
+- Connect 15 supported apps (Gmail, Google Drive, Docs, Sheets, Slides, Calendar, Meet, Photos via Picker, Tasks, Contacts, Forms, Chat, Slack, GitHub, and Notion) when `LOOMY_TOOL_PROVIDER=composio` and `COMPOSIO_API_KEY` are configured on the server, or use demo adapters in fixture mode. All write actions require explicit approval in Loomy; see [Google service coverage](docs/google-service-coverage.md) for restrictions and excluded APIs (such as Google Keep).
 - Watch a browser session, take control, and view screenshots or replays.
 - Reopen chat to see updates from runs that kept going in the background.
 - Install Loomy as a web app and turn on private notifications per device.
@@ -52,9 +52,9 @@ To check end-to-end delivery locally, use `pnpm dev:fixture`, enable notificatio
 ## Tech stack
 
 - **Web** · Next.js, React, TypeScript, Tailwind CSS, and Streamdown
-- **Agent** · Rivet Actors, Pi Durable, and Sarvam GLM 5.3 Flash
-- **Sign-in and tools** · Supabase Auth, Playwright, AWS AgentCore Browser, and Composio Gmail
-- **Deployment** · Docker Compose, Caddy, and AWS
+- **Agent** · Rivet Actors, Pi Durable, Amazon Bedrock Nova Lite (or Sarvam GLM 5.3 Flash)
+- **Sign-in and tools** · AWS Cognito / DynamoDB (or local fixture / Supabase Auth), Playwright, AWS AgentCore Browser, and Composio multi-app adapters
+- **Deployment** · Docker Compose, Caddy, CloudFront HTTPS, and AWS
 
 ## What’s upcoming
 

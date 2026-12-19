@@ -86,9 +86,9 @@ function Features() {
       </button>
       <a className="apps-tile" href="#apps">
         <ArrowDownRight/>
-        <strong>Connected apps</strong><span>Let your bot check Gmail and draft replies for you.</span>
+        <strong>Connected apps</strong><span>Connect Gmail, Google Workspace, Slack, GitHub, and Notion with approval-gated writes.</span>
         <div className="icon-fan" aria-hidden>
-          {(["gmail","slack","notion","linear"] as const).map(id => <span key={id}><AppIcon id={id}/></span>)}
+          {(["gmail","googlecalendar","googledrive","slack"] as const).map(id => <span key={id}><AppIcon id={id}/></span>)}
         </div>
       </a>
       <button className="routine-tile" aria-pressed={late} onClick={() => setLate(!late)}>
@@ -140,7 +140,7 @@ function AppStories() {
   return <section className="app-stories" id="apps" aria-label="App examples">
     <div className="app-intro">
       <h2>Put your apps<br/>to work</h2>
-      <p>Pick an app to try a sample task. See how your bot turns a Slack thread into a Linear issue or adds receipts to a spreadsheet.</p>
+      <p>Pick an app to try a sample task. Live integrations cover Gmail, Google Drive/Docs/Sheets/Slides/Calendar/Meet/Photos/Tasks/Contacts/Forms/Chat, Slack, GitHub, and Notion when configured on the server; Linear and Figma examples below are sample previews.</p>
       <div className="app-shelf" role="group" aria-label="Pick an app">
         {appIds.map(id => <button key={id} aria-pressed={active === id} aria-label={apps[id]} title={apps[id]}
           onClick={() => { setActive(id); finish(false); }}>
@@ -154,7 +154,7 @@ function AppStories() {
       <p key={example.reply}>{example.reply}</p>
       {done && <p><Check size={18}/>{example.done}</p>}
       <button onClick={() => finish(!done)}>{done ? <><RotateCcw size={16}/> Replay example</> : example.action}</button>
-      <small>Interactive example · No accounts connected</small>
+      <small>Sample example · No accounts connected{(active === "linear" || active === "figma" || example.partner === "linear" || example.partner === "figma") ? " · Preview only" : ""}</small>
     </div>
   </section>;
 }
