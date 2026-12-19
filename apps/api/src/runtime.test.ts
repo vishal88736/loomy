@@ -740,6 +740,11 @@ test("F01: chat edit invalidates pending approval across both chat and workflow 
   const approvalEv = (await alice.events(bot.id, wfRun1Host.id, 0))?.events.find((e) => e.type === "approval");
   if (approvalEv?.type !== "approval" || !snap1?.latestRun) throw new Error("Missing approval or workflow run");
 
+  // Queue a follow-up before editing, and let the pump observe the waiting run.
+  const queuedFollowUp = await parsed<Run>(await request(`${path}/runs`, "POST", { prompt: "Queued follow-up" }));
+  await wait(150);
+  expect((await alice.events(bot.id, queuedFollowUp.id, 0))?.run.status).toBe("queued");
+
   // Edit via PATCH (chat edit would wait behind the active waiting run on the same bot).
   await parsed(await request(`${path}/workflows/${wfId}`, "PATCH", {
     expectedVersion: 1,
@@ -755,6 +760,7 @@ test("F01: chat edit invalidates pending approval across both chat and workflow 
   expect((await request(`${path}/workflows/${wfId}/runs/${snap1.latestRun.id}/approvals/${approvalEv.approval.id}`, "POST", { approved: true })).status).toBe(404);
   expect((await alice.events(bot.id, wfRun1Host.id, 0))?.run.status).toBe("interrupted");
 
+  await expect.poll(async () => (await alice.events(bot.id, queuedFollowUp.id, 0))?.run.status, { timeout: 5000 }).toBe("completed");
   // Bot queue is released so a chat follow-up edit succeeds immediately.
   const chatEdit = await parsed<Run>(await request(`${path}/runs`, "POST", { prompt: "replace Slack with a Notion page demo-page-9" }));
   const chatEv = await events(await request(`${path}/runs/${chatEdit.id}/events`));

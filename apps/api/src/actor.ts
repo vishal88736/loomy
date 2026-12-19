@@ -70,7 +70,6 @@ export const owner = actor({
       bot.avatar.material ??= "flat";
       c.state.botEngines[bot.id] ??= c.state.runs.some(run=>run.botId===bot.id) ? "fixture" : configuredEngine();
     }
-    let reconciled = false;
     for (const run of c.state.runs) {
       if (run.status !== "running" && run.status !== "waiting") continue;
       const wfTrigger = c.state.workflowTriggers?.[run.id];
@@ -79,7 +78,6 @@ export const owner = actor({
         const uncertain = wfRun?.steps.some(step => step.status === "uncertain") ?? false;
         // Preserve genuine unanswered approvals; only reconcile waiting runs whose write became uncertain or mid-dispatch.
         if (run.status === "waiting" && !uncertain && wfRun?.status !== "running") continue;
-        reconciled = true;
         if (uncertain || wfRun?.status === "interrupted") {
           const message = "Workflow paused for reconciliation because a write outcome is uncertain. Verify the destination before retrying.";
           if (wfRun) {
@@ -114,7 +112,6 @@ export const owner = actor({
         continue;
       }
       if (run.status !== "running") continue;
-      reconciled = true;
       const replayable = (c.state.botEngines[run.botId] === "sarvam" || c.state.botEngines[run.botId] === "bedrock") &&
         c.state.botEngines[run.botId] === configuredEngine() && !run.prompt.startsWith("/schedule ");
       const status = replayable ? "queued" : "interrupted";
@@ -393,6 +390,8 @@ export const owner = actor({
         const hydrated = await hydrateConnections(snap, configuredConnections(), c.key[0]);
         await syncWorkflowSchedule(c, hydrated);
         await c.saveState({ immediate: true });
+        // Editing can invalidate a waiting approval and release an already queued turn.
+        if (c.state.runs.some((run) => run.status === "queued")) await c.schedule.after(10, "pump");
         return { ok: true as const, value: hydrated };
       } catch (error) {
         if (error instanceof WorkflowConflictError) return { ok: false as const, status: error.status, error: error.message };

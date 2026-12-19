@@ -638,7 +638,7 @@ export async function executeWorkflowRun(params: {
     botId,
     runId,
     save,
-    deadline: Date.now() + maxRuntimeMs,
+    deadline: resolveRunDeadline(wfRun, maxRuntimeMs),
   });
 }
 

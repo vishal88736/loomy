@@ -878,7 +878,8 @@ describe("F02 persisted checkpoint recovery and reconciliation", () => {
       let writeCalls = 0;
       let statusHook: (() => void) | undefined;
       let loseResponse = false;
-      const connections = new ConnectionService(new FixtureStore(dir), {
+      const store = new FixtureStore(dir);
+      const connections = new ConnectionService(store, {
         startConnection: async () => ({ providerAccountId: "acct-s", connectLink: "https://connect.composio.dev/link/s" }),
         status: async () => {
           statusHook?.();
@@ -908,6 +909,20 @@ describe("F02 persisted checkpoint recovery and reconciliation", () => {
           { id: "e2", from: "g", fromOutput: "approved", to: "s", toInput: "content" },
         ],
       };
+
+      // The initial checkpoint consumes the original budget too.
+      const initialState = newOwnerState();
+      initialState.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const initialWf = createWorkflow(initialState, "b1", graph)!;
+      initialState.runs.push({ id: "r-initial", botId: "b1", prompt: "run", status: "running", createdAt: new Date(now).toISOString() });
+      const expiredInitial = await executeWorkflowRun({
+        state: initialState, connections, ownerId: "alice", botId: "b1",
+        runId: "r-initial", workflowId: initialWf.workflow.id,
+        occurrenceId: "occ-initial", maxRuntimeMs: 70, save: async () => { now += 100; },
+      });
+      expect(expiredInitial.status).toBe("failed");
+      expect(expiredInitial.steps[0].status).toBe("failed");
+      expect(initialState.approvals).toHaveLength(0);
 
       // 1. Recovery must honor original deadline (not grant a fresh 60s budget).
       const recState = newOwnerState();
@@ -995,6 +1010,35 @@ describe("F02 persisted checkpoint recovery and reconciliation", () => {
       });
       expect(writeCalls).toBe(0);
       expect(expSave?.workflowRun.status).toBe("failed");
+
+      // Expiry during the provider's durable uncertainty write must also prevent dispatch.
+      const persistedState = newOwnerState();
+      persistedState.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const persistedWf = createWorkflow(persistedState, "b1", graph)!;
+      persistedState.runs.push({ id: "r-persist", botId: "b1", prompt: "run", status: "running", createdAt: new Date(now).toISOString() });
+      const persistedRun = await executeWorkflowRun({
+        state: persistedState, connections, ownerId: "alice", botId: "b1",
+        runId: "r-persist", workflowId: persistedWf.workflow.id,
+        occurrenceId: "occ-persist", maxRuntimeMs: 70, save: async () => {},
+      });
+      const uncertaintyWrite = store.write.bind(store);
+      store.write = async (namespace, id, data) => {
+        await uncertaintyWrite(namespace, id, data);
+        if (JSON.stringify(data).includes('"status":"uncertain"')) now += 100;
+      };
+      try {
+        const expired = await decideWorkflowGate({
+          state: persistedState, connections, ownerId: "alice", botId: "b1",
+          workflowId: persistedWf.workflow.id, workflowRunId: persistedRun.id,
+          approvalId: persistedRun.steps.find((step) => step.nodeId === "g")!.approvalId!,
+          approved: true, save: async () => {},
+        });
+        expect(writeCalls).toBe(0);
+        expect(expired?.workflowRun.status).toBe("failed");
+        expect(persistedState.runs[0].status).toBe("failed");
+      } finally {
+        store.write = uncertaintyWrite;
+      }
 
       // 5. Timely approval executes once; post-dispatch lost response stays uncertain/interrupted.
       const st5 = newOwnerState();

@@ -474,6 +474,12 @@ export class ConnectionService {
         if (executor) {
           approval.status = "uncertain";
           await this.write(ownerId, record);
+          // Persistence can outlast the workflow deadline or race with a version edit.
+          if (beforeDispatch?.()) {
+            approval.status = "stale";
+            await this.write(ownerId, record);
+            return { ...approval };
+          }
           try { await executor(pending, account); }
           catch { return { ...approval }; }
         } else if (this.broker && account.providerAccountId && pending.draft) {

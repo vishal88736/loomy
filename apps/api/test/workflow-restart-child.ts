@@ -22,7 +22,7 @@ function bump(key: keyof Counters): Counters {
 
 const origRespond = ConnectionService.prototype.respondApproval;
 ConnectionService.prototype.respondApproval = async function (
-  ownerId, approvalId, decision, runId, executor, expected,
+  ownerId, approvalId, decision, runId, executor, expected, beforeDispatch,
 ) {
   return origRespond.call(
     this,
@@ -42,6 +42,7 @@ ConnectionService.prototype.respondApproval = async function (
         }
       : undefined,
     expected,
+    beforeDispatch,
   );
 };
 
