@@ -32,6 +32,8 @@ export type StoredPending = {
 };
 
 export type StoredAccount = {
+  /** Synthetic Notion paragraphs persisted with the approval on this fixture account. */
+  notionBlocks?: { pageId: string; text: string }[];
   connection: Connection;
   providerAccountId?: string;
   attemptExpiresAt?: number;

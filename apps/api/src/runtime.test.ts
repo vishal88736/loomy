@@ -726,6 +726,17 @@ test("F08: run endpoint pins the requested version and rejects nonexistent versi
     expect(wfEvent.workflow.version.version).toBe(1);
     expect(wfEvent.workflow.latestRun?.version).toBe(1);
   }
+
+  // A pinned version still requires current authorization for every app.
+  const calendars = await parsed<{ id: string; status: string }[]>(await request("connections?app=google-calendar"));
+  for (const account of calendars.filter(item => item.status === "connected")) {
+    await parsed(await request(`connections/${account.id}/revoke`, "POST"));
+  }
+  const revoked = await parsed<Run>(await request(runPath, "POST", { version: 1 }));
+  const journal = await events(await request(`${path}/runs/${revoked.id}/events`));
+  expect(journal.at(-1)).toMatchObject({ type: "status", status: "failed" });
+  expect(journal).toContainEqual(expect.objectContaining({ type: "error", message: expect.stringMatching(/connect google-calendar/i) }));
+  expect(journal.some(event => event.type === "approval")).toBe(false);
 });
 
 test("F01: chat edit invalidates pending approval across both chat and workflow approval routes", async () => {
@@ -779,6 +790,18 @@ test("F01: chat edit invalidates pending approval across both chat and workflow 
   const ev2 = (await alice.events(bot.id, queuedFollowUp2.id, 0))?.events.find((e) => e.type === "status" && e.status === "completed");
   expect(ev1 && ev2 && ev1.id < ev2.id).toBe(true);
 
+  // A denied write must leave the synthetic destination empty.
+  const reader = new ConnectionService(new FixtureStore(storage));
+  const denied = await parsed<Run>(await request(`${path}/workflows/${wfId}/run`, "POST", { version: 2 }));
+  await expect.poll(async () => (await alice.events(bot.id, denied.id, 0))?.run.status).toBe("waiting");
+  const pending = (await alice.events(bot.id, denied.id, 0))?.events.find(e => e.type === "approval");
+  if (pending?.type !== "approval") throw new Error("Missing denial gate");
+  await parsed(await request(`${path}/runs/${denied.id}/approvals/${pending.approval.id}`, "POST", { approved: false }));
+  const deniedGate = (await alice.getWorkflow(bot.id, wfId, 2))?.latestRun?.steps.find(step => step.nodeId === "approval");
+  if (!deniedGate?.connectionId) throw new Error("Missing denied connection");
+  const untouched = await reader.requireAccount("fixture-alice", deniedGate.connectionId);
+  expect(untouched.notionBlocks ?? []).toEqual([]);
+
   // Running and concurrently double-approving v2 succeeds cleanly against Notion demo-page-9 once.
   const wfRun2Host = await parsed<Run>(await request(`${path}/workflows/${wfId}/run`, "POST", { version: 2 }));
   await expect.poll(async () => (await alice.events(bot.id, wfRun2Host.id, 0))?.run.status, { timeout: 5000 }).toBe("waiting");
@@ -797,7 +820,6 @@ test("F01: chat edit invalidates pending approval across both chat and workflow 
   const finished = await alice.getWorkflow(bot.id, wfId, 2);
   const gate = finished?.latestRun?.steps.find(step => step.nodeId === "approval");
   if (!gate?.connectionId) throw new Error("Missing Notion connection");
-  const reader = new ConnectionService(new FixtureStore(storage));
   const destination = await reader.requireAccount("fixture-alice", gate.connectionId);
   expect(gate.input).toMatchObject({ pageId: "demo-page-9", text: expect.stringContaining("Product roadmap sync") });
   expect(destination.notionBlocks).toEqual([gate.input]);

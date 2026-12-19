@@ -450,7 +450,12 @@ export async function invokeAdapter(
     case "notion.blocks.append": {
       const pageId = assertMatch(args.pageId, ID_RE, "pageId");
       const text = asText(args.text, "Notion content", 2000);
-      if (!isLive) return { pageId, appended: 1, demo: true };
+      if (!isLive) {
+        if (broker) throw new ProviderError(409, "Reconnect Notion before appending content");
+        // The approval transaction persists the account and decision together.
+        (account.notionBlocks ??= []).push({ pageId, text });
+        return { pageId, appended: 1, demo: true };
+      }
       const res = await proxy<{ results?: { id?: string }[] }>(
         "notion",
         `https://api.notion.com/v1/blocks/${encodeURIComponent(pageId)}/children`,
