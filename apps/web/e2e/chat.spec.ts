@@ -1157,3 +1157,50 @@ test("refresh mid-answer, queued approval, cancel, quota error and cross-owner e
   expect((await request.get(`http://127.0.0.1:3001/api/loomy/bots/${botId}/runs/${firstRunId}/events`, { headers: { Authorization: "Bearer fixture-bob" } })).status()).toBe(404);
   expect((await request.get(`http://127.0.0.1:3001/api/loomy/bots/${botId}/runs/${firstRunId}/events?format=json`, { headers: { Authorization: "Bearer fixture-bob" } })).status()).toBe(404);
 });
+
+test("multi-app catalog search, two simultaneous accounts, revoke and disabled reasons on desktop and mobile", async ({ page }) => {
+  await signIn(page);
+  await createBot(page, "Apps bot");
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "Connect apps" });
+  const search = panel.getByRole("searchbox", { name: "Search apps" });
+  await expect(search).toBeVisible();
+  const initialText = await panel.getByText(/\d+ connected/).textContent();
+  const initialCount = Number(/\d+/.exec(initialText ?? "")?.[0] ?? 0);
+
+  await search.fill("Slack");
+  await panel.getByRole("button", { name: "Connect Slack" }).click();
+  await expect(panel.getByText("Slack · connected", { exact: true })).toBeVisible();
+
+  await search.fill("Notion");
+  await panel.getByRole("button", { name: "Connect Notion" }).click();
+  await expect(panel.getByText("Notion · connected", { exact: true })).toBeVisible();
+  await expect(panel.getByText(`${initialCount + 2} connected`)).toBeVisible();
+
+  // Check mobile viewport shows both connected rows and allows disconnect/reconnect.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await search.fill("");
+  await expect(panel.getByText("Slack · connected", { exact: true })).toBeVisible();
+  await panel.locator('[data-app-id="slack"]').getByRole("button", { name: "Disconnect" }).click();
+  await expect(panel.getByText("Slack · revoked", { exact: true })).toBeVisible();
+  await expect(panel.locator('[data-app-id="slack"]').getByRole("button", { name: "Connect Slack" })).toHaveText("Reconnect");
+  await panel.getByRole("button", { name: "Close connections" }).click();
+
+  // Verify disabled reason is displayed when provider credentials are missing.
+  await page.route("**/api/loomy/catalog", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify([{
+        id: "gmail", displayName: "Gmail", toolkitSlug: "gmail",
+        description: "Read inbox previews.", icon: "gmail", requiredScopes: [], capabilities: [],
+        enabled: false, disabledReason: "Connected apps are not configured yet. Add COMPOSIO_API_KEY on the server.",
+        connections: [],
+      }]),
+    });
+  });
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await expect(panel.getByText(/COMPOSIO_API_KEY/)).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Connect Gmail" })).toHaveCount(0);
+});

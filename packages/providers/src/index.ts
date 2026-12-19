@@ -1,4 +1,6 @@
 import { join } from "node:path";
+import type { AppId, CatalogEntry } from "@loomy/contracts";
+import { FIXTURE_INBOX_APP, REAL_APPS, isAppId } from "@loomy/contracts/apps";
 import { visualRecordingEvents } from "./agentcore-recording.js";
 import { createAgentCoreBrowser } from "./agentcore-browser.js";
 import { BrowserService } from "./browser.js";
@@ -27,14 +29,52 @@ async function body(req: Request): Promise<Record<string, unknown>> {
   }
 }
 
+async function optionalBody(req: Request): Promise<Record<string, unknown>> {
+  const text = await req.text();
+  if (!text.trim()) return {};
+  try {
+    const data: unknown = JSON.parse(text);
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
+    return data as Record<string, unknown>;
+  } catch {
+    throw new ProviderError(400, "Invalid request body");
+  }
+}
+
+function unconfiguredMessage(appId?: AppId) {
+  const label = appId ? REAL_APPS.find((item) => item.id === appId)?.displayName : undefined;
+  return `Connected apps are not configured yet. Add COMPOSIO_API_KEY on the server to enable ${label ?? "external app connections"}.`;
+}
+
 /** The API must verify the owner and resolve/authorize the run before routing a start. */
+export function createHandlerOptions(toolProvider?: string) {
+  return toolProvider ?? process.env.LOOMY_TOOL_PROVIDER ?? "fixture";
+}
+
 export function createProviderRouter(options: {dataDir?: string; browserProvider?: string; toolProvider?: string} = {}) {
   const store = new FixtureStore(options.dataDir ?? process.env.LOOMY_PROVIDER_DATA_DIR ?? join(process.cwd(), ".rivet", "provider-data"));
   const browserProvider = options.browserProvider ?? process.env.LOOMY_BROWSER_PROVIDER ?? "local";
-  const toolProvider = options.toolProvider ?? process.env.LOOMY_TOOL_PROVIDER ?? "fixture";
+  const toolProvider = createHandlerOptions(options.toolProvider);
   const browser = browserProvider === "agentcore" ? createAgentCoreBrowser(store) : new BrowserService(store);
   const connections = toolProvider === "fixture" ? new ConnectionService(store) :
     toolProvider === "composio" ? configuredGmailConnections() : undefined;
+
+  async function catalog(ownerId: string): Promise<CatalogEntry[]> {
+    const list = connections ? await connections.list(ownerId) : [];
+    const byApp = new Map<AppId, typeof list>();
+    for (const item of list) {
+      const bucket = byApp.get(item.app) ?? [];
+      bucket.push(item);
+      byApp.set(item.app, bucket);
+    }
+    const defs = toolProvider === "fixture" ? [FIXTURE_INBOX_APP, ...REAL_APPS] : REAL_APPS;
+    return defs.map((def) => ({
+      ...def,
+      enabled: Boolean(connections),
+      ...(!connections ? { disabledReason: unconfiguredMessage(def.id) } : {}),
+      connections: byApp.get(def.id) ?? [],
+    }));
+  }
 
   async function handle(ownerId: string, req: Request, context?: { runId: string }): Promise<Response | null> {
     const parts = new URL(req.url).pathname.split("/").filter(Boolean);
@@ -81,13 +121,32 @@ export function createProviderRouter(options: {dataDir?: string; browserProvider
         }
         return media(artifact.bytes, artifact.artifact.contentType, artifact.download);
       }
+      if (resource === "catalog" && parts.length === 3 && req.method === "GET") {
+        return json(await catalog(ownerId));
+      }
       if (resource === "connections" && parts.length <= 5) {
         if (!connections) {
           if (toolProvider === "none" && !id && req.method === "GET") return json([]);
-          return json({ error: "Connected apps are not configured yet. Add Google Gmail OAuth or Composio credentials to enable Gmail." }, 503);
+          if (id === "connect" && !action && req.method === "POST") {
+            const payload = await optionalBody(req);
+            if (payload.app !== undefined && !isAppId(payload.app)) throw new ProviderError(400, "Unknown app");
+            return json({ error: unconfiguredMessage(payload.app as AppId | undefined) }, 503);
+          }
+          return json({ error: unconfiguredMessage() }, 503);
         }
-        if (!id && req.method === "GET") return json(await connections.list(ownerId));
-        if (id === "connect" && !action && req.method === "POST") return json(await connections.connect(ownerId), 201);
+        if (!id && req.method === "GET") {
+          const appParam = new URL(req.url).searchParams.get("app");
+          if (appParam !== null && !isAppId(appParam)) throw new ProviderError(400, "Unknown app");
+          return json(await connections.list(ownerId, appParam ?? undefined));
+        }
+        if (id === "connect" && !action && req.method === "POST") {
+          const payload = await optionalBody(req);
+          if (payload.app !== undefined && !isAppId(payload.app)) throw new ProviderError(400, "Unknown app");
+          return json(await connections.connect(ownerId, payload.app as AppId | undefined), 201);
+        }
+        if (id && id !== "approvals" && !action && req.method === "GET") {
+          return json(await connections.get(ownerId, id));
+        }
         if (id && action === "read" && req.method === "GET") return json(await connections.read(ownerId, id));
         if (id && action === "revoke" && req.method === "POST") return json(await connections.revoke(ownerId, id));
         if (id === "approvals" && action && req.method === "POST") {

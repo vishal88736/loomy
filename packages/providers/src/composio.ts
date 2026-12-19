@@ -1,4 +1,5 @@
-import { APP_BY_ID, type AppId, type ConnectionState } from "@loomy/contracts";
+import type { AppId, ConnectionState } from "@loomy/contracts";
+import { APP_BY_ID } from "@loomy/contracts/apps";
 import type { AccountBroker } from "./connections.js";
 import { ProviderError } from "./store.js";
 

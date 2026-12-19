@@ -106,14 +106,13 @@ export async function followRunEvents(options: FollowOptions): Promise<void> {
   let terminal = false;
 
   const sleep = (ms: number) => new Promise<void>((resolve) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (signal.aborted) { resolve(); return; }
     const finish = () => {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
       signal.removeEventListener("abort", finish);
       resolve();
     };
-    if (signal.aborted) { resolve(); return; }
-    timer = setTimeout(finish, ms);
+    const timer = setTimeout(finish, ms);
     signal.addEventListener("abort", finish, { once: true });
   });
 

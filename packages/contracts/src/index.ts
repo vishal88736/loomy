@@ -1,7 +1,18 @@
 /** Shared web/API payloads for the Loomy pilot. */
 import type { BotAvatar } from "./avatar.js";
 import type { ApprovalDecisionStatus } from "./apps.js";
-export * from "./apps.js";
+export type {
+  AppId,
+  CapabilityId,
+  ConnectionState,
+  ApprovalDecisionStatus,
+  CapabilityDefinition,
+  AppDefinition,
+  Connection,
+  DraftApproval,
+  ActionApproval,
+  CatalogEntry,
+} from "./apps.js";
 
 export type Bot = { id: string; name: string; instructions: string; createdAt: string; avatar?: BotAvatar };
 export type RunStatus = "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled" | "interrupted";

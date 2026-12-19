@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { APP_BY_ID, type ActionApproval, type AppId, type CapabilityId, type Connection, type ConnectionState, type DraftApproval, isAppId } from "@loomy/contracts";
+import type { ActionApproval, AppId, CapabilityId, Connection, ConnectionState, DraftApproval } from "@loomy/contracts";
+import { APP_BY_ID, isAppId } from "@loomy/contracts/apps";
 import { ComposioGmail } from "./composio.js";
 import { FixtureStore, ProviderError } from "./store.js";
 

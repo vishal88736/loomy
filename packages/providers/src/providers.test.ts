@@ -189,3 +189,42 @@ test("C1: legacy migration is idempotent and supports multi-app, multi-owner, co
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("C3: catalog and connection routes preserve bodyless connect, reject unknown apps and explain missing keys", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-c3-"));
+  const unconfigured = createProviderRouter({ dataDir: dir, browserProvider: "local", toolProvider: "none" });
+  const configured = createProviderRouter({ dataDir: dir, browserProvider: "local", toolProvider: "fixture" });
+  try {
+    const disabledCatalog = await unconfigured.handle("alice", new Request("http://localhost/api/loomy/catalog"));
+    assert.equal(disabledCatalog?.status, 200);
+    const disabledItems = await disabledCatalog!.json() as { id: string; enabled: boolean; disabledReason?: string }[];
+    assert.equal(disabledItems.length, 15);
+    assert.ok(disabledItems.every((item) => !item.enabled && /COMPOSIO_API_KEY/.test(item.disabledReason ?? "")));
+    assert.deepEqual(await (await unconfigured.handle("alice", new Request("http://localhost/api/loomy/connections")))!.json(), []);
+    assert.equal((await unconfigured.handle("alice", new Request("http://localhost/api/loomy/connections/connect", { method: "POST" })))?.status, 503);
+    assert.equal((await unconfigured.handle("alice", new Request("http://localhost/api/loomy/connections/connect", {
+      method: "POST", body: JSON.stringify({ app: "bad-app" }),
+    })))?.status, 400);
+
+    // Bodyless connect preserves legacy fixture-inbox identity.
+    const bodyless = await configured.handle("alice", new Request("http://localhost/api/loomy/connections/connect", { method: "POST" }));
+    assert.equal(bodyless?.status, 201);
+    assert.equal((await bodyless!.json() as { app: string }).app, "fixture-inbox");
+
+    // Multi-app connect + status + list filter + revoke.
+    const slack = await (await configured.handle("alice", new Request("http://localhost/api/loomy/connections/connect", {
+      method: "POST", body: JSON.stringify({ app: "slack" }),
+    })))!.json() as { id: string; app: string; status: string };
+    assert.equal(slack.app, "slack");
+    assert.equal(slack.status, "connected");
+    assert.equal((await configured.handle("alice", new Request("http://localhost/api/loomy/connections?app=bad")))?.status, 400);
+    assert.equal((await (await configured.handle("alice", new Request("http://localhost/api/loomy/connections?app=slack")))!.json() as unknown[]).length, 1);
+    assert.equal((await configured.handle("bob", new Request(`http://localhost/api/loomy/connections/${slack.id}`)))?.status, 404);
+    const revoked = await (await configured.handle("alice", new Request(`http://localhost/api/loomy/connections/${slack.id}/revoke`, { method: "POST" })))!.json() as { status: string };
+    assert.equal(revoked.status, "revoked");
+  } finally {
+    await unconfigured.close();
+    await configured.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
