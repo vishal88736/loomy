@@ -546,7 +546,29 @@ async function advanceWorkflowSteps(params: {
         break;
       }
       try {
-        const result = await executeCapability(connections, ownerId, node.app, node.capability, { ...node.config });
+        // Bounded retry for safe read-only steps on transient 429/503 responses.
+        let result: unknown;
+        let lastErr: unknown;
+        for (let retry = 0; retry < 2; retry++) {
+          if (Date.now() > deadline) throw new ProviderError(408, "Workflow runtime limit exceeded.");
+          try {
+            result = await executeCapability(connections, ownerId, node.app, node.capability, { ...node.config });
+            lastErr = undefined;
+            break;
+          } catch (err) {
+            lastErr = err;
+            const retryable = err instanceof ProviderError && (err.status === 429 || err.status === 503);
+            if (!retryable || retry === 1) break;
+          }
+        }
+        if (lastErr !== undefined) throw lastErr;
+        if (state.runs.find((r) => r.id === runId)?.status === "cancelled") {
+          step.status = "skipped";
+          wfRun.status = "cancelled";
+          wfRun.finishedAt = new Date().toISOString();
+          await save();
+          break;
+        }
         step.output = result;
         step.status = "completed";
         step.finishedAt = new Date().toISOString();
@@ -597,8 +619,55 @@ export async function executeWorkflowRun(params: {
   if (!check.ok) throw new WorkflowConflictError(400, check.errors.join(" "));
 
   // Reuse an existing run for the exact same occurrenceId to prevent duplicate execution.
+  // Resume only safe in-progress checkpoints; never replay terminal, waiting, or uncertain writes.
   const existing = state.workflowRuns!.find((r) => r.workflowId === workflowId && r.version === version.version && r.occurrenceId === occurrenceId);
-  if (existing) return existing;
+  if (existing) {
+    if (existing.status !== "running") return existing;
+    if (existing.steps.some((step) => step.status === "uncertain")) {
+      existing.status = "interrupted";
+      const hostRun = state.runs.find((r) => r.id === existing.runId);
+      if (hostRun) {
+        emit(state, hostRun.id, { type: "error", code: "interrupted", message: "Workflow paused for reconciliation because a write outcome is uncertain." });
+        setStatus(state, hostRun, "interrupted");
+      }
+      await save();
+      return existing;
+    }
+    for (const step of existing.steps) {
+      if (step.status !== "running") continue;
+      const node = version.nodes.find((n) => n.id === step.nodeId);
+      const isWrite = Boolean(node?.capability && CAPABILITY_BY_ID.get(node.capability)?.requiresApproval);
+      if (isWrite) {
+        step.status = "uncertain";
+        existing.status = "interrupted";
+        await save();
+        return existing;
+      }
+      if (step.attempt >= 3) {
+        step.status = "failed";
+        step.error = "Step exceeded retry limit during recovery.";
+        existing.status = "failed";
+        markDependentsSkipped(existing.steps, version.edges, step.nodeId);
+        await save();
+        return existing;
+      }
+      step.status = "pending";
+    }
+    await save();
+    return advanceWorkflowSteps({
+      state,
+      workflow,
+      version,
+      wfRun: existing,
+      order: check.order,
+      connections,
+      ownerId,
+      botId,
+      runId: existing.runId,
+      save,
+      deadline: Date.now() + maxRuntimeMs,
+    });
+  }
 
   const wfRun: WorkflowRun = {
     id: randomUUID(),

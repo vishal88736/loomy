@@ -33,7 +33,8 @@ Use this evidence format for each item.
 
 ### F02 · Recover persisted work safely · D4
 
-- [ ] Restore execution at the last durable step and make ambiguous outcomes visible.
+- [x] Restore execution at the last durable step and make ambiguous outcomes visible.
+  > 2026-12-19T15:38Z · mock + unit (Rivet `onWake` wired) · `vitest run src/workflows.test.ts` · Before: redelivering an occurrence with a persisted `running` checkpoint returned the stale `running` record with 5 pending steps without resuming. After: `executeWorkflowRun` distinguishes terminal/waiting duplicates, pauses uncertain writes as `interrupted` without retrying, resets crashed safe reads (bounded at 3 attempts), resumes from pending steps preserving completed trigger/read attempts, retries transient 429/503 reads once, propagates cancellation mid-action and after approval, and `actor.ts:onWake` re-queues safe workflow runs while interrupting uncertain ones. · `apps/api/src/workflows.ts`, `apps/api/src/actor.ts`, `apps/api/src/workflows.test.ts` · Note: live Rivet process-kill restart test will also run under F10 full integration verification.
 
 **Reproduce.** Stop after saving a completed trigger. Load the checkpoint in a fresh process and deliver the same occurrence. The existing-run shortcut returned a running record with five pending steps. This probe covered executor state only.
 

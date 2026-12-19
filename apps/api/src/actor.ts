@@ -72,6 +72,16 @@ export const owner = actor({
     }
     for (const run of c.state.runs) {
       if (run.status !== "running") continue;
+      const wfTrigger = c.state.workflowTriggers?.[run.id];
+      if (wfTrigger) {
+        const wfRun = c.state.workflowRuns?.find(item => item.runId === run.id);
+        const uncertain = wfRun?.steps.some(step => step.status === "uncertain");
+        const status = uncertain ? "interrupted" : "queued";
+        if (uncertain && wfRun) wfRun.status = "interrupted";
+        setStatus(c.state, run, status);
+        c.log.info({msg:"Workflow run recovered after Actor wake",runId:run.id,status});
+        continue;
+      }
       const replayable = (c.state.botEngines[run.botId] === "sarvam" || c.state.botEngines[run.botId] === "bedrock") &&
         c.state.botEngines[run.botId] === configuredEngine() && !run.prompt.startsWith("/schedule ");
       const status = replayable ? "queued" : "interrupted";

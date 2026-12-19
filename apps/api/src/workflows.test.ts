@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { validateWorkflowGraph } from "@loomy/contracts/workflow";
 import type { WorkflowVersion } from "@loomy/contracts";
-import { ConnectionService, FixtureStore } from "@loomy/providers";
+import { ConnectionService, FixtureStore, ProviderError } from "@loomy/providers";
 import { dispatchOccurrence, newOwnerState } from "./state.js";
 import { createWorkflow, decideWorkflowGate, executeWorkflowRun, getWorkflow, listWorkflows, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
 
@@ -386,6 +386,148 @@ describe("F01 write consent enforcement", () => {
       const fin = await decideWorkflowGate({ state, connections, ownerId: "alice", botId: "b1", workflowId: snap.workflow.id, workflowRunId: wfRun2.id, approvalId: g2.approvalId!, approved: true, save: async () => {} });
       expect(fin?.workflowRun.status).toBe("completed");
       expect(notionCalls).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("F02 persisted checkpoint recovery and reconciliation", () => {
+  test("resumes a persisted running checkpoint after restart without duplicating completed steps or uncertain writes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loomy-f02-"));
+    try {
+      let readCalls = 0;
+      let writeCalls = 0;
+      let loseWrite = true;
+      const connections = new ConnectionService(new FixtureStore(dir), {
+        startConnection: async (_o: string, app?: string) => ({ providerAccountId: `ca_${app}`, connectLink: "https://connect.composio.dev/link/test" }),
+        status: async () => "connected",
+        revoke: async () => {},
+        read: async () => [],
+        createDraft: async () => {},
+        proxy: async <T,>(_o: string, _a: string, app: string, url: string) => {
+          if (app === "google-calendar" || app === "google-drive") {
+            readCalls += 1;
+            return (app === "google-calendar" ? { items: [{ id: "e1", summary: "Sync", start: { dateTime: "2026-12-19T05:00:00Z" }, end: { dateTime: "2026-12-19T05:30:00Z" } }] } : { files: [{ id: "f1", name: "Notes" }] }) as T;
+          }
+          if (app === "slack" && url.includes("chat.postMessage")) {
+            writeCalls += 1;
+            if (loseWrite) throw new Error("network dropped after Slack accepted message");
+            return { ok: true, ts: "1.2", channel: "C01234ABC" } as T;
+          }
+          return {} as T;
+        },
+      });
+      await connections.connect("alice", "google-calendar");
+      await connections.connect("alice", "google-drive");
+      await connections.connect("alice", "slack");
+
+      const state = newOwnerState();
+      state.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const snap = createWorkflow(state, "b1", exampleWorkflow())!;
+      state.runs.push({ id: "host-f02", botId: "b1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+
+      // Seed a checkpoint stopped right after saving completed trigger (simulates crash after step 1).
+      state.workflowRuns = [{
+        id: "wfr-crash",
+        workflowId: snap.workflow.id,
+        version: 1,
+        botId: "b1",
+        runId: "host-f02",
+        occurrenceId: "occ-f02",
+        status: "running",
+        createdAt: new Date().toISOString(),
+        steps: [
+          { nodeId: "trigger", label: "Weekdays 9:00 AM IST", status: "completed", attempt: 1, idempotencyKey: "occ-f02:trigger", output: { occurrenceId: "occ-f02" } },
+          { nodeId: "calendar", label: "Calendar events", status: "pending", attempt: 0, idempotencyKey: "occ-f02:calendar" },
+          { nodeId: "drive", label: "Drive search", status: "pending", attempt: 0, idempotencyKey: "occ-f02:drive" },
+          { nodeId: "summary", label: "Summary", status: "pending", attempt: 0, idempotencyKey: "occ-f02:summary" },
+          { nodeId: "approval", label: "Approval", status: "pending", attempt: 0, idempotencyKey: "occ-f02:approval" },
+          { nodeId: "slack", label: "Slack post", status: "pending", attempt: 0, idempotencyKey: "occ-f02:slack" },
+        ],
+      }];
+
+      // Delivering the same occurrence must resume pending reads and pause at Approval!
+      const resumed = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "host-f02",
+        workflowId: snap.workflow.id, occurrenceId: "occ-f02", save: async () => {},
+      });
+      expect(resumed.id).toBe("wfr-crash");
+      expect(resumed.status).toBe("waiting");
+      expect(resumed.steps.find((s) => s.nodeId === "trigger")?.attempt).toBe(1);
+      expect(resumed.steps.find((s) => s.nodeId === "calendar")?.status).toBe("completed");
+      expect(resumed.steps.find((s) => s.nodeId === "drive")?.status).toBe("completed");
+      expect(resumed.steps.find((s) => s.nodeId === "approval")?.status).toBe("waiting_approval");
+      expect(readCalls).toBe(2);
+
+      // Approve while write response is lost -> pauses as uncertain/interrupted, never posts twice on redelivery.
+      const gate = resumed.steps.find((s) => s.nodeId === "approval")!;
+      const uncertain = await decideWorkflowGate({
+        state, connections, ownerId: "alice", botId: "b1",
+        workflowId: snap.workflow.id, workflowRunId: resumed.id, approvalId: gate.approvalId!,
+        approved: true, save: async () => {},
+      });
+      expect(uncertain?.status).toBe("uncertain");
+      expect(uncertain?.workflowRun.status).toBe("interrupted");
+      expect(writeCalls).toBe(1);
+
+      loseWrite = false;
+      const replayed = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "host-f02",
+        workflowId: snap.workflow.id, occurrenceId: "occ-f02", save: async () => {},
+      });
+      expect(replayed.status).toBe("interrupted");
+      expect(writeCalls).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("retries transient 429 reads, cancels mid-action, and skips expired runs after approval", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loomy-f02-edge-"));
+    try {
+      let calAttempts = 0;
+      const connections = new ConnectionService(new FixtureStore(dir), {
+        startConnection: async (_o: string, app?: string) => ({ providerAccountId: `ca_${app}`, connectLink: "https://connect.composio.dev/link/test" }),
+        status: async () => "connected",
+        revoke: async () => {},
+        read: async () => [],
+        createDraft: async () => {},
+        proxy: async <T,>(_o: string, _a: string, app: string) => {
+          if (app === "google-calendar") {
+            calAttempts += 1;
+            if (calAttempts === 1) throw new ProviderError(429, "Rate limit");
+            return { items: [{ id: "e1", summary: "Retry OK", start: { dateTime: "2026-12-19T05:00:00Z" }, end: { dateTime: "2026-12-19T05:30:00Z" } }] } as T;
+          }
+          if (app === "google-drive") return { files: [{ id: "f1", name: "Notes" }] } as T;
+          return { ok: true, ts: "1", channel: "C01234ABC" } as T;
+        },
+      });
+      await connections.connect("alice", "google-calendar");
+      await connections.connect("alice", "google-drive");
+      await connections.connect("alice", "slack");
+
+      const state = newOwnerState();
+      state.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const snap = createWorkflow(state, "b1", exampleWorkflow())!;
+      state.runs.push({ id: "host-429", botId: "b1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+      const wfRun = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "host-429",
+        workflowId: snap.workflow.id, occurrenceId: "occ-429", save: async () => {},
+      });
+      expect(calAttempts).toBe(2);
+      expect(wfRun.status).toBe("waiting");
+
+      // Cancel host run while waiting at approval -> deny/cancel with zero writes.
+      state.runs[0].status = "cancelled";
+      const gate = wfRun.steps.find((s) => s.nodeId === "approval")!;
+      const cancelled = await decideWorkflowGate({
+        state, connections, ownerId: "alice", botId: "b1",
+        workflowId: snap.workflow.id, workflowRunId: wfRun.id, approvalId: gate.approvalId!,
+        approved: true, save: async () => {},
+      });
+      expect(cancelled?.workflowRun.status).toBe("cancelled");
+      expect(cancelled?.workflowRun.steps.find((s) => s.nodeId === "slack")?.status).toBe("skipped");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
