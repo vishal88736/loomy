@@ -109,7 +109,10 @@ def main() -> None:
         if auth_mode == "cognito":
             values["LOOMY_COGNITO_USER_POOL_ID"] = args.cognito_user_pool_id
             values["LOOMY_COGNITO_CLIENT_ID"] = args.cognito_client_id
-            values["LOOMY_GOOGLE_AUTH_ENABLED"] = "true" if args.google_auth_enabled == "true" else "false"
+            google_enabled = args.google_auth_enabled == "true"
+            if google_enabled and not args.cognito_domain:
+                raise ValueError("--cognito-domain is required when Google auth is enabled")
+            values["LOOMY_GOOGLE_AUTH_ENABLED"] = "true" if google_enabled else "false"
             if args.cognito_domain:
                 values["LOOMY_COGNITO_DOMAIN"] = args.cognito_domain
         if args.users_table:

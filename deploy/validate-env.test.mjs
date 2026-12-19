@@ -61,4 +61,7 @@ test("AWS-only cognito and bedrock mode validates without Supabase or Composio",
   };
   assert.deepEqual(validateEnv(awsOnly, "api"), []);
   assert.deepEqual(validateEnv(awsOnly, "web"), []);
+  assert.match(validateEnv({ ...awsOnly, LOOMY_GOOGLE_AUTH_ENABLED: "true" }, "web").join(), /LOOMY_COGNITO_DOMAIN/);
+  assert.match(validateEnv({ ...awsOnly, LOOMY_WEEKLY_TOKEN_LIMIT: "abc" }, "api").join(), /LOOMY_WEEKLY_TOKEN_LIMIT/);
+  assert.deepEqual(validateEnv({ ...awsOnly, LOOMY_WEEKLY_TOKEN_LIMIT: "0", LOOMY_DEFAULT_FREE_TOKENS: "25000" }, "api"), []);
 });

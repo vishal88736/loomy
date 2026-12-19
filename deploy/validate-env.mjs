@@ -37,6 +37,7 @@ export function validateEnv(env, service) {
   }
   if (cognito) {
     require("AWS_REGION", "LOOMY_COGNITO_USER_POOL_ID", "LOOMY_COGNITO_CLIENT_ID");
+    if (read("LOOMY_GOOGLE_AUTH_ENABLED") === "true") require("LOOMY_COGNITO_DOMAIN");
   } else if (!fixture) {
     url("NEXT_PUBLIC_SUPABASE_URL", oauth);
     require("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY");
@@ -47,6 +48,14 @@ export function validateEnv(env, service) {
     choice("LOOMY_MODEL_PROVIDER", "fixture", "sarvam", "bedrock");
     choice("LOOMY_BROWSER_PROVIDER", "local", "agentcore");
     choice("LOOMY_TOOL_PROVIDER", "fixture", "composio", "none");
+    const weekly = read("LOOMY_WEEKLY_TOKEN_LIMIT");
+    if (weekly && weekly !== "unlimited" && !/^\d+$/.test(weekly)) {
+      problems.push("LOOMY_WEEKLY_TOKEN_LIMIT must be a non-negative integer or unlimited");
+    }
+    const freeTokens = read("LOOMY_DEFAULT_FREE_TOKENS");
+    if (freeTokens && !/^\d+$/.test(freeTokens)) {
+      problems.push("LOOMY_DEFAULT_FREE_TOKENS must be a non-negative integer");
+    }
     if (read("LOOMY_MODEL_PROVIDER") === "sarvam") require("SARVAM_API_KEY");
     if (read("LOOMY_MODEL_PROVIDER") === "bedrock") require("AWS_REGION");
     if (read("LOOMY_TOOL_PROVIDER") === "composio") require("COMPOSIO_API_KEY");
