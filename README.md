@@ -9,7 +9,7 @@ Loomy is an open source Grok Bot / Muse alternative built on [Rivet](https://riv
 - Read streaming replies with Markdown, including links, lists, tables, and code.
 - Search the public web and get links to sources when Tavily is configured.
 - Ask a bot to schedule work in chat. Pause or resume it from the schedule panel.
-- Connect 15 supported apps (Gmail, Google Drive, Docs, Sheets, Slides, Calendar, Meet, Photos via Picker, Tasks, Contacts, Forms, Chat, Slack, GitHub, and Notion) when `LOOMY_TOOL_PROVIDER=composio` and `COMPOSIO_API_KEY` are configured on the server, or use demo adapters in fixture mode. All write actions require explicit approval in Loomy; see [Google service coverage](docs/google-service-coverage.md) for restrictions and excluded APIs (such as Google Keep).
+- Connect 15 supported app integrations (Gmail, Google Drive, Docs, Sheets, Slides, Calendar, Meet, Photos via Picker API, Tasks, Contacts, Forms, Chat, Slack, GitHub, and Notion) when `LOOMY_TOOL_PROVIDER=composio` and `COMPOSIO_API_KEY` are configured on the server, or use demo adapters in fixture mode. All mutating actions require explicit approval in Loomy; current automated checks cover fixture and mocked REST contracts only (live OAuth/API verification remains pending). See [Google service coverage](docs/google-service-coverage.md) for Workspace requirements, Picker UI status, and excluded APIs (such as Google Keep).
 - Watch a browser session, take control, and view screenshots or replays.
 - Reopen chat to see updates from runs that kept going in the background.
 - Install Loomy as a web app and turn on private notifications per device.

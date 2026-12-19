@@ -86,7 +86,7 @@ function Features() {
       </button>
       <a className="apps-tile" href="#apps">
         <ArrowDownRight/>
-        <strong>Connected apps</strong><span>Connect Gmail, Google Workspace, Slack, GitHub, and Notion with approval-gated writes.</span>
+        <strong>Connected apps</strong><span>Connect Gmail, Google Workspace apps, Slack, GitHub, and Notion when configured on the server, with approval-gated writes.</span>
         <div className="icon-fan" aria-hidden>
           {(["gmail","googlecalendar","googledrive","slack"] as const).map(id => <span key={id}><AppIcon id={id}/></span>)}
         </div>

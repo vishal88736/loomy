@@ -23,7 +23,30 @@ Status legend:
 
 - **Google Photos Picker API** (`https://photospicker.googleapis.com/v1/sessions`, scope `https://www.googleapis.com/auth/photospicker.mediaitems.readonly`) is used in Loomy's `google-photos` adapter so users can explicitly select existing photos from their library.
 - Broad **Google Photos Library API** listing scopes (`photoslibrary.readonly`, `photoslibrary.sharing`, `photoslibrary`) were retired on March 31, 2025; the Library API now covers only app-created media (`appendonly`, `readonly.appcreateddata`, `edit.appcreateddata`).
+- Note: Loomy currently exposes `photos_open_picker` and `photos_get_selection` via adapters and registered tools; an embedded browser Picker modal/polling UI is not yet built in the web app.
 - References: [Photos Library list guide](https://developers.google.com/photos/library/guides/list) · [Photos Picker get started](https://developers.google.com/photos/picker/guides/get-started).
+
+## Core 15-app operation inventory (C5 / F09)
+
+All 15 real apps are registered in `@loomy/contracts/apps`, implemented in `packages/providers/src/adapters.ts`, and wired to typed tools (`apps/api/src/tools.ts`, Gmail in `apps/api/src/pi.ts`) and workflow DAG execution (`apps/api/src/workflows.ts`). Live external verification is **blocked** pending `COMPOSIO_API_KEY`, dedicated test accounts, and OAuth verification.
+
+| App | Toolkit | Capabilities & tools | Fixture / Mocked REST | Live status |
+| --- | --- | --- | --- | --- |
+| Gmail | `gmail` | `gmail.read` (`gmail_read_inbox`), `gmail.draft.create` (`gmail_request_draft`, approval) | verified (mocked) | blocked (R2) |
+| Google Drive | `googledrive` | `drive.search` (`drive_search_files`) | verified (mocked) | blocked (R2) |
+| Google Docs | `googledocs` | `docs.read` (`docs_read_document`), `docs.create` (`docs_request_create`, approval) | verified (mocked) | blocked (R2) |
+| Google Sheets | `googlesheets` | `sheets.read` (`sheets_read_range`), `sheets.append` (`sheets_request_append`, approval) | verified (mocked) | blocked (R2) |
+| Google Slides | `googleslides` | `slides.read` (`slides_read_presentation`), `slides.create` (`slides_request_create`, approval) | verified (mocked) | blocked (R2) |
+| Google Calendar | `googlecalendar` | `calendar.list` (`calendar_list_events`), `calendar.create` (`calendar_request_event`, approval) | verified (mocked) | blocked (R2) |
+| Google Meet | `googlemeet` | `meet.create` (`meet_request_space`, approval + read-back) | verified (mocked) | blocked (Workspace + R2) |
+| Google Photos | `googlephotos` | `photos.pick` (`photos_open_picker`), `photos.get_selection` (`photos_get_selection`) | verified (mocked; no embedded Picker UI yet) | blocked (R2) |
+| Google Tasks | `googletasks` | `tasks.list` (`tasks_list`), `tasks.create` (`tasks_request_create`, approval) | verified (mocked) | blocked (R2) |
+| Google Contacts | `googlecontacts` | `contacts.search` (`contacts_search`) | verified (mocked) | blocked (R2) |
+| Google Forms | `googleforms` | `forms.read` (`forms_read`), `forms.summarize` (`forms_summarize`, aggregates answer text) | verified (mocked) | blocked (R2) |
+| Google Chat | `googlechat` | `chat.spaces.list` (`chat_list_spaces`), `chat.message.create` (`chat_request_message`, approval) | verified (mocked) | blocked (Workspace + R2) |
+| Slack | `slack` | `slack.thread.read` (`slack_read_thread`), `slack.message.post` (`slack_request_post`, approval) | verified (mocked) | blocked (R2) |
+| GitHub | `github` | `github.issues.list` (`github_list_issues`), `github.issue.create` (`github_request_issue`, approval) | verified (mocked) | blocked (R2) |
+| Notion | `notion` | `notion.pages.search` (`notion_search_pages`), `notion.blocks.append` (`notion_request_append`, approval) | verified (mocked) | blocked (R2) |
 
 ## Workspace-only caveats in C5
 
