@@ -11,12 +11,14 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-SECRET_KEYS = (
+REQUIRED_SECRET_KEYS = ("RIVET_TOKEN",)
+OPTIONAL_SECRET_KEYS = (
     "NEXT_PUBLIC_SUPABASE_URL",
     "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
     "SARVAM_API_KEY",
     "COMPOSIO_API_KEY",
-    "RIVET_TOKEN",
+    "TAVILY_API_KEY",
+    "LOOMY_VAPID_PRIVATE_KEY",
 )
 
 
@@ -59,6 +61,10 @@ def main() -> None:
     parser.add_argument("--artifacts-bucket", required=True)
     parser.add_argument("--rivet-bucket", required=True)
     parser.add_argument("--log-group", required=True)
+    parser.add_argument("--public-origin", required=True)
+    parser.add_argument("--cognito-user-pool-id", default="")
+    parser.add_argument("--cognito-client-id", default="")
+    parser.add_argument("--bedrock-model", default="apac.amazon.nova-lite-v1:0")
     args = parser.parse_args()
     try:
         result = subprocess.run(
@@ -69,23 +75,34 @@ def main() -> None:
         secret = json.loads(result.stdout)
         if not isinstance(secret, dict):
             raise ValueError("Deployment secret must be a JSON object")
-        values = {key: secret.get(key) for key in SECRET_KEYS}
-        for key in ("TAVILY_API_KEY", "LOOMY_VAPID_PRIVATE_KEY"):
-            if key in secret:
+        values = {key: secret.get(key) for key in REQUIRED_SECRET_KEYS}
+        for key in OPTIONAL_SECRET_KEYS:
+            if secret.get(key):
                 values[key] = secret[key]
         password_account = secret.get("LOOMY_PASSWORD_TEST_ACCOUNT")
         if password_account is not None:
             if not isinstance(password_account, str) or not re.fullmatch(r"[0-9a-f]{64}:[0-9a-f]{64}", password_account):
                 raise ValueError("Invalid LOOMY_PASSWORD_TEST_ACCOUNT")
             values["LOOMY_PASSWORD_TEST_ACCOUNT"] = password_account
+        auth_mode = "cognito" if (args.cognito_user_pool_id and args.cognito_client_id) else "oauth"
+        model_provider = "bedrock" if not secret.get("SARVAM_API_KEY") else "sarvam"
+        tool_provider = "composio" if secret.get("COMPOSIO_API_KEY") else "none"
         values.update({
             "AWS_REGION": args.region,
+            "LOOMY_PUBLIC_ORIGIN": args.public_origin,
+            "LOOMY_AUTH_MODE": auth_mode,
+            "LOOMY_MODEL_PROVIDER": model_provider,
+            "LOOMY_BEDROCK_MODEL": args.bedrock_model,
+            "LOOMY_TOOL_PROVIDER": tool_provider,
             "LOOMY_AGENTCORE_BROWSER_IDENTIFIER": args.browser_id,
             "LOOMY_ARTIFACTS_BUCKET": args.artifacts_bucket,
             "RIVET_BUCKET": args.rivet_bucket,
             "LOOMY_LOG_GROUP": args.log_group,
             "LOOMY_STATE_DIR": "/srv/loomy/state",
         })
+        if auth_mode == "cognito":
+            values["LOOMY_COGNITO_USER_POOL_ID"] = args.cognito_user_pool_id
+            values["LOOMY_COGNITO_CLIENT_ID"] = args.cognito_client_id
         write_private(Path("/run/loomy/deploy.env"), dotenv(values))
     except (subprocess.CalledProcessError, OSError, json.JSONDecodeError):
         raise SystemExit("Could not securely read or write deployment configuration") from None

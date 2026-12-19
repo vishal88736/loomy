@@ -105,7 +105,7 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
     if (url.pathname === "/health") return json({status: "ok"});
     try {
       if (!url.pathname.startsWith("/api/loomy/")) return notFound();
-      const ownerId = await verifyOwner(request.headers.get("authorization"));
+      const ownerId = await verifyOwner(request.headers.get("authorization"), process.env, request.headers.get("cookie"));
       if (!ownerId) return json({error:"Authentication required"}, 401);
       const owner = client.owner.getOrCreate([ownerId]);
       const path = url.pathname.split("/").slice(3);

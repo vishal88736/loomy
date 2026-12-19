@@ -7,7 +7,12 @@ const nextConfig: NextConfig = {
       { key: "Content-Security-Policy", value: "default-src 'self'; script-src 'self'" },
     ] }];
   },
-  experimental: { proxyClientMaxBodySize: "51mb" },
+  experimental: {
+    proxyClientMaxBodySize: "51mb",
+    ...(process.env.LOOMY_PUBLIC_ORIGIN
+      ? { serverActions: { allowedOrigins: [new URL(process.env.LOOMY_PUBLIC_ORIGIN).host] } }
+      : {}),
+  },
   turbopack: {
     resolveAlias: {
       dcv: "./public/nice-dcv-web-client-sdk/dcvjs-esm/dcv.js",

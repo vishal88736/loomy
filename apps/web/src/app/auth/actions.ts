@@ -1,19 +1,70 @@
 "use server";
-/** Server actions restrict password or fixture login to their configured mode. */
+/** Server actions restrict password, Cognito, or fixture login to their configured mode. */
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { passwordTestAccount, passwordTestEmailHash, supabaseOwnerId } from "@loomy/contracts/auth";
 import { createClient } from "@/lib/supabase/server";
-import { authMode, fixtureAccount, fixtureCookie, publicOrigin, supabaseConfig } from "@/lib/supabase/gate";
+import {
+  authMode,
+  cognitoConfig,
+  cognitoIdCookie,
+  cognitoRefreshCookie,
+  fixtureAccount,
+  fixtureCookie,
+  publicOrigin,
+  supabaseConfig,
+} from "@/lib/supabase/gate";
 export type SignInState = { error: string };
 export async function signInWithPassword(_previous: SignInState, data: FormData): Promise<SignInState> {
   const mode = authMode();
-  const testAccount = mode === "oauth" ? passwordTestAccount(process.env.LOOMY_PASSWORD_TEST_ACCOUNT) : null;
-  if (mode !== "development" && !testAccount) return { error: "Password sign-in is disabled." };
   const email = data.get("email"), password = data.get("password");
   if (typeof email !== "string" || !email.trim() || typeof password !== "string" || !password) {
     return { error: "Enter an email and a password." };
   }
+  if (mode === "cognito") {
+    const config = cognitoConfig();
+    if (!config) return { error: "Sign-in is not available." };
+    try {
+      const response = await fetch(`https://cognito-idp.${config.region}.amazonaws.com/`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-amz-json-1.1",
+          "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth",
+        },
+        body: JSON.stringify({
+          AuthFlow: "USER_PASSWORD_AUTH",
+          ClientId: config.clientId,
+          AuthParameters: { USERNAME: email.trim(), PASSWORD: password },
+        }),
+        signal: AbortSignal.timeout(8_000),
+      });
+      const payload = await response.json().catch(() => ({})) as {
+        ChallengeName?: string;
+        __type?: string;
+        AuthenticationResult?: { IdToken?: string; RefreshToken?: string; ExpiresIn?: number };
+      };
+      if (payload.ChallengeName === "NEW_PASSWORD_REQUIRED") {
+        return { error: "Set a permanent password for this account first." };
+      }
+      const idToken = payload.AuthenticationResult?.IdToken;
+      if (!response.ok || !idToken) return { error: "That email and password did not sign in." };
+      const secure = publicOrigin().protocol === "https:";
+      const store = await cookies();
+      store.set(cognitoIdCookie, idToken, {
+        httpOnly: true, sameSite: "lax", secure, path: "/", maxAge: payload.AuthenticationResult?.ExpiresIn ?? 3600,
+      });
+      if (payload.AuthenticationResult?.RefreshToken) {
+        store.set(cognitoRefreshCookie, payload.AuthenticationResult.RefreshToken, {
+          httpOnly: true, sameSite: "lax", secure, path: "/", maxAge: 30 * 24 * 3600,
+        });
+      }
+    } catch {
+      return { error: "Sign-in is not available." };
+    }
+    redirect("/bots");
+  }
+  const testAccount = mode === "oauth" ? passwordTestAccount(process.env.LOOMY_PASSWORD_TEST_ACCOUNT) : null;
+  if (mode !== "development" && !testAccount) return { error: "Password sign-in is disabled." };
   if (testAccount && passwordTestEmailHash(email) !== testAccount.emailHash) {
     return { error: "That email and password did not sign in." };
   }
@@ -52,8 +103,13 @@ export async function signInFixture(data: FormData) {
   redirect("/bots");
 }
 export async function signOut() {
-  if (authMode() === "fixture") (await cookies()).delete(fixtureCookie);
-  else {
+  const mode = authMode();
+  if (mode === "fixture") (await cookies()).delete(fixtureCookie);
+  else if (mode === "cognito") {
+    const store = await cookies();
+    store.delete(cognitoIdCookie);
+    store.delete(cognitoRefreshCookie);
+  } else {
     try { const supabase = await createClient(); await supabase.auth.signOut({ scope: "local" }); }
     catch { /* Login screen will handle unavailable provider. */ }
   }

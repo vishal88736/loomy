@@ -13,7 +13,10 @@ import { hasAllowance, usageMeter, usageSnapshot, limitMessage, settleUsage, typ
 import { runPiTurn, recoverUsage } from "./pi.js";
 import { configuredGmailConnections, ProviderError } from "@loomy/providers";
 
-const configuredEngine = () => process.env.LOOMY_MODEL_PROVIDER === "sarvam" ? "sarvam" : "fixture";
+const configuredEngine = (): "fixture" | "sarvam" | "bedrock" =>
+  process.env.LOOMY_MODEL_PROVIDER === "bedrock" ? "bedrock"
+    : process.env.LOOMY_MODEL_PROVIDER === "sarvam" ? "sarvam"
+    : "fixture";
 type ScheduleInput = z.infer<typeof scheduleInput>;
 
 const gmailError = (error: unknown) => error instanceof ProviderError ? error.message : "Gmail is unavailable.";
@@ -66,7 +69,8 @@ export const owner = actor({
     }
     for (const run of c.state.runs) {
       if (run.status !== "running") continue;
-      const replayable = c.state.botEngines[run.botId] === "sarvam" && configuredEngine() === "sarvam" && !run.prompt.startsWith("/schedule ");
+      const replayable = (c.state.botEngines[run.botId] === "sarvam" || c.state.botEngines[run.botId] === "bedrock") &&
+        c.state.botEngines[run.botId] === configuredEngine() && !run.prompt.startsWith("/schedule ");
       const status = replayable ? "queued" : "interrupted";
       setStatus(c.state, run, status);
       c.log.info({msg:"Run recovered after Actor wake",runId:run.id,status});
@@ -257,7 +261,7 @@ export const owner = actor({
         if (schedule !== undefined) {
           emit(c.state, run.id, {type:"text",text:schedule});
           setStatus(c.state, run, "completed");
-        } else if (engine === "sarvam") {
+        } else if (engine === "sarvam" || engine === "bedrock") {
           const bot = c.state.bots.find(item => item.id === run.botId)!;
           const gmail = configuredGmailConnections();
           const ownerId = c.key[0];
@@ -280,7 +284,7 @@ export const owner = actor({
             return;
           }
           const outcome = await runPiTurn({
-            meter, answers, ownerId, db:c.db, bot:{...bot}, run:{...run},
+            engine, meter, answers, ownerId, db:c.db, bot:{...bot}, run:{...run},
             base:c.state.baseByRun[run.id],
             emitted:c.state.events.filter(event=>event.runId===run.id&&event.type==="text").map(event=>event.type==="text"?event.text:"").join(""),
             storeBase:async base=>{

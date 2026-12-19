@@ -41,3 +41,24 @@ test("password test configuration is scoped to valid production fingerprints", (
   assert.deepEqual(validateEnv({ ...production, LOOMY_PASSWORD_TEST_ACCOUNT: account }, "web"), []);
   assert.match(validateEnv({ ...production, LOOMY_PASSWORD_TEST_ACCOUNT: "not-a-fingerprint" }, "web").join(), /Password testing requires/);
 });
+
+test("AWS-only cognito and bedrock mode validates without Supabase or Composio", () => {
+  const awsOnly = {
+    LOOMY_AUTH_MODE: "cognito",
+    LOOMY_PUBLIC_ORIGIN: "https://d123.cloudfront.net",
+    LOOMY_API_ORIGIN: "http://api:3001",
+    AWS_REGION: "ap-south-1",
+    LOOMY_COGNITO_USER_POOL_ID: "ap-south-1_abc123",
+    LOOMY_COGNITO_CLIENT_ID: "client-id",
+    LOOMY_MODEL_PROVIDER: "bedrock",
+    LOOMY_BROWSER_PROVIDER: "agentcore",
+    LOOMY_AGENTCORE_BROWSER_IDENTIFIER: "browser-1",
+    LOOMY_ARTIFACTS_BUCKET: "bucket-1",
+    LOOMY_ARTIFACTS_PREFIX: "loomy/artifacts/",
+    LOOMY_TOOL_PROVIDER: "none",
+    RIVET_ENDPOINT: "http://rivet:6420",
+    RIVET_TOKEN: "token-1",
+  };
+  assert.deepEqual(validateEnv(awsOnly, "api"), []);
+  assert.deepEqual(validateEnv(awsOnly, "web"), []);
+});

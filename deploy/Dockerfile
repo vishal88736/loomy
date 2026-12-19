@@ -22,6 +22,8 @@ EXPOSE 3001
 CMD ["sh", "-c", "node deploy/validate-env.mjs api && exec pnpm --filter @loomy/api start"]
 
 FROM workspace AS web
+ARG LOOMY_PUBLIC_ORIGIN=""
+ENV LOOMY_PUBLIC_ORIGIN=${LOOMY_PUBLIC_ORIGIN}
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN pnpm --filter @loomy/web build
 ENV NODE_ENV=production

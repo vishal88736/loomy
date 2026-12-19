@@ -10,7 +10,7 @@ import { createHandler } from "./http.js";
 import { createProviderRouter } from "@loomy/providers";
 
 /** Start Rivet on the private runtime and expose only the authenticated API. */
-if (process.env.LOOMY_MODEL_PROVIDER && !["fixture","sarvam"].includes(process.env.LOOMY_MODEL_PROVIDER)) {
+if (process.env.LOOMY_MODEL_PROVIDER && !["fixture","sarvam","bedrock"].includes(process.env.LOOMY_MODEL_PROVIDER)) {
   throw new Error("Unsupported model provider");
 }
 if (process.env.LOOMY_MODEL_PROVIDER === "sarvam" && !process.env.SARVAM_API_KEY) throw new Error("SARVAM_API_KEY is required");
@@ -18,7 +18,11 @@ if (process.env.LOOMY_AUTH_MODE === "fixture" && process.env.LOOMY_PUBLIC_ORIGIN
   const origin = new URL(process.env.LOOMY_PUBLIC_ORIGIN);
   if (!["localhost","127.0.0.1","[::1]"].includes(origin.hostname)) throw new Error("Fixture authentication is localhost-only");
 }
-if (process.env.LOOMY_AUTH_MODE !== "fixture" && (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY)) {
+if (process.env.LOOMY_AUTH_MODE === "cognito") {
+  if (!process.env.AWS_REGION || !process.env.LOOMY_COGNITO_USER_POOL_ID || !process.env.LOOMY_COGNITO_CLIENT_ID) {
+    throw new Error("Cognito authentication configuration missing");
+  }
+} else if (process.env.LOOMY_AUTH_MODE !== "fixture" && (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY)) {
   throw new Error("Supabase authentication configuration missing");
 }
 process.env.RIVETKIT_STORAGE_PATH ??= resolve(".rivet");

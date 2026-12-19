@@ -83,7 +83,8 @@ export function createProviderRouter(options: {dataDir?: string; browserProvider
       }
       if (resource === "connections" && parts.length <= 5) {
         if (!connections) {
-          return json({ error: "Tool provider not available in this build" }, 503);
+          if (toolProvider === "none" && !id && req.method === "GET") return json([]);
+          return json({ error: "Connected apps are not configured yet. Add Google Gmail OAuth or Composio credentials to enable Gmail." }, 503);
         }
         if (!id && req.method === "GET") return json(await connections.list(ownerId));
         if (id === "connect" && !action && req.method === "POST") return json(await connections.connect(ownerId), 201);

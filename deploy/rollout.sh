@@ -19,7 +19,10 @@ compose() {
 smoke() {
   local mode=
   if grep -q '^LOOMY_PASSWORD_TEST_ACCOUNT=' "$config"; then mode=--password-test; fi
-  bash deploy/smoke-production.sh "$mode"
+  local origin auth_mode
+  origin=$(grep '^LOOMY_PUBLIC_ORIGIN=' "$config" | cut -d"'" -f2 || true)
+  auth_mode=$(grep '^LOOMY_AUTH_MODE=' "$config" | cut -d"'" -f2 || true)
+  LOOMY_PUBLIC_ORIGIN="${origin:-https://loomy.example.com}" SMOKE_AUTH_MODE="${auth_mode:-cognito}" bash deploy/smoke-production.sh "$mode"
 }
 
 # Reclaim old layers on the dedicated builder without touching tagged images or volumes.

@@ -22,13 +22,19 @@ class PrepareEnvTest(unittest.TestCase):
                 module.dotenv({"KEY": value})
 
     def test_push_key_is_optional_and_forwarded_to_the_private_environment(self):
-        args = ["prepare-env", "--secret-arn", "secret", "--region", "region", "--browser-id", "id",
-                "--artifacts-bucket", "files", "--rivet-bucket", "rivet", "--log-group", "logs"]
-        secret = {name: "fixture" for name in module.SECRET_KEYS}
+        args = ["prepare-env", "--secret-arn", "secret", "--region", "ap-south-1", "--browser-id", "id",
+                "--artifacts-bucket", "files", "--rivet-bucket", "rivet", "--log-group", "logs",
+                "--public-origin", "https://loomy.example.com",
+                "--cognito-user-pool-id", "ap-south-1_abc", "--cognito-client-id", "client123"]
+        secret = {name: "fixture" for name in module.REQUIRED_SECRET_KEYS}
         with patch("sys.argv", args), patch.object(module.subprocess, "run") as fetch, patch.object(module, "write_private") as write:
             fetch.return_value.stdout = json.dumps(secret)
             module.main()
-            self.assertNotIn("VAPID", write.call_args.args[1])
+            rendered = write.call_args.args[1]
+            self.assertNotIn("VAPID", rendered)
+            self.assertIn("LOOMY_AUTH_MODE='cognito'", rendered)
+            self.assertIn("LOOMY_MODEL_PROVIDER='bedrock'", rendered)
+            self.assertIn("LOOMY_TOOL_PROVIDER='none'", rendered)
             secret["LOOMY_VAPID_PRIVATE_KEY"] = "test-value"
             fetch.return_value.stdout = json.dumps(secret)
             module.main()

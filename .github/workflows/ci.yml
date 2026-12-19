@@ -60,10 +60,12 @@ jobs:
       - run: docker compose -f deploy/compose.yaml config --quiet
       - name: Validate production Compose configuration with synthetic values
         env:
-          NEXT_PUBLIC_SUPABASE_URL: https://example.supabase.co
-          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: fixture
-          SARVAM_API_KEY: fixture
-          COMPOSIO_API_KEY: fixture
+          LOOMY_PUBLIC_ORIGIN: https://loomy.example.com
+          LOOMY_AUTH_MODE: cognito
+          LOOMY_COGNITO_USER_POOL_ID: ap-south-1_fixture
+          LOOMY_COGNITO_CLIENT_ID: fixture-client
+          LOOMY_MODEL_PROVIDER: bedrock
+          LOOMY_TOOL_PROVIDER: none
           RIVET_TOKEN: fixture
           AWS_REGION: ap-south-1
           LOOMY_AGENTCORE_BROWSER_IDENTIFIER: fixture

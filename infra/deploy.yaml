@@ -17,6 +17,14 @@ Parameters:
     Type: String
   LogGroup:
     Type: String
+  PublicOrigin:
+    Type: String
+  CognitoUserPoolId:
+    Type: String
+    Default: ''
+  CognitoClientId:
+    Type: String
+    Default: ''
 Conditions:
   CreateProvider: !Equals [!Ref ExistingProviderArn, '']
 Resources:
@@ -70,7 +78,10 @@ Resources:
                   bash "$script" '{{ Commit }}' \
                     --region '${AWS::Region}' --secret-arn '${AppSecretArn}' \
                     --browser-id '${AgentCoreBrowserIdentifier}' --artifacts-bucket '${ArtifactsBucket}' \
-                    --rivet-bucket '${RivetBucket}' --log-group '${LogGroup}'
+                    --rivet-bucket '${RivetBucket}' --log-group '${LogGroup}' \
+                    --public-origin '${PublicOrigin}' \
+                    --cognito-user-pool-id '${CognitoUserPoolId}' \
+                    --cognito-client-id '${CognitoClientId}'
                   rm -f "$script"
                   report passed
                   trap - EXIT

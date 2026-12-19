@@ -1,8 +1,17 @@
-/** Supabase binds sessions to cookies. Pages verify claims before rendering user content. */
+/** Sessions are bound to cookies. Pages verify claims before rendering user content. */
 import { createServerClient } from "@supabase/ssr";
-import { productionSessionAllowed, supabaseOwnerId } from "@loomy/contracts/auth";
+import { productionSessionAllowed, supabaseOwnerId, verifyCognitoIdToken } from "@loomy/contracts/auth";
 import { cookies } from "next/headers";
-import { authMode, fixtureAccount, fixtureCookie, supabaseConfig, type Account, type ClientAuth } from "./gate";
+import {
+  authMode,
+  cognitoConfig,
+  cognitoIdCookie,
+  fixtureAccount,
+  fixtureCookie,
+  supabaseConfig,
+  type Account,
+  type ClientAuth,
+} from "./gate";
 
 export async function createClient() {
   const config = supabaseConfig();
@@ -26,6 +35,22 @@ export async function currentAccount(): Promise<{ account: Account; clientAuth: 
   if (mode === "fixture") {
     const account = fixtureAccount((await cookies()).get(fixtureCookie)?.value);
     return account ? { account, clientAuth: { mode: "fixture", token: `fixture-${account.id}` } } : null;
+  }
+  if (mode === "cognito") {
+    const config = cognitoConfig();
+    if (!config) return null;
+    try {
+      const token = (await cookies()).get(cognitoIdCookie)?.value;
+      if (!token) return null;
+      const claims = await verifyCognitoIdToken(token, config);
+      if (!claims) return null;
+      return {
+        account: { id: claims.sub, name: claims.name, label: claims.email ?? "My account" },
+        clientAuth: { mode: "cognito" },
+      };
+    } catch {
+      return null;
+    }
   }
   const config = supabaseConfig();
   if (!config) return null;

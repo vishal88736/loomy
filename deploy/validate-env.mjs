@@ -22,38 +22,48 @@ export function validateEnv(env, service) {
   };
 
   if (service !== "api" && service !== "web") return ["Service must be api or web"];
-  choice("LOOMY_AUTH_MODE", "fixture", "development", "oauth");
-  const fixture = read("LOOMY_AUTH_MODE") === "fixture";
-  const oauth = read("LOOMY_AUTH_MODE") === "oauth";
+  choice("LOOMY_AUTH_MODE", "fixture", "development", "oauth", "cognito");
+  const mode = read("LOOMY_AUTH_MODE");
+  const fixture = mode === "fixture";
+  const oauth = mode === "oauth";
+  const cognito = mode === "cognito";
   const passwordAccount = read("LOOMY_PASSWORD_TEST_ACCOUNT");
   if (passwordAccount && (!oauth || !/^[a-f0-9]{64}:[a-f0-9]{64}$/.test(passwordAccount))) {
     problems.push("Password testing requires OAuth mode and a valid LOOMY_PASSWORD_TEST_ACCOUNT");
   }
-  const origin = url("LOOMY_PUBLIC_ORIGIN", oauth);
+  const origin = url("LOOMY_PUBLIC_ORIGIN", oauth || cognito);
   if (fixture && origin && !["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname)) {
     problems.push("Fixture authentication must use a loopback origin");
   }
-  if (!fixture) {
+  if (cognito) {
+    require("AWS_REGION", "LOOMY_COGNITO_USER_POOL_ID", "LOOMY_COGNITO_CLIENT_ID");
+  } else if (!fixture) {
     url("NEXT_PUBLIC_SUPABASE_URL", oauth);
     require("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY");
   }
   if (service === "web") {
     url("LOOMY_API_ORIGIN");
   } else {
-    choice("LOOMY_MODEL_PROVIDER", "fixture", "sarvam");
+    choice("LOOMY_MODEL_PROVIDER", "fixture", "sarvam", "bedrock");
     choice("LOOMY_BROWSER_PROVIDER", "local", "agentcore");
-    choice("LOOMY_TOOL_PROVIDER", "fixture", "composio");
+    choice("LOOMY_TOOL_PROVIDER", "fixture", "composio", "none");
     if (read("LOOMY_MODEL_PROVIDER") === "sarvam") require("SARVAM_API_KEY");
+    if (read("LOOMY_MODEL_PROVIDER") === "bedrock") require("AWS_REGION");
     if (read("LOOMY_TOOL_PROVIDER") === "composio") require("COMPOSIO_API_KEY");
     if (read("LOOMY_BROWSER_PROVIDER") === "agentcore") {
       require("AWS_REGION", "LOOMY_AGENTCORE_BROWSER_IDENTIFIER", "LOOMY_ARTIFACTS_BUCKET", "LOOMY_ARTIFACTS_PREFIX");
     }
-    if (oauth && (read("LOOMY_MODEL_PROVIDER") !== "sarvam" ||
+    if (oauth && (read("LOOMY_MODEL_PROVIDER") === "fixture" ||
       read("LOOMY_BROWSER_PROVIDER") !== "agentcore" ||
-      read("LOOMY_TOOL_PROVIDER") !== "composio")) {
+      read("LOOMY_TOOL_PROVIDER") === "fixture")) {
       problems.push("Production OAuth requires live model, browser, and tool providers");
     }
-    if (oauth || read("RIVET_ENDPOINT") || read("RIVET_TOKEN")) {
+    if (cognito && (read("LOOMY_MODEL_PROVIDER") === "fixture" ||
+      read("LOOMY_BROWSER_PROVIDER") !== "agentcore" ||
+      read("LOOMY_TOOL_PROVIDER") === "fixture")) {
+      problems.push("Production Cognito mode requires live model, browser, and tool configuration");
+    }
+    if (oauth || cognito || read("RIVET_ENDPOINT") || read("RIVET_TOKEN")) {
       url("RIVET_ENDPOINT");
       require("RIVET_TOKEN");
     }

@@ -23,7 +23,7 @@ export type OwnerState = {
   receipts: ScheduleReceipt[];
   nextEventId: number;
   /** Fixed harness per bot; bases make streamed replay relative to the admitted turn. */
-  botEngines: Record<string,"fixture" | "sarvam">;
+  botEngines: Record<string,"fixture" | "sarvam" | "bedrock">;
   baseByRun: Record<string,number>;
 };
 

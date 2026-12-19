@@ -8,22 +8,25 @@ services:
         awslogs-group: ${LOOMY_LOG_GROUP:?Required}
         awslogs-stream: api
     environment:
-      LOOMY_PUBLIC_ORIGIN: https://loomy.example.com
-      LOOMY_AUTH_MODE: oauth
+      LOOMY_PUBLIC_ORIGIN: ${LOOMY_PUBLIC_ORIGIN:?Required}
+      LOOMY_AUTH_MODE: ${LOOMY_AUTH_MODE:-cognito}
+      LOOMY_COGNITO_USER_POOL_ID: ${LOOMY_COGNITO_USER_POOL_ID:-}
+      LOOMY_COGNITO_CLIENT_ID: ${LOOMY_COGNITO_CLIENT_ID:-}
       LOOMY_PASSWORD_TEST_ACCOUNT: ${LOOMY_PASSWORD_TEST_ACCOUNT:-}
-      NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:?Required}
-      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY:?Required}
-      LOOMY_MODEL_PROVIDER: sarvam
+      NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:-}
+      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY:-}
+      LOOMY_MODEL_PROVIDER: ${LOOMY_MODEL_PROVIDER:-bedrock}
+      LOOMY_BEDROCK_MODEL: ${LOOMY_BEDROCK_MODEL:-apac.amazon.nova-lite-v1:0}
       LOOMY_WEEKLY_TOKEN_LIMIT: ${LOOMY_WEEKLY_TOKEN_LIMIT:-4000000}
-      SARVAM_API_KEY: ${SARVAM_API_KEY:?Required}
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
       LOOMY_BROWSER_PROVIDER: agentcore
       AWS_REGION: ${AWS_REGION:?Required}
       LOOMY_AGENTCORE_BROWSER_IDENTIFIER: ${LOOMY_AGENTCORE_BROWSER_IDENTIFIER:?Required}
       LOOMY_ARTIFACTS_BUCKET: ${LOOMY_ARTIFACTS_BUCKET:?Required}
       LOOMY_ARTIFACTS_PREFIX: loomy/artifacts/
-      LOOMY_TOOL_PROVIDER: composio
-      COMPOSIO_API_KEY: ${COMPOSIO_API_KEY:?Required}
+      LOOMY_TOOL_PROVIDER: ${LOOMY_TOOL_PROVIDER:-none}
+      COMPOSIO_API_KEY: ${COMPOSIO_API_KEY:-}
       RIVET_ENDPOINT: http://rivet:6420
       RIVET_TOKEN: ${RIVET_TOKEN:?Required}
     depends_on:
@@ -32,6 +35,9 @@ services:
     volumes:
       - ${LOOMY_STATE_DIR:?Required}/api:/var/lib/loomy
   web:
+    build:
+      args:
+        LOOMY_PUBLIC_ORIGIN: ${LOOMY_PUBLIC_ORIGIN:?Required}
     logging:
       driver: awslogs
       options:
@@ -39,11 +45,14 @@ services:
         awslogs-group: ${LOOMY_LOG_GROUP:?Required}
         awslogs-stream: web
     environment:
-      LOOMY_PUBLIC_ORIGIN: https://loomy.example.com
-      LOOMY_AUTH_MODE: oauth
+      LOOMY_PUBLIC_ORIGIN: ${LOOMY_PUBLIC_ORIGIN:?Required}
+      LOOMY_AUTH_MODE: ${LOOMY_AUTH_MODE:-cognito}
+      AWS_REGION: ${AWS_REGION:?Required}
+      LOOMY_COGNITO_USER_POOL_ID: ${LOOMY_COGNITO_USER_POOL_ID:-}
+      LOOMY_COGNITO_CLIENT_ID: ${LOOMY_COGNITO_CLIENT_ID:-}
       LOOMY_PASSWORD_TEST_ACCOUNT: ${LOOMY_PASSWORD_TEST_ACCOUNT:-}
-      NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:?Required}
-      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY:?Required}
+      NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:-}
+      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY:-}
   caddy:
     logging:
       driver: awslogs
@@ -52,7 +61,8 @@ services:
         awslogs-group: ${LOOMY_LOG_GROUP:?Required}
         awslogs-stream: caddy
     environment:
-      LOOMY_HOST: loomy.example.com
+      # Behind CloudFront HTTPS termination, Caddy serves HTTP on port 80.
+      LOOMY_HOST: ${LOOMY_HOST:-:80}
     ports: !override
       - "80:80"
       - "443:443"

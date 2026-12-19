@@ -9,12 +9,16 @@ export function createApi(auth: ClientAuth) {
   const supabase = auth.mode === "supabase" ? createBrowserClient(auth.config.url, auth.config.key) : null;
   async function request(path: string, options: RequestInit = {}) {
     if (!path.startsWith("/") || path.startsWith("//")) throw new Error("Invalid API path.");
-    const token = auth.mode === "fixture" ? auth.token : (await supabase!.auth.getSession()).data.session?.access_token;
-    if (!token) throw new ApiError(401, "Sign in again to continue.");
     const headers = new Headers(options.headers);
-    headers.set("Authorization", `Bearer ${token}`);
+    if (auth.mode === "fixture") {
+      headers.set("Authorization", `Bearer ${auth.token}`);
+    } else if (auth.mode === "supabase") {
+      const token = (await supabase!.auth.getSession()).data.session?.access_token;
+      if (!token) throw new ApiError(401, "Sign in again to continue.");
+      headers.set("Authorization", `Bearer ${token}`);
+    }
     if (options.body && !(options.body instanceof FormData)) headers.set("Content-Type", "application/json");
-    const response = await fetch(`/api/loomy${path}`, { ...options, headers, cache: "no-store" });
+    const response = await fetch(`/api/loomy${path}`, { ...options, headers, credentials: "same-origin", cache: "no-store" });
     if (!response.ok) {
       const body = await response.json().catch(() => undefined) as { error?: unknown } | undefined;
       throw new ApiError(response.status, typeof body?.error === "string" ? body.error : `Request failed (${response.status}).`);

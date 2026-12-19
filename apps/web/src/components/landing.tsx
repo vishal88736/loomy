@@ -25,7 +25,7 @@ export function SignIn({ mode, notice, passwordTestEnabled }: { mode: AuthMode; 
       <p className="mt-3 text-center text-[15px] text-muted-foreground">Your personal assistant. Here, even when you’re away.</p>
       {notice && <p role="alert" className="mt-4 text-sm text-destructive">{notice}</p>}
       {mode === "oauth" && <form className="mt-8 w-full" action={signInWithGoogle}><Button type="submit" variant="outline" className="h-11 w-full rounded-full">Sign in with Google</Button></form>}
-      {(mode === "development" || passwordTestEnabled) && <PasswordSignIn />}
+      {(mode === "development" || mode === "cognito" || passwordTestEnabled) && <PasswordSignIn />}
       {mode === "fixture" && <form action={signInFixture} className="mt-8 grid w-full gap-3">
         <p className="text-center text-xs text-muted-foreground">Demo mode · local test accounts</p>
         <Button name="user" value="alice" type="submit" className="h-11 rounded-full">Continue as Alice</Button>

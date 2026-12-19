@@ -289,6 +289,11 @@ Resources:
                 Action: secretsmanager:GetSecretValue
                 Resource: !Ref AppSecretArn
               - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:bedrock:*::foundation-model/*'
+                  - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*'
+              - Effect: Allow
                 Action: [s3:ListBucket, s3:GetBucketLocation]
                 Resource: [!GetAtt RivetObjects.Arn, !GetAtt Artifacts.Arn]
               - Effect: Allow
@@ -396,6 +401,71 @@ Resources:
     Properties:
       AllocationId: !GetAtt ElasticIp.AllocationId
       InstanceId: !Ref Instance
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Condition: CreateHost
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Condition: CreateHost
+    Properties:
+      ClientName: !Sub '${AWS::StackName}-web'
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      IdTokenValidity: 1
+      AccessTokenValidity: 1
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        IdToken: hours
+        AccessToken: hours
+        RefreshToken: days
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: CreateHost
+    DependsOn: Association
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${AWS::StackName} HTTPS frontend'
+        HttpVersion: http2
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: ec2-origin
+            DomainName: !Sub
+              - 'ec2-${DashedIp}.${AWS::Region}.compute.amazonaws.com'
+              - DashedIp: !Join ['-', !Split ['.', !Ref ElasticIp]]
+            CustomOriginConfig:
+              HTTPPort: 80
+              OriginProtocolPolicy: http-only
+              OriginKeepaliveTimeout: 60
+              OriginReadTimeout: 60
+        DefaultCacheBehavior:
+          TargetOriginId: ec2-origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: false
+          # Managed-CachingDisabled + Managed-AllViewerExceptHostHeader
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
 Outputs:
   AgentCoreBrowserIdentifier:
     Value: !GetAtt Browser.BrowserId
@@ -412,6 +482,18 @@ Outputs:
   ElasticIp:
     Condition: CreateHost
     Value: !Ref ElasticIp
+  CloudFrontDomain:
+    Condition: CreateHost
+    Value: !GetAtt Distribution.DomainName
+  PublicOrigin:
+    Condition: CreateHost
+    Value: !Sub 'https://${Distribution.DomainName}'
+  CognitoUserPoolId:
+    Condition: CreateHost
+    Value: !Ref UserPool
+  CognitoClientId:
+    Condition: CreateHost
+    Value: !Ref UserPoolClient
   StateVolumeId:
     Condition: CreateHost
     Value: !Ref StateVolume
