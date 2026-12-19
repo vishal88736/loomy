@@ -1,6 +1,42 @@
 # Loomy connected workflows repair plan
 
-**Release blocked.** The review of `5943eee..66af2ed` on `feat/connected-workflows` reproduced a fixture write without consent. Start with F01. Use [the implementation prompt](connected-workflows-prompt.md) to resume in a new session.
+**Release blocked.** Resume with [the implementation prompt](connected-workflows-prompt.md). The independent findings below supersede earlier completion claims. Preserve the older evidence for comparison.
+
+## Independent verification at 24584e1
+
+The build, unit suites, full Playwright run (38/38) and extended integration run (18 passed, 5 live skips) passed on this revision. The three cases below failed outside those suites. The first used a real local Rivet process and a fixture adapter. The other two used mock providers. No external writes were made.
+
+### F02 · Restart after the provider returns
+
+- [ ] Add a process-level regression and prove recovery releases the bot queue.
+
+At [approval dispatch](../apps/api/src/workflows.ts#L946), the workflow becomes running and the write becomes uncertain while the chat run remains waiting. [Actor wake](../apps/api/src/actor.ts#L73) skips that host status. After restart the gate still said waiting for approval and the next prompt stayed queued.
+
+Use a child process with private fixture storage, an isolated engine port and a durable call counter. Stop only that child at a deterministic checkpoint after the fixture accepts the write. Restart twice against the same store. Inspect the persisted event journal and history. Require one total write, an interrupted host and workflow, an explicit reconciliation message, no actionable stale approval and a completed follow-up prompt. Reject repeated decisions without another call. Separately restart before consent and during a safe read. Preserve genuine pending decisions and resume safe work without replaying completed steps.
+
+### F01 · Invalidate pending consent after a relevant edit
+
+- [ ] Reject superseded approvals through chat and workflow decision endpoints.
+
+Saving v2 with a new Slack channel left the v1 approval usable. Approving it made one mock call to the old channel. Inspect [version updates](../apps/api/src/workflows.ts#L129), [decision handling](../apps/api/src/workflows.ts#L873) and [provider approval storage](../packages/providers/src/connections.ts#L417).
+
+Test editor and chat edits to destination and payload, including an edit committed while approval is awaiting account refresh. Invalidate affected pending decisions durably and recheck before dispatch. Preserve immutable history. The old decision must produce zero calls, a visible stale outcome and no stuck queue. Reload and retry the old card. Then approve a freshly resolved v2 preview twice concurrently and verify one call to B with the exact approved payload.
+
+### F02 · Enforce the deadline at dispatch
+
+- [ ] Prove no provider call starts after expiry, including after recovery.
+
+The review used a 70 ms budget and delayed status checks by 100 ms. One mock write executed and the run completed in 203 ms. [The initial check](../apps/api/src/workflows.ts#L924) precedes asynchronous account validation. [Recovery](../apps/api/src/workflows.ts#L811) gives resumed work a fresh budget.
+
+Use fake time or a controlled clock. Cover expiry before approval, during account refresh, during final provider validation or persistence, and across runner restart. Recheck the original deadline immediately before invoking the adapter. Verify zero writes, a visible failure and consistent terminal state for pre-dispatch expiry. Verify one call for a timely success. If a dispatched write loses its response, retain uncertainty and require reconciliation. Leave denial available without any write.
+
+### Remaining local follow-ups
+
+- [ ] F04. Hold a same-owner status refresh open and prove ordinary chat can read cached capability metadata independently. Preserve serialized mutations and live authorization checks.
+- [ ] F05 and F06. Test denial after two minutes of healthy waiting using fake time. Exercise ConnectionService and ComposioClient together for callback identity, expiry during polling and replay.
+- [ ] F08. Test a type-compatible cycle and an incompatible edge separately. Require distinct errors instead of accepting either with one regex.
+- [ ] F09. Complete the web Photos Picker handoff, polling, cancellation, expiry and selection return. Test all 15 app workflows against mock providers, including revoked access and write decisions where applicable. Keep live results separate.
+- [ ] F10. Share workflow input schemas through contracts, separate planner and executor responsibilities, and rerun the full verification section on the final revision.
 
 ## How to use this ledger
 
@@ -22,7 +58,7 @@ Use this evidence format for each item.
 
 ### F01 · Require consent for every mutation · C4, D1, D4
 
-- [x] Enforce approval policy in graph validation and immediately before provider dispatch.
+- [ ] Enforce approval policy in graph validation and immediately before provider dispatch.
   > 2026-12-19T15:36Z · mock + local Rivet · `vitest run src/workflows.test.ts -t F01` & `src/runtime.test.ts` · Before: `validateWorkflowGraph` returned `true` for direct `trigger -> slack.message.post` with no approval gate. After: catalog-driven `requiresApproval` validation rejects ungated writes and blanket gates (1 gate = max 1 write), `executeWorkflowRun` revalidates persisted versions and blocks mutating actions outside bound `stageBoundWrite`/`respondApproval`, approvals bind owner/bot/run/occurrence/version/node/connectionId/destination/payloadHash and show app/account/destination/payload preview, reconnect invalidates stale approval (0 calls), simultaneous approvals + replay make 1 call, two writes pause separately at each gate, HTTP rejects ungated POST with 400. · `packages/contracts/src/workflow.ts`, `packages/providers/src/connections.ts`, `apps/api/src/tools.ts`, `apps/api/src/workflows.ts`, `apps/api/src/actor.ts` · Live external verification blocked in F11.
 
 **Reproduce.** With a local fixture Slack account, submit a trigger connected directly to a configured Slack post. The reviewed executor called the adapter once and stored zero approvals. A normal gated denial made zero calls.
@@ -33,7 +69,7 @@ Use this evidence format for each item.
 
 ### F02 · Recover persisted work safely · D4
 
-- [x] Restore execution at the last durable step and make ambiguous outcomes visible.
+- [ ] Restore execution at the last durable step and make ambiguous outcomes visible.
   > 2026-12-19T15:38Z · mock + unit (Rivet `onWake` wired) · `vitest run src/workflows.test.ts` · Before: redelivering an occurrence with a persisted `running` checkpoint returned the stale `running` record with 5 pending steps without resuming. After: `executeWorkflowRun` distinguishes terminal/waiting duplicates, pauses uncertain writes as `interrupted` without retrying, resets crashed safe reads (bounded at 3 attempts), resumes from pending steps preserving completed trigger/read attempts, retries transient 429/503 reads once, propagates cancellation mid-action and after approval, and `actor.ts:onWake` re-queues safe workflow runs while interrupting uncertain ones. · `apps/api/src/workflows.ts`, `apps/api/src/actor.ts`, `apps/api/src/workflows.test.ts` · Note: live Rivet process-kill restart test will also run under F10 full integration verification.
 
 **Reproduce.** Stop after saving a completed trigger. Load the checkpoint in a fresh process and deliver the same occurrence. The existing-run shortcut returned a running record with five pending steps. This probe covered executor state only.
@@ -57,7 +93,7 @@ Use this evidence format for each item.
 
 ### F04 · Isolate chat from provider outages · B1, B2
 
-- [x] Make an ordinary turn independent of unrelated account refreshes.
+- [ ] Make an ordinary turn independent of unrelated account refreshes.
   > 2026-12-19T15:46Z · mock + local Rivet · `typecheck`, `@loomy/providers test` (11/11), `vitest run src/runtime.test.ts -t "F04"` (1 passed / 21 skipped) · Before: ordinary turns awaited `broker.list(ownerId)` serially before entering `runPiTurn`, failing immediately with `provider_error` when connector status returned 503. After: `ConnectionService.listCached` serves persisted apps without live status calls, `observeStatus` bounds live refreshes (`statusTimeoutMs=5000`, returning 504/503 without revoking connected accounts), `actor.ts` runs bounded `listCached` discovery (2s cap) before `runPiTurn` while keeping live checks on activation and tool execution, `hydrateConnections` uses cached reads for drafts/lists, and `F04/B1` verifies fresh and existing bot turns through HTTP, history, and event stream parity without calling `broker.list`. · `packages/providers/src/connections.ts`, `packages/providers/src/providers.test.ts`, `apps/api/src/workflows.ts`, `apps/api/src/actor.ts`, `apps/api/src/runtime.test.ts` · Live signed-in B1 verification blocked in F11.
 
 **Reproduce.** Configure a mock account whose status call times out or returns 503. Send an ordinary prompt. The [actor](../apps/api/src/actor.ts) awaits a serial account refresh before entering the model timeout. The original signed-in failure remains unconfirmed.
@@ -66,7 +102,7 @@ Use this evidence format for each item.
 
 ### F05 · Keep valid waits subscribed · B3, B4
 
-- [x] Recover stalled streams without abandoning healthy queued or waiting runs.
+- [ ] Recover stalled streams without abandoning healthy queued or waiting runs.
   > 2026-12-19T15:50Z · unit + fake wait simulation · `@loomy/web typecheck`, `@loomy/web test` (13/13) · Before: `followRunEvents` incremented `snapshotRetries` on valid quiet non-terminal snapshots (stopping before approval) and had no timeout on JSON snapshot fetches (hanging 3s test timeout). After: `recoverSnapshot` bounds each snapshot request with `snapshotTimeoutMs` (`AbortSignal.any`), resets error retries/backoff on valid snapshots so healthy `queued`/`waiting` runs stay observed past 6 snapshots and 2+ minutes, retries only real transport/HTTP/timeout errors with backoff, preserves late artifacts and ordered dedup, rejects cross-run events, cancels cleanly on abort, and exports shared `terminalRunStatuses` reused by `use-run-events.ts`. · `apps/web/src/lib/api.ts`, `apps/web/src/lib/use-run-events.ts`, `apps/web/tests/events.test.ts` · Full browser queue/bot-switch/refresh suite runs in F10.
 
 **Reproduce.** Send only SSE heartbeats and six valid unchanged waiting snapshots, then approve. The subscriber stopped before the decision. A separate hanging JSON request required external cancellation.
@@ -75,7 +111,7 @@ Use this evidence format for each item.
 
 ### F06 · Enforce account identity and authorization expiry · C1, C2, C3, C4
 
-- [x] Resolve the correct active app and account on every path.
+- [ ] Resolve the correct active app and account on every path.
   > 2026-12-19T16:05Z · mock + unit · `typecheck`, `@loomy/providers test` (12/12) · Before: `actor.ts` `mail` bridge selected `(await gmail.list(ownerId))[0]` instead of filtering for Gmail, `ConnectionService.read`/`requestDraft` accepted non-mail connections (Slack passed assertion without rejecting), and `ConnectionService.refresh` promoted expired pending attempts (`+16 min`) if the broker returned `connected`. After: `actor.ts` uses `resolveOwnerConnection(gmail, ownerId, "gmail")` for both read and draft requests, `ConnectionService.requireMailAccount` rejects non-mail connections (400), `ConnectionService.refresh` enforces pending `attemptExpiresAt` before polling/promoting while preserving already-connected accounts past their original attempt deadline, and `composio.test.ts` covers Slack-before-Gmail, expired pending attempt, connected account survival, revoke/reconnect, cross-owner isolation, and `ComposioClient.verifyCallback` ordering. · `packages/providers/src/connections.ts`, `packages/providers/src/composio.test.ts`, `apps/api/src/actor.ts` · Live OAuth callback/consent verification blocked in F11.
 
 **Reproduce.** Connect Slack before Gmail. The Gmail tool selects row zero. Advance a pending authorization by 16 minutes and return active from the mock broker. The service promotes the expired attempt.
@@ -95,7 +131,7 @@ Use this evidence format for each item.
 
 ### F08 · Pin the version displayed in chat · D2, D3, D6
 
-- [x] Keep the rendered graph, saved version, approval and executed version consistent.
+- [ ] Keep the rendered graph, saved version, approval and executed version consistent.
   > 2026-12-19T16:10Z · fixture + local Rivet · `typecheck`, `vitest run src/workflows.test.ts` (11/11), `vitest run src/runtime.test.ts -t "F08"` (1 passed / 22 skipped) · Before: `workflow-card.tsx` posted to `/run` with no version, `http.ts` ignored any version body, `workflows.ts:snapshotFor` silently fell back to the latest version when passed a nonexistent version, `workflow-card.tsx` overlaid mismatched `latestRun` step badges, and `chat.spec.ts` wrote routine screenshots into tracked `docs/workflow-review/`. After: `POST /workflows/:id/run` accepts strict optional `{ version }`, `GET /workflows/:id?version=N` validates the requested version, `snapshotFor`/`getWorkflow` return 404 for nonexistent versions and scope `latestRun` to the displayed version, `workflow-card.tsx` sends `{ version: snap.version.version }` and only overlays matching run steps, and `chat.spec.ts` defaults routine screenshots to `test-results/workflow-review` (honoring `LOOMY_SCREENSHOT_DIR`), supplies quoted `"meeting notes"`, checks `/compatible|cycle/i` on invalid edge, asserts `{ version: 3 }` request payload, and verifies `"demo-page-9"` in Approval preview. · `apps/api/src/workflows.ts`, `apps/api/src/http.ts`, `apps/api/src/runtime.test.ts`, `apps/web/src/components/workflow-card.tsx`, `apps/web/e2e/chat.spec.ts` · Full browser E2E run executes in F10.
 
 **Reproduce.** Keep v1 visible, edit to v2 and click Run on v1. The [card](../apps/web/src/components/workflow-card.tsx) posts without a version and the [route](../apps/api/src/http.ts) uses the latest version.
@@ -115,7 +151,7 @@ At review, the tool registry covered Calendar list, Drive search, Slack, GitHub 
 
 ### F10 · Consolidate shared logic and stabilize tests · R1
 
-- [x] Address the standards findings alongside the relevant fixes and finish the local suite.
+- [ ] Address the standards findings alongside the relevant fixes and finish the local suite.
   > 2026-12-19T16:28Z · local + Rivet + Chromium · `pnpm typecheck` PASS; `pnpm lint` PASS; `pnpm test` PASS (prototype 17/17, web 13/13, providers 14/14, api unit 47/47, env validator 6/6); `pnpm build` PASS (Next.js 16.4.5); `pnpm test:integration` PASS (16 passed / 7 skipped: `LOOMY_TEST_NATIVE_CRON`, `LOOMY_TEST_LONG_RUN`, 5 paid Sarvam smoke tests); `LOOMY_TEST_NATIVE_CRON=1 LOOMY_TEST_LONG_RUN=1 pnpm test:integration` PASS at `0c875b2` (18 passed / 5 skipped, cron 50.1s, long-run 128.0s, push retry 15.6s); `pnpm test:browser` passed 36/38 then fixed `signInAvatars` ref & apostrophe quote bug (`4d7a39e`, `0c875b2`) and re-ran both passing 2/2 (38/38 total; zero dirty tracked screenshots); `bash deploy/rollout.test.sh` PASS; `python3 -B deploy/prepare-env.test.py` 5/5 PASS; `node --test deploy/validate-env.test.mjs` 6/6 PASS. · `apps/api/src/workflows.ts`, `apps/api/src/actor.ts`, `apps/api/src/state.ts`, `apps/web/src/lib/api.ts`, `apps/api/src/runtime.test.ts`, `apps/web/e2e/chat.spec.ts`, `packages/contracts/src/apps.ts`, `packages/contracts/src/index.ts` · Follow-up cleanup noted: split `workflows.ts` (988 lines), move `workflowDraftInput` into contracts, re-run `test:browser` after `features.tsx` copy edit at `6d5d973`.
 
 Use one draft/save/event path for fixture and model tools. Put shared workflow inputs and approval types in contracts. Centralize capability input rules and terminal statuses. Separate planner parsing from execution where it improves reuse. Document lifecycle decisions. Preserve existing actor data and public routes.

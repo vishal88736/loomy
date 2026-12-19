@@ -1,17 +1,23 @@
-# Implementation prompt
+# Loomy repair prompt after independent verification
 
-Copy the following into the coding agent from the Loomy repository root.
+Paste this block into the coding agent from the Loomy repository root.
 
 ```text
-Implement the repairs in docs/connected-workflows-fixes.md. Start coding in this session and continue through every independently achievable item.
+Fix the three workflow failures independently reproduced at 24584e1. Implement and verify the repairs in this session. Keep the 16 existing repair commits. Read AGENTS.md, PLAN.md and the “Independent verification at 24584e1” section of docs/connected-workflows-fixes.md first. Use docs/production-handoff.md for the original requirements.
 
-Read AGENTS.md, PLAN.md, docs/production-handoff.md and the repair ledger first. Check git status and verify that the current branch contains the reviewed commit 66af2ed. Preserve unrelated work. Use a dedicated fix branch based on feat/connected-workflows, or resume the existing repair branch. Keep the original implementation history intact.
+Check git status and git merge-base --is-ancestor 24584e1 HEAD. Work on fix/connected-workflows-repairs or a descendant containing this prompt. Preserve unrelated changes. If the current checkout lacks the fixes, locate the repair branch before editing. Use Matt Pocock’s diagnosing-bugs and tdd skills. Start with the first unfinished case below. Add a permanent failing regression, capture the observed failure, fix the underlying behavior, then run the focused checks and commit each verified change. If a case already passes, prove it with the same regression.
 
-Start with F01. Reproduce the unapproved Slack write using a fixture and a failing test that counts provider calls. Fix validation and execution before moving on. Use the same test-first process for each remaining defect. Implement the underlying behavior across contracts, API, persistence, UI and tests wherever applicable. Follow the acceptance criteria in the repair ledger. Use Matt Pocock’s diagnosing-bugs, tdd and code-review skills where available.
+1. F02 restart. Stop a dedicated local Rivet child immediately after the fixture write returns and before success is saved. Restart on the same storage. Reconcile the waiting chat and uncertain workflow, prevent a second write and prove a follow-up message completes. Also prove that a genuine unanswered approval survives restart. A serialized unit fixture alone cannot close this case.
 
-Keep the ledger current. Record evidence and commit each verified piece using AGENTS.md conventions. Resume from the first unfinished item after any interruption. When blocked, document the exact dependency and continue independent work. Preserve existing tests and add coverage for each failure. Keep mock, browser, local restart and live evidence separate.
+2. F01 edited approvals. Stage a Slack post to channel A, save an edit targeting B, then approve the old card. Assert zero calls to either channel. Require a fresh preview and decision for B. Cover both edit paths, both decision routes and an edit during a delayed account lookup.
 
-Run the complete verification section, then review the full repair diff against 66af2ed. Report each F01–F11 item and original planner task as passed, failed or unverified, with commands, results, commits, evidence paths, remaining risks and rollback instructions. State whether release is blocked.
+3. F02 deadlines. Advance a controlled clock across the deadline during each asynchronous pre-dispatch check. Prevent late writes at the actual provider boundary and preserve the deadline across restart. Distinguish expiry before dispatch from an unknown outcome after dispatch. Verify call counts, persisted approvals, step status, chat history and queue release.
 
-Keep changes local. Do not merge, push, deploy, change cloud resources, perform production OAuth or send external messages or writes without explicit authorization. Never expose credentials. Do not claim live success from fixtures or public health checks.
+Use the ledger’s detailed acceptance criteria for all three. Count actual fixture adapter calls across processes. Keep failure injection in the test harness. Do not weaken assertions, extend timeouts to hide failures or discard persisted state. Update the ledger with red and green evidence. Close F02 only when both F02 cases pass.
+
+Then finish the remaining local follow-ups listed in the ledger. Continue independent work if a dependency is unavailable. Run every command in the verification section on the same final code revision, including a full Playwright run and extended local integration. Use Matt Pocock’s code-review skill to review the complete repair diff against 24584e1. Fix any regressions and repeat affected checks before handing off.
+
+Report branch, HEAD, commits, changed files, before/after results per case, exact commands, counts, skips, redacted evidence paths, remaining blockers and release decision. Separate local fixture, real local restart and live-provider evidence. Keep F11 open until authorized live acceptance succeeds.
+
+Keep work local. Do not push, merge, deploy, change cloud resources, perform production OAuth, send messages or make live external writes without explicit authorization. Use synthetic data and isolated temporary storage. Keep credentials out of logs and artifacts.
 ```
