@@ -9,7 +9,7 @@ import * as metering from "./usage.js";
 import * as pi from "./pi.js";
 import { registry } from "./actor.js";
 import { createHandler } from "./http.js";
-import { ConnectionService, ProviderError, createProviderRouter } from "@loomy/providers";
+import { ConnectionService, FixtureStore, ProviderError, createProviderRouter } from "@loomy/providers";
 import type { Bot, Run, ReplyTarget, RunEvent, Schedule, PlanUsage } from "@loomy/contracts";
 
 // Never contact a push provider from the local actor suite.
@@ -702,6 +702,15 @@ test("F08: run endpoint pins the requested version and rejects nonexistent versi
     edges: v1.version.edges,
   }));
 
+  // Pinning a historical version must never bypass authentication or ownership.
+  const runPath = `${path}/workflows/${v1.workflow.id}/run`;
+  const unsigned = await handler(new Request("http://localhost/api/loomy/" + runPath, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version: 1 }),
+  }));
+  expect(unsigned.status).toBe(401);
+  expect((await request(runPath, "POST", { version: 1 }, "fixture-bob")).status).toBe(404);
+  expect(await parsed(await request(`${path}/runs`))).toEqual([]);
+
   // Nonexistent version must be rejected instead of falling back to v2.
   const badVersion = await request(`${path}/workflows/${v1.workflow.id}/run`, "POST", { version: 99 });
   expect(badVersion.status).toBe(404);
@@ -783,4 +792,14 @@ test("F01: chat edit invalidates pending approval across both chat and workflow 
   expect(doubleApprove.filter((res) => res.status === 200)).toHaveLength(1);
   expect(doubleApprove.filter((res) => res.status === 404)).toHaveLength(1);
   await expect.poll(async () => (await alice.events(bot.id, wfRun2Host.id, 0))?.run.status, { timeout: 5000 }).toBe("completed");
+
+  // Reopen the synthetic destination independently of the workflow journal.
+  const finished = await alice.getWorkflow(bot.id, wfId, 2);
+  const gate = finished?.latestRun?.steps.find(step => step.nodeId === "approval");
+  if (!gate?.connectionId) throw new Error("Missing Notion connection");
+  const reader = new ConnectionService(new FixtureStore(storage));
+  const destination = await reader.requireAccount("fixture-alice", gate.connectionId);
+  expect(gate.input).toMatchObject({ pageId: "demo-page-9", text: expect.stringContaining("Product roadmap sync") });
+  expect(destination.notionBlocks).toEqual([gate.input]);
+  await expect(reader.requireAccount("fixture-bob", gate.connectionId)).rejects.toMatchObject({ status: 404 });
 });
