@@ -1,6 +1,6 @@
 /** Narrowly typed capability tools, untrusted-data framing, and bound write approvals. */
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
-import { obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, num, obj, opt, str, union, bool } from "@earendil-works/pi-schema";
 import type { ActionApproval, AppId, CapabilityId } from "@loomy/contracts";
 import { APP_BY_ID, CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import { hashPayload, ProviderError, type ConnectionService } from "@loomy/providers";
@@ -71,6 +71,11 @@ export function validateDestination(app: AppId, raw: string): string {
         throw new ProviderError(400, "Use primary or a valid calendar ID");
       }
       return destination;
+    case "google-tasks":
+      if (destination !== "@default" && !/^[A-Za-z0-9_-]{3,128}$/.test(destination)) {
+        throw new ProviderError(400, "Use @default or a valid task list ID");
+      }
+      return destination;
     default:
       if (!/^[A-Za-z0-9_.:!/-]{1,160}$/.test(destination)) throw new ProviderError(400, "Invalid target identifier");
       return destination;
@@ -128,18 +133,38 @@ export type CapabilityBridge = {
   requestWrite(app: AppId, capability: CapabilityId, destination: string, payload: Record<string, unknown>, summary: string, preview?: string): Promise<string>;
 };
 
-/** Install narrowly typed tools for enabled capabilities into a Pi Durable registry. */
+/** Install narrowly typed tools for all enabled non-Gmail capabilities into a Pi Durable registry. */
 export function installCapabilityTools(registry: ReturnType<typeof createRegistry>, bridge: CapabilityBridge) {
   const enabled = new Set(bridge.enabledApps);
   const tools = [];
+  const readTool = (app: AppId, capability: CapabilityId) =>
+    async (args: Record<string, unknown>) => ({
+      output: [{ type: "text" as const, text: frameUntrusted(app, await bridge.executeRead(app, capability, args)) }],
+    });
+
   if (enabled.has("google-calendar")) {
-    tools.push(defineTool({
-      name: "calendar_list_events",
-      description: "List upcoming Google Calendar events in a bounded window.",
-      parameters: obj({ timeMin: opt(str()), timeMax: opt(str()) }),
-      replay: "safe",
-      execute: async (args) => ({ output: [{ type: "text" as const, text: frameUntrusted("google-calendar", await bridge.executeRead("google-calendar", "calendar.list", args)) }] }),
-    }));
+    tools.push(
+      defineTool({
+        name: "calendar_list_events",
+        description: "List upcoming Google Calendar events in a bounded window.",
+        parameters: obj({ timeMin: opt(str()), timeMax: opt(str()) }),
+        replay: "safe",
+        execute: readTool("google-calendar", "calendar.list"),
+      }),
+      defineTool({
+        name: "calendar_request_event",
+        description: "Stage an approval-gated Google Calendar event creation.",
+        parameters: obj({
+          summary: str({ minLength: 1, maxLength: 200 }),
+          start: str({ minLength: 1, maxLength: 64 }),
+          end: str({ minLength: 1, maxLength: 64 }),
+        }),
+        replay: "safe",
+        execute: async ({ summary, start, end }) => ({
+          output: [{ type: "text" as const, text: await bridge.requestWrite("google-calendar", "calendar.create", "primary", { summary, start, end }, `Create Calendar event: ${summary}`, `${start} to ${end}`) }],
+        }),
+      }),
+    );
   }
   if (enabled.has("google-drive")) {
     tools.push(defineTool({
@@ -147,8 +172,175 @@ export function installCapabilityTools(registry: ReturnType<typeof createRegistr
       description: "Search Google Drive files by query and return authorized links.",
       parameters: obj({ query: str({ minLength: 1, maxLength: 200 }) }),
       replay: "safe",
-      execute: async ({ query }) => ({ output: [{ type: "text" as const, text: frameUntrusted("google-drive", await bridge.executeRead("google-drive", "drive.search", { query })) }] }),
+      execute: ({ query }) => readTool("google-drive", "drive.search")({ query }),
     }));
+  }
+  if (enabled.has("google-docs")) {
+    tools.push(
+      defineTool({
+        name: "docs_read_document",
+        description: "Read text from a selected Google Doc.",
+        parameters: obj({ documentId: str({ minLength: 3, maxLength: 128 }) }),
+        replay: "safe",
+        execute: ({ documentId }) => readTool("google-docs", "docs.read")({ documentId }),
+      }),
+      defineTool({
+        name: "docs_request_create",
+        description: "Stage an approval-gated Google Doc creation.",
+        parameters: obj({ title: str({ minLength: 1, maxLength: 200 }) }),
+        replay: "safe",
+        execute: async ({ title }) => ({
+          output: [{ type: "text" as const, text: await bridge.requestWrite("google-docs", "docs.create", "new", { title }, `Create Google Doc: ${title}`, title) }],
+        }),
+      }),
+    );
+  }
+  if (enabled.has("google-sheets")) {
+    tools.push(
+      defineTool({
+        name: "sheets_read_range",
+        description: "Read cell values from a selected Google Sheets range.",
+        parameters: obj({ spreadsheetId: str({ minLength: 3, maxLength: 128 }), range: str({ minLength: 3, maxLength: 85 }) }),
+        replay: "safe",
+        execute: ({ spreadsheetId, range }) => readTool("google-sheets", "sheets.read")({ spreadsheetId, range }),
+      }),
+      defineTool({
+        name: "sheets_request_append",
+        description: "Stage an approval-gated row append to a Google Sheets range.",
+        parameters: obj({
+          spreadsheetId: str({ minLength: 3, maxLength: 128 }),
+          range: str({ minLength: 3, maxLength: 85 }),
+          values: arr(union([str({ maxLength: 500 }), num(), bool()]), { minItems: 1, maxItems: 50 }),
+        }),
+        replay: "safe",
+        execute: async ({ spreadsheetId, range, values }) => ({
+          output: [{ type: "text" as const, text: await bridge.requestWrite("google-sheets", "sheets.append", spreadsheetId, { spreadsheetId, range, values }, `Append row to ${spreadsheetId} (${range})`, JSON.stringify(values)) }],
+        }),
+      }),
+    );
+  }
+  if (enabled.has("google-slides")) {
+    tools.push(
+      defineTool({
+        name: "slides_read_presentation",
+        description: "Read slide titles from a selected Google Slides presentation.",
+        parameters: obj({ presentationId: str({ minLength: 3, maxLength: 128 }) }),
+        replay: "safe",
+        execute: ({ presentationId }) => readTool("google-slides", "slides.read")({ presentationId }),
+      }),
+      defineTool({
+        name: "slides_request_create",
+        description: "Stage an approval-gated Google Slides presentation creation.",
+        parameters: obj({ title: str({ minLength: 1, maxLength: 200 }) }),
+        replay: "safe",
+        execute: async ({ title }) => ({
+          output: [{ type: "text" as const, text: await bridge.requestWrite("google-slides", "slides.create", "new", { title }, `Create Google Slides: ${title}`, title) }],
+        }),
+      }),
+    );
+  }
+  if (enabled.has("google-meet")) {
+    tools.push(defineTool({
+      name: "meet_request_space",
+      description: "Stage an approval-gated Google Meet space creation with join-link read-back verification.",
+      parameters: obj({}),
+      replay: "safe",
+      execute: async () => ({
+        output: [{ type: "text" as const, text: await bridge.requestWrite("google-meet", "meet.create", "new", {}, "Create Google Meet space", "Create a new Google Meet space and verify its join link.") }],
+      }),
+    }));
+  }
+  if (enabled.has("google-photos")) {
+    tools.push(
+      defineTool({
+        name: "photos_open_picker",
+        description: "Create a Google Photos Picker session so the user can explicitly select photos.",
+        parameters: obj({}),
+        replay: "safe",
+        execute: () => readTool("google-photos", "photos.pick")({}),
+      }),
+      defineTool({
+        name: "photos_get_selection",
+        description: "Retrieve media items selected by the user in a Google Photos Picker session.",
+        parameters: obj({ sessionId: str({ minLength: 3, maxLength: 128 }) }),
+        replay: "safe",
+        execute: ({ sessionId }) => readTool("google-photos", "photos.get_selection")({ sessionId }),
+      }),
+    );
+  }
+  if (enabled.has("google-tasks")) {
+    tools.push(
+      defineTool({
+        name: "tasks_list",
+        description: "List tasks from a selected Google Tasks list.",
+        parameters: obj({ taskListId: opt(str({ minLength: 3, maxLength: 128 })) }),
+        replay: "safe",
+        execute: (args) => readTool("google-tasks", "tasks.list")(args),
+      }),
+      defineTool({
+        name: "tasks_request_create",
+        description: "Stage an approval-gated Google Task creation.",
+        parameters: obj({
+          title: str({ minLength: 1, maxLength: 200 }),
+          taskListId: opt(str({ minLength: 3, maxLength: 128 })),
+          notes: opt(str({ maxLength: 1000 })),
+        }),
+        replay: "safe",
+        execute: async ({ title, taskListId, notes }) => {
+          const dest = taskListId ?? "@default";
+          return {
+            output: [{ type: "text" as const, text: await bridge.requestWrite("google-tasks", "tasks.create", dest, { title, ...(taskListId ? { taskListId } : {}), ...(notes ? { notes } : {}) }, `Create task: ${title}`, notes ?? title) }],
+          };
+        },
+      }),
+    );
+  }
+  if (enabled.has("google-contacts")) {
+    tools.push(defineTool({
+      name: "contacts_search",
+      description: "Search authorized Google Contacts by name or email.",
+      parameters: obj({ query: str({ minLength: 1, maxLength: 120 }) }),
+      replay: "safe",
+      execute: ({ query }) => readTool("google-contacts", "contacts.search")({ query }),
+    }));
+  }
+  if (enabled.has("google-forms")) {
+    tools.push(
+      defineTool({
+        name: "forms_read",
+        description: "Read questions and metadata for a selected Google Form.",
+        parameters: obj({ formId: str({ minLength: 3, maxLength: 128 }) }),
+        replay: "safe",
+        execute: ({ formId }) => readTool("google-forms", "forms.read")({ formId }),
+      }),
+      defineTool({
+        name: "forms_summarize",
+        description: "Read and summarize bounded response answers for a selected Google Form.",
+        parameters: obj({ formId: str({ minLength: 3, maxLength: 128 }) }),
+        replay: "safe",
+        execute: ({ formId }) => readTool("google-forms", "forms.summarize")({ formId }),
+      }),
+    );
+  }
+  if (enabled.has("google-chat")) {
+    tools.push(
+      defineTool({
+        name: "chat_list_spaces",
+        description: "List Google Chat spaces accessible to the connected account.",
+        parameters: obj({}),
+        replay: "safe",
+        execute: () => readTool("google-chat", "chat.spaces.list")({}),
+      }),
+      defineTool({
+        name: "chat_request_message",
+        description: "Stage an approval-gated Google Chat space message.",
+        parameters: obj({ spaceName: str({ minLength: 10, maxLength: 80 }), text: str({ minLength: 1, maxLength: 2000 }) }),
+        replay: "safe",
+        execute: async ({ spaceName, text }) => ({
+          output: [{ type: "text" as const, text: await bridge.requestWrite("google-chat", "chat.message.create", spaceName, { spaceName, text }, `Post Google Chat message to ${spaceName}`, text) }],
+        }),
+      }),
+    );
   }
   if (enabled.has("slack")) {
     tools.push(
@@ -157,7 +349,7 @@ export function installCapabilityTools(registry: ReturnType<typeof createRegistr
         description: "Read a permitted Slack thread.",
         parameters: obj({ channel: str({ minLength: 5, maxLength: 32 }), threadTs: str({ minLength: 1, maxLength: 40 }) }),
         replay: "safe",
-        execute: async (args) => ({ output: [{ type: "text" as const, text: frameUntrusted("slack", await bridge.executeRead("slack", "slack.thread.read", args)) }] }),
+        execute: (args) => readTool("slack", "slack.thread.read")(args),
       }),
       defineTool({
         name: "slack_request_post",
@@ -175,7 +367,7 @@ export function installCapabilityTools(registry: ReturnType<typeof createRegistr
         description: "List open issues in an owner/repo repository.",
         parameters: obj({ repo: str({ minLength: 3, maxLength: 160 }) }),
         replay: "safe",
-        execute: async ({ repo }) => ({ output: [{ type: "text" as const, text: frameUntrusted("github", await bridge.executeRead("github", "github.issues.list", { repo })) }] }),
+        execute: ({ repo }) => readTool("github", "github.issues.list")({ repo }),
       }),
       defineTool({
         name: "github_request_issue",
@@ -193,7 +385,7 @@ export function installCapabilityTools(registry: ReturnType<typeof createRegistr
         description: "Search shared Notion pages.",
         parameters: obj({ query: str({ minLength: 1, maxLength: 200 }) }),
         replay: "safe",
-        execute: async ({ query }) => ({ output: [{ type: "text" as const, text: frameUntrusted("notion", await bridge.executeRead("notion", "notion.pages.search", { query })) }] }),
+        execute: ({ query }) => readTool("notion", "notion.pages.search")({ query }),
       }),
       defineTool({
         name: "notion_request_append",
@@ -207,4 +399,5 @@ export function installCapabilityTools(registry: ReturnType<typeof createRegistr
   if (tools.length) {
     registry.install(defineExtension({ name: "loomy-capabilities", tools }));
   }
+  return tools;
 }

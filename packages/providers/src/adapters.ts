@@ -312,12 +312,48 @@ export async function invokeAdapter(
 
     case "forms.summarize": {
       const formId = assertMatch(args.formId, ID_RE, "formId");
-      if (!isLive) return { formId, responseCount: 2, summary: "2 demo responses recorded." };
-      const res = await proxy<{ responses?: { responseId?: string; createTime?: string }[] }>(
+      if (!isLive) {
+        return {
+          formId,
+          responseCount: 2,
+          answeredQuestions: { q1: { Great: 1, Good: 1 } },
+          summary: "2 demo responses: q1: Great (1), Good (1).",
+        };
+      }
+      type FormResponse = {
+        responseId?: string;
+        createTime?: string;
+        answers?: Record<string, { questionId?: string; textAnswers?: { answers?: { value?: string }[] } }>;
+      };
+      const res = await proxy<{ responses?: FormResponse[] }>(
         "google-forms", `https://forms.googleapis.com/v1/forms/${encodeURIComponent(formId)}/responses?pageSize=25`, "GET",
       );
-      const count = (res.responses ?? []).length;
-      return { formId, responseCount: count, summary: `Fetched ${count} form response(s).` };
+      const responses = (res.responses ?? []).slice(0, 25);
+      const answeredQuestions: Record<string, Record<string, number>> = {};
+      for (const response of responses) {
+        for (const [qKey, answer] of Object.entries(response.answers ?? {})) {
+          const qId = (answer.questionId ?? qKey).slice(0, 64);
+          const counts = (answeredQuestions[qId] ??= {});
+          for (const item of answer.textAnswers?.answers ?? []) {
+            const val = typeof item.value === "string" ? item.value.trim().slice(0, 120) : "";
+            if (!val) continue;
+            if (Object.keys(counts).length >= 20 && !(val in counts)) continue;
+            counts[val] = (counts[val] ?? 0) + 1;
+          }
+        }
+      }
+      const segments = Object.entries(answeredQuestions).slice(0, 10).map(([qId, counts]) => {
+        const top = Object.entries(counts)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 5)
+          .map(([val, n]) => `${val} (${n})`)
+          .join(", ");
+        return `${qId}: ${top || "no text answers"}`;
+      });
+      const summary = segments.length
+        ? `${responses.length} form response(s): ${segments.join("; ")}.`
+        : `${responses.length} form response(s) with no text answers.`;
+      return { formId, responseCount: responses.length, answeredQuestions, summary: summary.slice(0, 1500) };
     }
 
     case "chat.spaces.list": {

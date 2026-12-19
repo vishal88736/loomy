@@ -380,6 +380,24 @@ function resolveWriteRequest(node: WorkflowNode, summaryText: string): { destina
       const spaceName = validateDestination(app, String(node.config.spaceName ?? ""));
       return { destination: spaceName, payload: { ...node.config, spaceName, text: String(node.config.text ?? summaryText) } };
     }
+    case "docs.create":
+      return { destination: "new", payload: { ...node.config, title: String(node.config.title ?? node.label) } };
+    case "slides.create":
+      return { destination: "new", payload: { ...node.config, title: String(node.config.title ?? node.label) } };
+    case "meet.create":
+      return { destination: "new", payload: { ...node.config } };
+    case "sheets.append": {
+      const spreadsheetId = validateDestination(app, String(node.config.spreadsheetId ?? ""));
+      return { destination: spreadsheetId, payload: { ...node.config, spreadsheetId } };
+    }
+    case "tasks.create": {
+      const taskListId = validateDestination(app, String(node.config.taskListId ?? "@default"));
+      return { destination: taskListId, payload: { ...node.config, taskListId, title: String(node.config.title ?? node.label) } };
+    }
+    case "calendar.create": {
+      const calendarId = validateDestination(app, String(node.config.calendarId ?? "primary"));
+      return { destination: calendarId, payload: { ...node.config, calendarId, summary: String(node.config.summary ?? node.label) } };
+    }
     default: {
       const rawDest = String(node.config.spreadsheetId ?? node.config.taskListId ?? node.config.calendarId ?? node.app ?? "default");
       const destination = validateDestination(app, rawDest === "google-calendar" ? "primary" : rawDest);

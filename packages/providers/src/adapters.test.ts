@@ -214,3 +214,36 @@ test("C5: Google Photos selection uses Picker API only and fixture adapters work
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("F09: forms.summarize aggregates actual response answers instead of returning only a count", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-forms-sum-"));
+  try {
+    const fetcher: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/v3.1/tool_router/session") return Response.json({ session_id: "trs_f" });
+      if (url.pathname.endsWith("/link")) return Response.json({ connected_account_id: "ca_f", redirect_url: "https://connect.composio.dev/link/f" });
+      if (url.pathname === "/api/v3.1/connected_accounts") {
+        return Response.json({ items: [{ id: "ca_f", status: "ACTIVE", toolkit: { slug: "googleforms" }, is_disabled: false, auth_config: { is_disabled: false } }] });
+      }
+      return Response.json({
+        status: 200,
+        data: {
+          responses: [
+            { responseId: "r1", answers: { q1: { questionId: "q1", textAnswers: { answers: [{ value: "Great" }] } } } },
+            { responseId: "r2", answers: { q1: { questionId: "q1", textAnswers: { answers: [{ value: "Great" }] } } } },
+            { responseId: "r3", answers: { q1: { questionId: "q1", textAnswers: { answers: [{ value: "Good" }] } } } },
+          ],
+        },
+      });
+    };
+    const svc = new ConnectionService(new FixtureStore(dir), new ComposioClient("fake-key", fetcher));
+    await svc.connect("alice", "google-forms");
+    const summary = await executeCapability(svc, "alice", "google-forms", "forms.summarize", { formId: "form_123" }) as { responseCount: number; summary: string; answeredQuestions?: Record<string, Record<string, number>> };
+    assert.equal(summary.responseCount, 3);
+    assert.match(summary.summary, /Great/);
+    assert.match(summary.summary, /Good/);
+    assert.deepEqual(summary.answeredQuestions?.q1, { Great: 2, Good: 1 });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
