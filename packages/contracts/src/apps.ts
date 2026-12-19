@@ -231,7 +231,7 @@ export const REAL_APPS: readonly AppDefinition[] = [
       { id: "photos.pick", app: "google-photos", kind: "write", label: "Open photo picker", description: "Create a Google Photos Picker session for user selection.", requiresApproval: false },
       { id: "photos.get_selection", app: "google-photos", kind: "read", label: "Get selected photos", description: "Retrieve media items selected by the user in the Picker session.", requiresApproval: false },
     ],
-    limitations: "Uses the Photos Picker API. Broad Library listing scopes were retired on March 31, 2025. Exposed via adapters and tools; an embedded web Picker modal is not yet implemented.",
+    limitations: "Uses the Photos Picker API. Broad Library listing scopes were retired on March 31, 2025. Web Picker handoff, polling, cancellation, expiry, and selection UI are implemented locally; live Picker API verification is pending R2.",
   },
   {
     id: "google-tasks",

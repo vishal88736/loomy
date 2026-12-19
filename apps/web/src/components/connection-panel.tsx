@@ -14,6 +14,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, Dia
 import { type ApiClient, message, post } from "@/lib/api";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { PhotosPickerPanel } from "./photos-picker";
 
 const bundledIcons = new Set(["gmail", "googledrive", "googlesheets", "googlecalendar", "slack", "notion", "figma", "linear"]);
 
@@ -67,7 +68,7 @@ export function ConnectionPanel(props: Props) {
   </Dialog>;
 }
 
-function AppList({ api, onClose }: Props & { onClose: () => void }) {
+function AppList({ api, fixture, onClose }: Props & { onClose: () => void }) {
   const list = useRef<HTMLDivElement>(null);
   const atTop = useRef(false);
   const swipe = useSwipeable({
@@ -225,6 +226,9 @@ function AppList({ api, onClose }: Props & { onClose: () => void }) {
               </>}
             </div>
           </div>
+          {app.enabled && app.id === "google-photos" && primary?.status === "connected" && (
+            <PhotosPickerPanel key={primary.id} api={api} connectionId={primary.id} fixture={fixture} />
+          )}
           {accounts.length > 1 && <ul className="mt-2 space-y-1 border-t pt-2 text-xs text-muted-foreground">
             {accounts.map((account) => <li key={account.id} className="flex items-center justify-between gap-2">
               <span>{account.label ?? account.id.slice(0, 8)} · {account.status}</span>

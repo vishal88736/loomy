@@ -1291,3 +1291,42 @@ test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion o
   await expect(page.getByText("Workflow completed.")).toBeVisible();
   await page.screenshot({ path: join(reviewDir, "workflow-completed.png"), animations: "disabled" });
 });
+
+test("F09: Google Photos Picker handoff, cancel, expiry retry, and selection return on desktop and mobile", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await signIn(page);
+  await createBot(page, "Photos bot");
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "Connect apps" });
+  await panel.getByRole("searchbox", { name: "Search apps" }).fill("Google Photos");
+  const card = panel.locator('[data-app-id="google-photos"]');
+  await card.getByRole("button", { name: "Connect Google Photos" }).click();
+  await expect(card.getByText("Google Photos · connected", { exact: true })).toBeVisible();
+
+  // Start picker -> verify safe HTTPS handoff link -> cancel.
+  await card.getByRole("button", { name: "Select photos" }).click();
+  const picker = card.getByTestId("photos-picker-status");
+  await expect(picker).toHaveAttribute("data-status", "pending");
+  const handoff = picker.getByRole("link", { name: "Open Google Photos Picker" });
+  await expect(handoff).toHaveAttribute("href", /^https:\/\//);
+  await expect(handoff).toHaveAttribute("target", "_blank");
+  await expect(handoff).toHaveAttribute("rel", /noopener/);
+  await picker.getByRole("button", { name: "Cancel selection" }).click();
+  await expect(picker).toHaveAttribute("data-status", "cancelled");
+  await expect(picker.getByText("Selection cancelled.")).toBeVisible();
+
+  // Mobile viewport: restart -> expire -> retry -> complete selection -> verify returned item.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await picker.getByRole("button", { name: "Select photos" }).click();
+  await expect(picker).toHaveAttribute("data-status", "pending");
+  await picker.getByRole("button", { name: "Expire demo session" }).click();
+  await expect(picker).toHaveAttribute("data-status", "expired");
+  await expect(picker.getByText("Picker session expired.")).toBeVisible();
+
+  await picker.getByRole("button", { name: "Try again" }).click();
+  await expect(picker).toHaveAttribute("data-status", "pending");
+  await picker.getByRole("button", { name: "Complete demo selection" }).click();
+  await expect(picker).toHaveAttribute("data-status", "ready");
+  await expect(picker.getByText("sample.jpg")).toBeVisible();
+  await expect(picker.getByText("PHOTO", { exact: true })).toBeVisible();
+});

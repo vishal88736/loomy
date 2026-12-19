@@ -23,7 +23,7 @@ Status legend:
 
 - **Google Photos Picker API** (`https://photospicker.googleapis.com/v1/sessions`, scope `https://www.googleapis.com/auth/photospicker.mediaitems.readonly`) is used in Loomy's `google-photos` adapter so users can explicitly select existing photos from their library.
 - Broad **Google Photos Library API** listing scopes (`photoslibrary.readonly`, `photoslibrary.sharing`, `photoslibrary`) were retired on March 31, 2025; the Library API now covers only app-created media (`appendonly`, `readonly.appcreateddata`, `edit.appcreateddata`).
-- Note: Loomy currently exposes `photos_open_picker` and `photos_get_selection` via adapters and registered tools; an embedded browser Picker modal/polling UI is not yet built in the web app.
+- Note: Loomy exposes `photos_open_picker` and `photos_get_selection` via adapters and registered tools, plus a web Photos Picker handoff/polling/cancel/expiry/selection panel (`apps/web/src/components/photos-picker.tsx`) backed by owner-scoped routes under `/api/loomy/connections/:id/photos/sessions`. Verified locally against fixture and mock REST contracts; live Google Photos Picker API verification remains blocked in R2.
 - References: [Photos Library list guide](https://developers.google.com/photos/library/guides/list) · [Photos Picker get started](https://developers.google.com/photos/picker/guides/get-started).
 
 ## Core 15-app operation inventory (C5 / F09)
@@ -39,7 +39,7 @@ All 15 real apps are registered in `@loomy/contracts/apps`, implemented in `pack
 | Google Slides | `googleslides` | `slides.read` (`slides_read_presentation`), `slides.create` (`slides_request_create`, approval) | verified (mocked) | blocked (R2) |
 | Google Calendar | `googlecalendar` | `calendar.list` (`calendar_list_events`), `calendar.create` (`calendar_request_event`, approval) | verified (mocked) | blocked (R2) |
 | Google Meet | `googlemeet` | `meet.create` (`meet_request_space`, approval + read-back) | verified (mocked) | blocked (Workspace + R2) |
-| Google Photos | `googlephotos` | `photos.pick` (`photos_open_picker`), `photos.get_selection` (`photos_get_selection`) | verified (mocked; no embedded Picker UI yet) | blocked (R2) |
+| Google Photos | `googlephotos` | `photos.pick` (`photos_open_picker`), `photos.get_selection` (`photos_get_selection`), web Picker UI (`photos-picker.tsx`) | verified (mocked; handoff, polling, cancel, expiry, selection UI) | blocked (R2) |
 | Google Tasks | `googletasks` | `tasks.list` (`tasks_list`), `tasks.create` (`tasks_request_create`, approval) | verified (mocked) | blocked (R2) |
 | Google Contacts | `googlecontacts` | `contacts.search` (`contacts_search`) | verified (mocked) | blocked (R2) |
 | Google Forms | `googleforms` | `forms.read` (`forms_read`), `forms.summarize` (`forms_summarize`, aggregates answer text) | verified (mocked) | blocked (R2) |

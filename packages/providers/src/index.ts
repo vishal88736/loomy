@@ -7,8 +7,10 @@ import { BrowserService } from "./browser.js";
 import { configuredConnections, configuredGmailConnections, ConnectionService, hashPayload } from "./connections.js";
 import { ComposioClient, TOOLKIT_ALLOWLIST } from "./composio.js";
 import { executeCapability, invokeAdapter } from "./adapters.js";
+import { PhotoPickerService } from "./photos.js";
 import { FixtureStore, ProviderError } from "./store.js";
-export { BrowserService, ComposioClient, configuredConnections, configuredGmailConnections, ConnectionService, executeCapability, FixtureStore, hashPayload, invokeAdapter, ProviderError, TOOLKIT_ALLOWLIST };
+export { BrowserService, ComposioClient, configuredConnections, configuredGmailConnections, ConnectionService, executeCapability, FixtureStore, hashPayload, invokeAdapter, PhotoPickerService, ProviderError, TOOLKIT_ALLOWLIST };
+export type { PhotoPickerItem, PhotoPickerSessionView, PhotoPickerStatus } from "./photos.js";
 export type { Connection, DraftApproval } from "@loomy/contracts";
 
 function json(payload: unknown, status = 200) {
@@ -60,6 +62,7 @@ export function createProviderRouter(options: {dataDir?: string; browserProvider
   const browser = browserProvider === "agentcore" ? createAgentCoreBrowser(store) : new BrowserService(store);
   const connections = toolProvider === "fixture" ? new ConnectionService(store) :
     toolProvider === "composio" ? configuredGmailConnections() : undefined;
+  const photos = connections ? new PhotoPickerService(store, connections) : undefined;
 
   async function catalog(ownerId: string): Promise<CatalogEntry[]> {
     const list = connections ? await connections.list(ownerId) : [];
@@ -126,6 +129,17 @@ export function createProviderRouter(options: {dataDir?: string; browserProvider
       if (resource === "catalog" && parts.length === 3 && req.method === "GET") {
         return json(await catalog(ownerId));
       }
+      if (resource === "connections" && id && action === "photos" && parts[5] === "sessions" && (parts.length === 6 || parts.length === 7 || parts.length === 8)) {
+        if (!photos) return json({ error: unconfiguredMessage("google-photos") }, 503);
+        const sessionId = parts[6];
+        const sessionAction = parts[7];
+        if (!sessionId && req.method === "POST") return json(await photos.create(ownerId, id), 201);
+        if (sessionId && !sessionAction && req.method === "GET") return json(await photos.get(ownerId, id, sessionId));
+        if (sessionId && sessionAction === "cancel" && req.method === "POST") return json(await photos.cancel(ownerId, id, sessionId));
+        if (sessionId && sessionAction === "fixture-complete" && req.method === "POST") return json(await photos.fixtureComplete(ownerId, id, sessionId));
+        if (sessionId && sessionAction === "fixture-expire" && req.method === "POST") return json(await photos.fixtureExpire(ownerId, id, sessionId));
+        return json({ error: "Picker action not found" }, 404);
+      }
       if (resource === "connections" && parts.length <= 5) {
         if (!connections) {
           if (toolProvider === "none" && !id && req.method === "GET") return json([]);
@@ -169,6 +183,6 @@ export function createProviderRouter(options: {dataDir?: string; browserProvider
       return json({ error: "Provider unavailable" }, 503);
     }
   }
-  return { handle, browser, connections, close: () => browser.shutdown() };
+  return { handle, browser, connections, photos, close: () => browser.shutdown() };
 }
 export { chatImages } from "./store.js";

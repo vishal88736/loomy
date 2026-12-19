@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { BrowserService, ConnectionService, FixtureStore, createProviderRouter, ProviderError } from "./index.js";
+import { BrowserService, ConnectionService, FixtureStore, PhotoPickerService, createProviderRouter, ProviderError } from "./index.js";
 
 function status(code: number) {
   return (error: unknown) => error instanceof ProviderError && error.status === code;
@@ -277,6 +277,141 @@ test("F04: listCached skips network refreshes and hanging status checks time out
     assert.equal(cachedWhileLocked[0]?.status, "connected");
     releaseRefresh();
     assert.equal((await pendingRefresh)[0]?.status, "connected");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("F09: Google Photos Picker routes enforce ownership, cancellation, expiry, revocation and live mediaItemsSet polling", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-photos-"));
+  const fixtureRouter = createProviderRouter({ dataDir: dir, browserProvider: "local", toolProvider: "fixture" });
+  try {
+    const photosConn = await (await fixtureRouter.handle("alice", new Request("http://localhost/api/loomy/connections/connect", {
+      method: "POST", body: JSON.stringify({ app: "google-photos" }),
+    })))!.json() as { id: string };
+    const slackConn = await (await fixtureRouter.handle("alice", new Request("http://localhost/api/loomy/connections/connect", {
+      method: "POST", body: JSON.stringify({ app: "slack" }),
+    })))!.json() as { id: string };
+
+    // Wrong app rejected with 400.
+    const wrongApp = await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${slackConn.id}/photos/sessions`, { method: "POST" }));
+    assert.equal(wrongApp?.status, 400);
+
+    // Create picker session and inspect initial pending handoff state.
+    const createdRes = await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions`, { method: "POST" }));
+    assert.equal(createdRes?.status, 201);
+    const created = await createdRes!.json() as { sessionId: string; pickerUri: string; expiresAt: string; status: string };
+    assert.equal(created.status, "pending");
+    assert.match(created.pickerUri, /^https:\/\//);
+    assert.ok(Date.parse(created.expiresAt) > Date.now());
+
+    // Owner and connection isolation enforced.
+    assert.equal((await fixtureRouter.handle("bob", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${created.sessionId}`)))?.status, 404);
+    assert.equal((await fixtureRouter.handle("bob", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${created.sessionId}/cancel`, { method: "POST" })))?.status, 404);
+    assert.equal((await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${slackConn.id}/photos/sessions/${created.sessionId}`)))?.status, 404);
+
+    // Poll while pending, then cancel and confirm selection stays blocked.
+    const polledPending = await (await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${created.sessionId}`)))!.json() as { status: string; items?: unknown[] };
+    assert.equal(polledPending.status, "pending");
+    assert.equal(polledPending.items, undefined);
+
+    const cancelled = await (await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${created.sessionId}/cancel`, { method: "POST" })))!.json() as { status: string };
+    assert.equal(cancelled.status, "cancelled");
+    assert.equal((await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${created.sessionId}/fixture-complete`, { method: "POST" })))?.status, 409);
+    const polledAfterCancel = await (await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${created.sessionId}`)))!.json() as { status: string; items?: unknown[] };
+    assert.equal(polledAfterCancel.status, "cancelled");
+    assert.equal(polledAfterCancel.items, undefined);
+
+    // Second session: fixture-complete -> poll returns selected items via photos.get_selection.
+    const s2 = await (await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions`, { method: "POST" })))!.json() as { sessionId: string };
+    assert.equal((await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${s2.sessionId}/fixture-complete`, { method: "POST" })))?.status, 200);
+    const ready = await (await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${s2.sessionId}`)))!.json() as { status: string; items?: { id: string; filename: string; type: string }[] };
+    assert.equal(ready.status, "ready");
+    assert.equal(ready.items?.[0]?.filename, "sample.jpg");
+    assert.equal((await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${s2.sessionId}/cancel`, { method: "POST" })))?.status, 409);
+
+    // Third session: expired session fails closed and does not return items.
+    const s3 = await (await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions`, { method: "POST" })))!.json() as { sessionId: string };
+    assert.equal((await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${s3.sessionId}/fixture-expire`, { method: "POST" })))?.status, 200);
+    const expired = await (await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${s3.sessionId}`)))!.json() as { status: string; items?: unknown[] };
+    assert.equal(expired.status, "expired");
+    assert.equal(expired.items, undefined);
+
+    // Fourth session: revoked connection fails closed with 409 on both create and poll.
+    const s4 = await (await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions`, { method: "POST" })))!.json() as { sessionId: string };
+    await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/revoke`, { method: "POST" }));
+    assert.equal((await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions/${s4.sessionId}`)))?.status, 409);
+    assert.equal((await fixtureRouter.handle("alice", new Request(`http://localhost/api/loomy/connections/${photosConn.id}/photos/sessions`, { method: "POST" })))?.status, 409);
+  } finally {
+    await fixtureRouter.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("F09: PhotoPickerService polls mediaItemsSet on live broker, rejects unsafe pickerUri, enforces controlled expiry and hides fixture routes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-photos-live-"));
+  try {
+    let nowMs = Date.parse("2026-12-19T10:00:00.000Z");
+    let mediaItemsSet = false;
+    let pickerUri = "https://photospicker.google.com/session-live-1";
+    let selectionCalls = 0;
+    const broker = {
+      startConnection: async () => ({ providerAccountId: "ca_photos", connectLink: "https://example.test/link" }),
+      status: async () => "connected" as const,
+      revoke: async () => {},
+      read: async () => [],
+      createDraft: async () => {},
+      proxy: async <T>(_owner: string, _acct: string, app: string, url: string, method: string): Promise<T> => {
+        assert.equal(app, "google-photos");
+        if (method === "POST" && url === "https://photospicker.googleapis.com/v1/sessions") {
+          return { id: "live-session-1", pickerUri } as T;
+        }
+        if (method === "GET" && url === "https://photospicker.googleapis.com/v1/sessions/live-session-1") {
+          return { id: "live-session-1", mediaItemsSet } as T;
+        }
+        if (method === "GET" && url.startsWith("https://photospicker.googleapis.com/v1/mediaItems?sessionId=live-session-1")) {
+          selectionCalls += 1;
+          return { mediaItems: [{ id: "m1", type: "PHOTO", mediaFile: { filename: "team.png", mimeType: "image/png" } }] } as T;
+        }
+        throw new Error(`Unexpected proxy call: ${method} ${url}`);
+      },
+    };
+    const store = new FixtureStore(dir);
+    const connections = new ConnectionService(store, broker);
+    const photos = new PhotoPickerService(store, connections, { now: () => nowMs, ttlMs: 60_000 });
+    const conn = await connections.connect("alice", "google-photos");
+    await connections.get("alice", conn.id);
+
+    // Unsafe pickerUri rejected with 503.
+    pickerUri = "javascript:alert(1)";
+    await assert.rejects(photos.create("alice", conn.id), status(503));
+    pickerUri = "http://insecure.example.com/pick";
+    await assert.rejects(photos.create("alice", conn.id), status(503));
+
+    // Safe HTTPS pickerUri polls pending -> ready -> caches result without double fetching.
+    pickerUri = "https://photospicker.google.com/session-live-1";
+    const s1 = await photos.create("alice", conn.id);
+    assert.equal(s1.status, "pending");
+    await assert.rejects(photos.fixtureComplete("alice", conn.id, s1.sessionId), status(404));
+    await assert.rejects(photos.fixtureExpire("alice", conn.id, s1.sessionId), status(404));
+    assert.equal((await photos.get("alice", conn.id, s1.sessionId)).status, "pending");
+    assert.equal(selectionCalls, 0);
+
+    mediaItemsSet = true;
+    const ready = await photos.get("alice", conn.id, s1.sessionId);
+    assert.equal(ready.status, "ready");
+    assert.deepEqual(ready.items, [{ id: "m1", type: "PHOTO", filename: "team.png", mimeType: "image/png" }]);
+    assert.equal(selectionCalls, 1);
+    const cached = await photos.get("alice", conn.id, s1.sessionId);
+    assert.equal(cached.status, "ready");
+    assert.equal(selectionCalls, 1);
+
+    // Controlled clock past TTL expires session without calling get_selection.
+    const s2 = await photos.create("alice", conn.id);
+    nowMs += 61_000;
+    const expired = await photos.get("alice", conn.id, s2.sessionId);
+    assert.equal(expired.status, "expired");
+    assert.equal(selectionCalls, 1);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
