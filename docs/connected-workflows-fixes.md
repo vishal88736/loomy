@@ -57,7 +57,8 @@ Use this evidence format for each item.
 
 ### F04 · Isolate chat from provider outages · B1, B2
 
-- [ ] Make an ordinary turn independent of unrelated account refreshes.
+- [x] Make an ordinary turn independent of unrelated account refreshes.
+  > 2026-12-19T15:46Z · mock + local Rivet · `typecheck`, `@loomy/providers test` (11/11), `vitest run src/runtime.test.ts -t "F04"` (1 passed / 21 skipped) · Before: ordinary turns awaited `broker.list(ownerId)` serially before entering `runPiTurn`, failing immediately with `provider_error` when connector status returned 503. After: `ConnectionService.listCached` serves persisted apps without live status calls, `observeStatus` bounds live refreshes (`statusTimeoutMs=5000`, returning 504/503 without revoking connected accounts), `actor.ts` runs bounded `listCached` discovery (2s cap) before `runPiTurn` while keeping live checks on activation and tool execution, `hydrateConnections` uses cached reads for drafts/lists, and `F04/B1` verifies fresh and existing bot turns through HTTP, history, and event stream parity without calling `broker.list`. · `packages/providers/src/connections.ts`, `packages/providers/src/providers.test.ts`, `apps/api/src/workflows.ts`, `apps/api/src/actor.ts`, `apps/api/src/runtime.test.ts` · Live signed-in B1 verification blocked in F11.
 
 **Reproduce.** Configure a mock account whose status call times out or returns 503. Send an ordinary prompt. The [actor](../apps/api/src/actor.ts) awaits a serial account refresh before entering the model timeout. The original signed-in failure remains unconfirmed.
 

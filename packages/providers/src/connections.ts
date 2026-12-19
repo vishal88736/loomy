@@ -84,9 +84,12 @@ export class ConnectionService {
   private readonly namespace: string;
   private readonly legacyNamespace: string;
 
-  constructor(private readonly store: FixtureStore, readonly broker?: AccountBroker) {
+  private readonly statusTimeoutMs: number;
+
+  constructor(private readonly store: FixtureStore, readonly broker?: AccountBroker, options?: { statusTimeoutMs?: number }) {
     this.namespace = broker ? "gmail-connections-v2" : "connections-v2";
     this.legacyNamespace = broker ? "gmail-accounts" : "accounts";
+    this.statusTimeoutMs = options?.statusTimeoutMs ?? 5_000;
   }
 
   /** A per-owner serialized transaction avoids racing migration, connect, approval, and revoke. */
@@ -140,9 +143,29 @@ export class ConnectionService {
     }
   }
 
+  private async observeStatus(ownerId: string, providerAccountId: string, app: AppId): Promise<ConnectionState | undefined> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.broker!.status(ownerId, providerAccountId, app),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new ProviderError(504, `${APP_BY_ID.get(app)?.displayName ?? app} status check timed out. Try again shortly.`));
+          }, this.statusTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } catch (error) {
+      if (error instanceof ProviderError) throw error;
+      throw new ProviderError(503, `${APP_BY_ID.get(app)?.displayName ?? app} is temporarily unavailable. Try again shortly.`);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private async refresh(ownerId: string, record: OwnerConnections, account: StoredAccount): Promise<boolean> {
     if (!this.broker || !account.providerAccountId || account.connection.status === "revoked") return false;
-    const observed = await this.broker.status(ownerId, account.providerAccountId, account.connection.app);
+    const observed = await this.observeStatus(ownerId, account.providerAccountId, account.connection.app);
     if (observed === "connected") {
       if (account.connection.status === "connected") return false;
       account.connection.status = "connected";
@@ -154,6 +177,14 @@ export class ConnectionService {
     }
     await this.write(ownerId, record);
     return true;
+  }
+
+  /** Return persisted connection records without performing live provider status refreshes. */
+  async listCached(ownerId: string, app?: AppId): Promise<Connection[]> {
+    return this.transaction(ownerId, async (record) => {
+      const items = Object.values(record.accounts).filter((item) => !app || item.connection.app === app);
+      return items.map((item) => ({ ...item.connection }));
+    });
   }
 
   async list(ownerId: string, app?: AppId): Promise<Connection[]> {

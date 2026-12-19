@@ -364,9 +364,9 @@ export const owner = actor({
         const existing = getWorkflow(c.state, botId, workflowId);
         if (!existing) return null;
         if (status === "active") {
-          const check = await hydrateConnections(existing, configuredConnections(), c.key[0]);
-          if (check.missingConnections?.length) {
-            return { ok: false as const, status: 409, error: `Connect ${check.missingConnections.join(", ")} before activating this workflow.` };
+          const missing = await missingAppsForNodes(existing.version.nodes, configuredConnections(), c.key[0]);
+          if (missing.length) {
+            return { ok: false as const, status: 409, error: `Connect ${missing.join(", ")} before activating this workflow.` };
           }
         }
         const snap = setWorkflowStatus(c.state, botId, workflowId, status);
@@ -514,9 +514,26 @@ export const owner = actor({
           const broker = configuredConnections();
           const ownerId = c.key[0];
           const findDraft = () => c.state.approvals.find(item => item.runId === run.id && (c.state.gmailApprovalIds?.[item.id] || c.state.actionApprovals?.[item.id]));
-          const connectedApps = broker
-            ? [...new Set((await broker.list(ownerId)).filter(item => item.status === "connected").map(item => item.app))]
-            : [];
+          const discoverApps = async (): Promise<AppId[]> => {
+            if (!broker) return [];
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              const items = await Promise.race([
+                broker.listCached(ownerId),
+                new Promise<never>((_, reject) => {
+                  timer = setTimeout(() => reject(new Error("discovery_timeout")), 2_000);
+                  timer.unref?.();
+                }),
+              ]);
+              return [...new Set(items.filter(item => item.status === "connected").map(item => item.app))];
+            } catch {
+              c.log.warn({ msg: "Connector discovery skipped for turn", runId: run.id });
+              return [];
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          };
+          const connectedApps = await discoverApps();
           meter = usageMeter(c.state, c.vars.usageBuffer, run.id, bot.id);
           if (c.state.baseByRun[run.id] !== undefined) {
             // Restore already billed tool rounds before a resumed turn requests another call.

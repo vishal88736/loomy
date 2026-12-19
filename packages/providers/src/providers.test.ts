@@ -228,3 +228,35 @@ test("C3: catalog and connection routes preserve bodyless connect, reject unknow
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("F04: listCached skips network refreshes and hanging status checks time out without revoking", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-f04-"));
+  try {
+    let statusCalls = 0;
+    let shouldHang = false;
+    const broker = {
+      startConnection: async () => ({ providerAccountId: "acct-1", connectLink: "https://example.test/connect" }),
+      status: async () => {
+        statusCalls += 1;
+        if (shouldHang) return new Promise<"connected">(() => {});
+        return "connected" as const;
+      },
+      revoke: async () => {},
+      read: async () => [],
+      createDraft: async () => {},
+    };
+    const service = new ConnectionService(new FixtureStore(dir), broker, { statusTimeoutMs: 50 });
+    const created = await service.connect("alice", "slack");
+    assert.equal((await service.get("alice", created.id)).status, "connected");
+    const callsBeforeCached = statusCalls;
+    shouldHang = true;
+    const cached = await service.listCached("alice");
+    assert.equal(cached.length, 1);
+    assert.equal(cached[0].status, "connected");
+    assert.equal(statusCalls, callsBeforeCached);
+    await assert.rejects(service.list("alice", "slack"), status(504));
+    assert.equal((await service.listCached("alice"))[0].status, "connected");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

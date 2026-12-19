@@ -37,17 +37,19 @@ function snapshotFor(state: OwnerState, workflow: Workflow, versionNumber?: numb
 }
 
 /** Return apps referenced by `nodes` that are not currently connected for `ownerId`. */
-export async function missingAppsForNodes(nodes: WorkflowNode[], connections: ConnectionService | undefined, ownerId: string): Promise<AppId[]> {
+export async function missingAppsForNodes(nodes: WorkflowNode[], connections: ConnectionService | undefined, ownerId: string, options?: { cached?: boolean }): Promise<AppId[]> {
   const needed = [...new Set(nodes.map((n) => n.app).filter((a): a is AppId => Boolean(a)))];
   if (!connections || needed.length === 0) return needed;
-  const list = await connections.list(ownerId);
+  const list = options?.cached
+    ? await connections.listCached(ownerId)
+    : await connections.list(ownerId);
   const connected = new Set(list.filter((c) => c.status === "connected").map((c) => c.app));
   return needed.filter((app) => !connected.has(app));
 }
 
-/** Attach missing connection info using the owner's live connection status without mutating state. */
+/** Attach missing connection info using cached state first so outages never block drafts or lists. */
 export async function hydrateConnections(snapshot: WorkflowSnapshot, connections: ConnectionService | undefined, ownerId: string): Promise<WorkflowSnapshot> {
-  return { ...snapshot, missingConnections: await missingAppsForNodes(snapshot.version.nodes, connections, ownerId) };
+  return { ...snapshot, missingConnections: await missingAppsForNodes(snapshot.version.nodes, connections, ownerId, { cached: true }) };
 }
 
 export function listWorkflows(state: OwnerState, botId: string, includeArchived = false): WorkflowSnapshot[] | null {

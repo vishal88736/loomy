@@ -9,7 +9,7 @@ import * as metering from "./usage.js";
 import * as pi from "./pi.js";
 import { registry } from "./actor.js";
 import { createHandler } from "./http.js";
-import { createProviderRouter } from "@loomy/providers";
+import { ConnectionService, ProviderError, createProviderRouter } from "@loomy/providers";
 import type { Bot, Run, ReplyTarget, RunEvent, Schedule, PlanUsage } from "@loomy/contracts";
 
 // Never contact a push provider from the local actor suite.
@@ -638,4 +638,39 @@ test("F03: activating, updating, pausing, resuming, and archiving workflows mana
   });
   expect(badCreate.status).toBe(409);
   expect(await parsed<unknown[]>(await request(`${path}/workflows`))).toHaveLength(before.length);
+});
+
+test("F04/B1: ordinary chat turn succeeds when connector status refresh fails and preserves history/stream parity", async () => {
+  process.env.LOOMY_MODEL_PROVIDER = "sarvam";
+  const listSpy = vi.spyOn(ConnectionService.prototype, "list").mockRejectedValue(new ProviderError(503, "Composio unavailable"));
+  const piSpy = vi.spyOn(pi, "runPiTurn").mockImplementation(async (hooks) => {
+    await hooks.append("Ordinary reply works.");
+    return "completed";
+  });
+  try {
+    const bot = await parsed<Bot>(await request("bots", "POST", { name: "F04 Isolation", instructions: "" }));
+    const path = `bots/${bot.id}/runs`;
+    const traces: { kind: string; status: number; durationMs: number; cursor: number; textLength: number }[] = [];
+    for (const [kind, prompt] of [["fresh", "Hello fresh bot"], ["existing", "Hello existing bot"]] as const) {
+      const started = Date.now();
+      const post = await request(path, "POST", { prompt });
+      expect(post.status).toBe(202);
+      const run = await post.json() as Run;
+      const ev = await events(await request(`${path}/${run.id}/events`));
+      expect(ev.at(-1)).toMatchObject({ type: "status", status: "completed" });
+      const text = ev.filter(e => e.type === "text").map(e => e.text).join("");
+      expect(text).toBe("Ordinary reply works.");
+      const history = await parsed<{ runs: (Run & { events?: RunEvent[] })[] }>(await request(`bots/${bot.id}/history`));
+      const histText = (history.runs.find(r => r.id === run.id)?.events ?? []).filter(e => e.type === "text").map(e => e.type === "text" ? e.text : "").join("");
+      expect(histText).toBe(text);
+      traces.push({ kind, status: post.status, durationMs: Date.now() - started, cursor: ev.length, textLength: text.length });
+    }
+    expect(piSpy).toHaveBeenCalledTimes(2);
+    expect(listSpy).not.toHaveBeenCalled();
+    expect(traces.every(t => t.textLength === "Ordinary reply works.".length && t.cursor >= 2)).toBe(true);
+  } finally {
+    process.env.LOOMY_MODEL_PROVIDER = "fixture";
+    listSpy.mockRestore();
+    piSpy.mockRestore();
+  }
 });
