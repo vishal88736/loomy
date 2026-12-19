@@ -124,7 +124,8 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     setBusy(true); setError(undefined); setNotice(undefined);
     try {
       const updated = await api.json<WorkflowSnapshot>(basePath, patch({
-        expectedVersion: snap.workflow.currentVersion,
+        // A historical run can carry newer workflow metadata than the graph being edited.
+        expectedVersion: snap.version.version,
         name: snap.version.name,
         ...(snap.version.cron ? { cron: snap.version.cron } : {}),
         ...(snap.version.timezone ? { timezone: snap.version.timezone } : {}),
@@ -143,7 +144,8 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     setBusy(true); setError(undefined);
     try {
       const next = await api.json<WorkflowSnapshot>(`${basePath}/${snap.workflow.status === "paused" ? "resume" : "pause"}`, post());
-      setSnap(next);
+      // Pause and resume return the latest graph. Keep the displayed draft and its base together.
+      setSnap(prev => ({ ...prev, workflow: next.workflow }));
       setNotice(next.workflow.status === "paused" ? "Workflow paused." : "Workflow active.");
     } catch (cause) { setError(message(cause)); }
     finally { setBusy(false); }

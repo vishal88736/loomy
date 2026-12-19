@@ -1,5 +1,6 @@
 /** Product assertions for the durable Loomy chat API. */
 import { expect, test, type CDPSession, type Locator, type Page } from "@playwright/test";
+import type { WorkflowSnapshot } from "@loomy/contracts/workflow";
 import { avatarColors } from "@loomy/contracts/avatar";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -1211,11 +1212,8 @@ test("multi-app catalog search, two simultaneous accounts, revoke and disabled r
   await expect(panel.getByRole("button", { name: "Connect Gmail" })).toHaveCount(0);
 });
 
-test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion output, reloads, runs and approves", async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 820 });
-  await signIn(page);
-  await createBot(page, "Workflow studio");
-
+/** Connect the fixture accounts used by meeting briefs through the Apps dialog. */
+async function connectMeetingApps(page: Page) {
   // Connect Calendar, Drive, and Notion through the normal Apps UI.
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   const apps = page.getByRole("dialog", { name: "Connect apps" });
@@ -1228,6 +1226,75 @@ test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion o
     }
   }
   await apps.getByRole("button", { name: "Close connections" }).click();
+}
+
+test("F08: a stale tab pins the first of two workflows and cannot overwrite a newer edit", async ({ page }) => {
+  await signIn(page);
+  await createBot(page, "Versioned briefs");
+  await connectMeetingApps(page);
+  const cards = page.getByTestId("workflow-card");
+  await send(page, 'Every weekday at 9 AM Asia/Kolkata, summarize Calendar meetings and "meeting notes" files in Drive for Notion page first-page-1.');
+  await expect(cards).toHaveCount(1);
+  await send(page, 'Every weekday at 11 AM Asia/Kolkata, summarize Calendar meetings and "agenda" files in Drive for Notion page second-page-2.');
+  await expect(cards).toHaveCount(2);
+
+  const editor = await page.context().newPage();
+  await editor.goto(page.url());
+  const draft = editor.getByTestId("workflow-card").first();
+  await draft.getByRole("button", { name: /Drive search/ }).click();
+  const query = draft.getByLabel("Drive query");
+  await expect(query).toHaveValue("meeting notes");
+  await query.fill("revised notes");
+  await expect(draft.getByRole("button", { name: "Run", exact: true })).toBeDisabled();
+  const saved = editor.waitForResponse(r => r.request().method() === "PATCH" && r.url().includes("/workflows/"));
+  await draft.getByRole("button", { name: "Save" }).click();
+  const workflowUrl = (await saved).url();
+  await expect(draft).toHaveAttribute("data-workflow-version", "2");
+  await expect(editor.getByTestId("workflow-card").nth(1)).toHaveAttribute("data-workflow-version", "1");
+
+  const stale = cards.first();
+  await expect(stale).toHaveAttribute("data-workflow-version", "1");
+  await stale.getByRole("button", { name: /Drive search/ }).click();
+  const original = stale.getByLabel("Drive query");
+  await original.fill("concurrent notes");
+  await stale.getByRole("button", { name: "Save" }).click();
+  await expect(stale).toContainText(/version mismatch/i);
+  await original.fill("meeting notes");
+  const started = page.waitForResponse(r => r.url() === workflowUrl + "/run");
+  await stale.getByRole("button", { name: "Run", exact: true }).click();
+  const response = await started;
+  expect(response.request().postDataJSON()).toEqual({ version: 1 });
+  expect((await response.json()).prompt).toContain("(v1)");
+  await expect(page.getByText(/Workflow was updated to v2/).first()).toBeVisible();
+  await expect(page.getByRole("region", { name: "Approval required" })).toHaveCount(0);
+  await expect(cards.nth(1)).toHaveAttribute("data-workflow-version", "1");
+  // The run result contains the historical graph alongside the current workflow metadata.
+  const result = cards.last();
+  await expect(result).toHaveAttribute("data-workflow-version", "1");
+  await result.getByRole("button", { name: /Drive search/ }).click();
+  await expect(result.getByLabel("Drive query")).toHaveValue("meeting notes");
+  await result.getByLabel("Drive query").fill("historical edit");
+  await result.getByRole("button", { name: "Save" }).click();
+  await expect(result).toContainText(/version mismatch/i);
+  const paused = page.waitForResponse(r => r.url() === workflowUrl + "/pause");
+  await result.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect(result.getByRole("button", { name: "Resume", exact: true })).toBeEnabled();
+  await expect(result).toHaveAttribute("data-workflow-version", "1");
+  await expect(result.getByLabel("Drive query")).toHaveValue("historical edit");
+  const current = await paused;
+  expect((await current.json()).version).toMatchObject({
+    version: 2,
+    nodes: expect.arrayContaining([expect.objectContaining({ id: "drive", config: { query: "revised notes" } })]),
+  });
+  await editor.close();
+});
+
+test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion output, reloads, runs and approves", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await signIn(page);
+  await createBot(page, "Workflow studio");
+
+  await connectMeetingApps(page);
 
   // Create the exact example graph from chat without manual seeding (explicit search criteria supplied).
   await send(page, 'Every weekday at 9 AM Asia/Kolkata, get today\'s Calendar meetings, find "meeting notes" files in Drive, summarize them, and ask me before posting to Slack.');
@@ -1289,6 +1356,23 @@ test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion o
   await expect(approval).toContainText("meeting notes");
   await approval.getByRole("button", { name: "Approve" }).click();
   await expect(page.getByText("Workflow completed.")).toBeVisible();
+  // Read the persisted approval and synthetic adapter receipt independently of the chat transcript.
+  const workflow = new URL(runRequest.url());
+  const saved = await page.request.get(`http://127.0.0.1:3001${workflow.pathname.replace(/\/run$/, "")}?version=3`, {
+    headers: { Authorization: "Bearer fixture-alice" },
+  });
+  expect(saved.ok()).toBe(true);
+  const { latestRun } = await saved.json() as WorkflowSnapshot;
+  expect(latestRun).toMatchObject({ version: 3, status: "completed" });
+  const gate = latestRun?.steps.find(step => step.nodeId === "approval");
+  const output = latestRun?.steps.find(step => step.nodeId === "output");
+  expect(gate?.input).toMatchObject({ pageId: "demo-page-9", text: expect.stringContaining("Product roadmap sync") });
+  expect(gate?.input).toMatchObject({ text: expect.stringContaining("meeting notes") });
+  expect(output).toMatchObject({
+    status: "completed",
+    input: gate?.input,
+    output: { pageId: "demo-page-9", appended: 1, demo: true },
+  });
   await page.screenshot({ path: join(reviewDir, "workflow-completed.png"), animations: "disabled" });
 });
 
