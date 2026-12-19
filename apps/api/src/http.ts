@@ -261,7 +261,7 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
             if (method === "POST") {
               const parsed = parseWorkflowDraftInput(await request.json());
               if (!parsed.ok) return json({ error: parsed.error }, 400);
-              return unwrap(await owner.createWorkflow(botId, parsed.value as never), 201);
+              return unwrap(await owner.createWorkflow(botId, parsed.value), 201);
             }
           }
           if (path.length === 4) {
@@ -275,7 +275,7 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
               const parsed = parseWorkflowUpdateInput(await request.json());
               if (!parsed.ok) return json({ error: parsed.error }, 400);
               const { expectedVersion, ...draft } = parsed.value;
-              return unwrap(await owner.updateWorkflow(botId, id, expectedVersion, draft as never));
+              return unwrap(await owner.updateWorkflow(botId, id, expectedVersion, draft));
             }
           }
           if (path.length === 5) {

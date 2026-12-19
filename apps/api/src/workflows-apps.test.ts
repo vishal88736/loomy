@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import type { AppId, CapabilityId, WorkflowVersion } from "@loomy/contracts";
+import type { AppId, CapabilityId, WorkflowDraftBody } from "@loomy/contracts";
 import { REAL_APPS } from "@loomy/contracts/apps";
 import { ConnectionService, FixtureStore } from "@loomy/providers";
 import { newOwnerState } from "./state.js";
@@ -181,7 +181,7 @@ const WRITE_CASES: {
   },
 ];
 
-function buildReadDraft(app: AppId, capability: CapabilityId, config: Record<string, unknown>): Omit<WorkflowVersion, "version" | "createdAt"> {
+function buildReadDraft(app: AppId, capability: CapabilityId, config: Record<string, unknown>): WorkflowDraftBody {
   return {
     name: `${app} read workflow`,
     nodes: [
@@ -192,7 +192,7 @@ function buildReadDraft(app: AppId, capability: CapabilityId, config: Record<str
   };
 }
 
-function buildWriteDraft(app: AppId, capability: CapabilityId, config: Record<string, unknown>): Omit<WorkflowVersion, "version" | "createdAt"> {
+function buildWriteDraft(app: AppId, capability: CapabilityId, config: Record<string, unknown>): WorkflowDraftBody {
   return {
     name: `${app} write workflow`,
     nodes: [

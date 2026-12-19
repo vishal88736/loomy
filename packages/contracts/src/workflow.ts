@@ -345,15 +345,17 @@ export const WORKFLOW_INPUT_LIMITS = {
   maxTimezoneLength: 100,
   maxIdLength: 64,
   maxLabelLength: 120,
-  maxNodes: 25,
-  maxEdges: 40,
+  maxNodes: WORKFLOW_LIMITS.maxNodes,
+  maxEdges: WORKFLOW_LIMITS.maxEdges,
 } as const;
 
-export type WorkflowDraftInput = Omit<WorkflowVersion, "version" | "createdAt"> & {
+export type WorkflowDraftBody = Omit<WorkflowVersion, "version" | "createdAt">;
+
+export type WorkflowDraftInput = WorkflowDraftBody & {
   status?: "draft" | "active";
 };
 
-export type WorkflowUpdateInput = Omit<WorkflowVersion, "version" | "createdAt"> & {
+export type WorkflowUpdateInput = WorkflowDraftBody & {
   expectedVersion: number;
 };
 
@@ -382,7 +384,7 @@ const NODE_KIND_SET = new Set<string>(WORKFLOW_NODE_KINDS);
 const DATA_TYPE_SET = new Set<string>(WORKFLOW_DATA_TYPES);
 const DRAFT_STATUS_SET = new Set<string>(WORKFLOW_DRAFT_STATUSES);
 
-function parseWorkflowBody(record: Record<string, unknown>): ParseResult<Omit<WorkflowVersion, "version" | "createdAt">> {
+function parseWorkflowBody(record: Record<string, unknown>): ParseResult<WorkflowDraftBody> {
   const name = readBoundedString(record.name, "workflow name", WORKFLOW_INPUT_LIMITS.maxNameLength, true);
   if (!name.ok) return name;
 

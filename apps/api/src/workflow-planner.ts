@@ -1,5 +1,5 @@
 /** Deterministic natural-language workflow planner and timezone day-window calculation. */
-import type { WorkflowEdge, WorkflowNode, WorkflowSnapshot, WorkflowVersion } from "@loomy/contracts";
+import type { WorkflowDraftBody, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
 import { validateWorkflowGraph } from "@loomy/contracts/workflow";
 import { describeSchedule, describeTimeZone } from "@loomy/contracts/schedule";
 import { validateTimezone } from "./state.js";
@@ -42,21 +42,61 @@ function extractDriveQuery(text: string): string {
   return (quoted?.[1] ?? quoted?.[2] ?? "").trim();
 }
 
-/** Compute ISO UTC bounds for "today" in the given IANA timezone. */
+function formatLocalParts(utcMs: number, timeZone: string) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  }).formatToParts(new Date(utcMs));
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+  return { year: get("year"), month: get("month"), day: get("day"), hour: get("hour") % 24, minute: get("minute"), second: get("second") };
+}
+
+function timezoneOffsetMs(utcMs: number, timeZone: string): number {
+  const wholeSecUtc = Math.floor(utcMs / 1000) * 1000;
+  const p = formatLocalParts(wholeSecUtc, timeZone);
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - wholeSecUtc;
+}
+
+function localMidnightUtcMs(year: number, month: number, day: number, timeZone: string): number {
+  const targetLocalAsUtc = Date.UTC(year, month - 1, day, 0, 0, 0, 0);
+  let guess = targetLocalAsUtc - timezoneOffsetMs(targetLocalAsUtc, timeZone);
+  guess = targetLocalAsUtc - timezoneOffsetMs(guess, timeZone);
+  // Handle zones whose spring-forward DST gap skips 00:00 by finding the first UTC instant on that local date.
+  const check = formatLocalParts(guess, timeZone);
+  if (Date.UTC(check.year, check.month - 1, check.day) < targetLocalAsUtc) {
+    let lo = guess;
+    let hi = guess + 3 * 3_600_000;
+    while (hi - lo > 1_000) {
+      const mid = Math.floor((lo + hi) / 2000) * 1000;
+      const mp = formatLocalParts(mid, timeZone);
+      if (Date.UTC(mp.year, mp.month - 1, mp.day) < targetLocalAsUtc) lo = mid;
+      else hi = mid;
+    }
+    return hi;
+  }
+  // If autumn fall-back repeats local midnight, use the earlier occurrence.
+  const earlier = guess - 3_600_000;
+  const ep = formatLocalParts(earlier, timeZone);
+  if (Date.UTC(ep.year, ep.month - 1, ep.day) === targetLocalAsUtc && ep.hour === 0 && ep.minute === 0) {
+    return earlier;
+  }
+  return guess;
+}
+
+/** Compute ISO UTC bounds for "today" in the given IANA timezone, resolving both midnight boundaries independently across DST. */
 export function dayWindowInTimezone(timeZone: string, now = new Date()): { timeMin: string; timeMax: string; timeZone: string } {
   const safeZone = (() => {
     try { validateTimezone(timeZone); return timeZone; } catch { return "UTC"; }
   })();
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: safeZone, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-  }).formatToParts(now);
-  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
-  const localAsUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second"));
-  const offsetMs = localAsUtc - now.getTime();
-  const startUtc = new Date(Date.UTC(get("year"), get("month") - 1, get("day"), 0, 0, 0) - offsetMs);
-  const endUtc = new Date(startUtc.getTime() + 86_400_000 - 1);
-  return { timeMin: startUtc.toISOString(), timeMax: endUtc.toISOString(), timeZone: safeZone };
+  const localNow = formatLocalParts(now.getTime(), safeZone);
+  const startMs = localMidnightUtcMs(localNow.year, localNow.month, localNow.day, safeZone);
+  const nextDate = new Date(Date.UTC(localNow.year, localNow.month - 1, localNow.day + 1));
+  const nextStartMs = localMidnightUtcMs(nextDate.getUTCFullYear(), nextDate.getUTCMonth() + 1, nextDate.getUTCDate(), safeZone);
+  return {
+    timeMin: new Date(startMs).toISOString(),
+    timeMax: new Date(nextStartMs - 1).toISOString(),
+    timeZone: safeZone,
+  };
 }
 
 /** Deterministic planner translating the canonical workflow prompt and follow-up edits into validated graphs. */
@@ -64,8 +104,8 @@ export function planWorkflowFromChat(
   prompt: string,
   latest?: WorkflowSnapshot,
 ):
-  | { kind: "create"; draft: Omit<WorkflowVersion, "version" | "createdAt">; reply: string }
-  | { kind: "update"; workflowId: string; expectedVersion: number; draft: Omit<WorkflowVersion, "version" | "createdAt">; reply: string }
+  | { kind: "create"; draft: WorkflowDraftBody; reply: string }
+  | { kind: "update"; workflowId: string; expectedVersion: number; draft: WorkflowDraftBody; reply: string }
   | undefined {
   const text = prompt.trim();
 

@@ -1,8 +1,8 @@
 /** Owner-scoped visual workflow CRUD, DAG executor, and approval-gate orchestration. */
 import { randomUUID } from "node:crypto";
 import { CronExpressionParser } from "cron-parser";
-import type { AppId, Workflow, WorkflowEdge, WorkflowNode, WorkflowRun, WorkflowSnapshot, WorkflowStatus, WorkflowVersion, StepRun } from "@loomy/contracts";
-import { validateWorkflowGraph } from "@loomy/contracts/workflow";
+import type { AppId, Workflow, WorkflowDraftBody, WorkflowDraftInput, WorkflowEdge, WorkflowNode, WorkflowRun, WorkflowSnapshot, WorkflowStatus, WorkflowVersion, StepRun } from "@loomy/contracts";
+import { validateWorkflowGraph, WORKFLOW_INPUT_LIMITS } from "@loomy/contracts/workflow";
 import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import { executeCapability, invokeAdapter, ProviderError, type ConnectionService } from "@loomy/providers";
 import { resolveOwnerConnection, stageBoundWrite } from "./tools.js";
@@ -96,7 +96,7 @@ export function getWorkflow(state: OwnerState, botId: string, workflowId: string
 export function createWorkflow(
   state: OwnerState,
   botId: string,
-  input: Omit<WorkflowVersion, "version" | "createdAt"> & { status?: "draft" | "active" },
+  input: WorkflowDraftInput,
 ): WorkflowSnapshot | null {
   if (!state.bots.some((bot) => bot.id === botId)) return null;
   const requireInputs = input.status === "active";
@@ -108,7 +108,7 @@ export function createWorkflow(
   const id = randomUUID();
   const version: WorkflowVersion = {
     version: 1,
-    name: input.name.trim().slice(0, 120) || "Untitled workflow",
+    name: input.name.trim().slice(0, WORKFLOW_INPUT_LIMITS.maxNameLength) || "Untitled workflow",
     ...(input.cron ? { cron: input.cron } : {}),
     ...(input.timezone ? { timezone: input.timezone } : {}),
     nodes: input.nodes,
@@ -164,7 +164,7 @@ export function updateWorkflow(
   botId: string,
   workflowId: string,
   expectedVersion: number,
-  input: Omit<WorkflowVersion, "version" | "createdAt">,
+  input: WorkflowDraftBody,
 ): WorkflowSnapshot | null {
   ensureWorkflowState(state);
   const workflow = state.workflows!.find((item) => item.botId === botId && item.id === workflowId);
@@ -178,7 +178,7 @@ export function updateWorkflow(
   const nextVersion = workflow.currentVersion + 1;
   const version: WorkflowVersion = {
     version: nextVersion,
-    name: input.name.trim().slice(0, 120) || "Untitled workflow",
+    name: input.name.trim().slice(0, WORKFLOW_INPUT_LIMITS.maxNameLength) || "Untitled workflow",
     ...(input.cron ? { cron: input.cron } : {}),
     ...(input.timezone ? { timezone: input.timezone } : {}),
     nodes: input.nodes,

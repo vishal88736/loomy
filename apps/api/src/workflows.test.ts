@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { parseWorkflowDraftInput, parseWorkflowUpdateInput, validateWorkflowGraph } from "@loomy/contracts/workflow";
-import type { WorkflowVersion } from "@loomy/contracts";
+import type { WorkflowDraftBody, WorkflowVersion } from "@loomy/contracts";
 import { ConnectionService, FixtureStore, ProviderError } from "@loomy/providers";
 import { dispatchOccurrence, newOwnerState } from "./state.js";
 import { createWorkflow, dayWindowInTimezone, decideWorkflowGate, executeWorkflowRun, getWorkflow, listWorkflows, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
@@ -199,6 +199,21 @@ describe("D1 workflow graph validation", () => {
     expect(win.timeMax).toBe("2026-12-19T18:29:59.999Z");
     expect(win.timeZone).toBe("Asia/Kolkata");
 
+    // Spring-forward DST in America/New_York (2026-03-08: 23-hour local day) with fractional seconds.
+    const spring = dayWindowInTimezone("America/New_York", new Date("2026-03-08T18:30:45.789Z"));
+    expect(spring.timeMin).toBe("2026-03-08T05:00:00.000Z");
+    expect(spring.timeMax).toBe("2026-03-09T03:59:59.999Z");
+
+    // Autumn fall-back DST in America/New_York (2026-11-01: 25-hour local day) with fractional seconds.
+    const autumn = dayWindowInTimezone("America/New_York", new Date("2026-11-01T18:15:12.345Z"));
+    expect(autumn.timeMin).toBe("2026-11-01T04:00:00.000Z");
+    expect(autumn.timeMax).toBe("2026-11-02T04:59:59.999Z");
+
+    // Asia/Kolkata with fractional seconds must keep exact midnight boundaries.
+    const istFrac = dayWindowInTimezone("Asia/Kolkata", new Date("2026-12-19T03:30:00.456Z"));
+    expect(istFrac.timeMin).toBe("2026-12-18T18:30:00.000Z");
+    expect(istFrac.timeMax).toBe("2026-12-19T18:29:59.999Z");
+
     const dir = await mkdtemp(join(tmpdir(), "loomy-f07-"));
     try {
       const connections = new ConnectionService(new FixtureStore(dir));
@@ -206,7 +221,7 @@ describe("D1 workflow graph validation", () => {
       await connections.connect("alice", "google-drive");
       await connections.connect("alice", "slack");
 
-      const graph: Omit<WorkflowVersion, "version" | "createdAt"> = {
+      const graph: WorkflowDraftBody = {
         name: "Calendar -> Drive",
         cron: "0 9 * * 1-5",
         timezone: "Asia/Kolkata",
@@ -593,7 +608,7 @@ describe("F01 write consent enforcement", () => {
       await connections.connect("alice", "slack");
       await connections.list("alice", "slack");
 
-      const mkGraph = (channel: string, text: string): Omit<WorkflowVersion, "version" | "createdAt"> => ({
+      const mkGraph = (channel: string, text: string): WorkflowDraftBody => ({
         name: "Channel brief",
         cron: "0 9 * * 1-5",
         timezone: "Asia/Kolkata",
@@ -897,7 +912,7 @@ describe("F02 persisted checkpoint recovery and reconciliation", () => {
       await connections.connect("alice", "slack");
       await connections.list("alice", "slack");
 
-      const graph: Omit<WorkflowVersion, "version" | "createdAt"> = {
+      const graph: WorkflowDraftBody = {
         name: "Deadline DAG",
         nodes: [
           { id: "t", kind: "trigger", label: "Start", config: {} },
@@ -1082,6 +1097,125 @@ describe("F02 persisted checkpoint recovery and reconciliation", () => {
       expect(denied?.status).toBe("denied");
     } finally {
       Date.now = realNow;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("F01: payload-only edit and destination edit during final provider persistence prevent old writes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loomy-f01-persist-race-"));
+    try {
+      const sent: { channel: string; text: string }[] = [];
+      const store = new FixtureStore(dir);
+      const connections = new ConnectionService(store, {
+        startConnection: async () => ({ providerAccountId: "acct-s", connectLink: "https://connect.composio.dev/link/s" }),
+        status: async () => "connected",
+        revoke: async () => {},
+        read: async () => [],
+        createDraft: async () => {},
+        proxy: async (_o, _a, _app, _url, _method, body) => {
+          const payload = body as { channel: string; text: string };
+          sent.push({ channel: payload.channel, text: payload.text });
+          return { ok: true, ts: "1797690000.000100", channel: payload.channel } as never;
+        },
+      });
+      await connections.connect("alice", "slack");
+      await connections.list("alice", "slack");
+
+      const makeGraph = (channel: string, text: string): WorkflowDraftBody => ({
+        name: "Persist race DAG",
+        nodes: [
+          { id: "t", kind: "trigger", label: "Start", config: {} },
+          { id: "g", kind: "approval", label: "Approve", config: {} },
+          { id: "s", kind: "action", label: "Slack", app: "slack", capability: "slack.message.post", config: { channel, text } },
+        ],
+        edges: [
+          { id: "e1", from: "t", fromOutput: "tick", to: "g", toInput: "trigger" },
+          { id: "e2", from: "g", fromOutput: "approved", to: "s", toInput: "content" },
+        ],
+      });
+
+      const state = newOwnerState();
+      state.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const v1 = createWorkflow(state, "b1", makeGraph("C01234AAA", "Original body"))!;
+      const wfId = v1.workflow.id;
+      const origWrite = store.write.bind(store);
+
+      // 1. Payload-only edit during final provider persistence -> 0 writes, stale/interrupted.
+      state.runs.push({ id: "r-v1", botId: "b1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+      const run1 = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "r-v1", workflowId: wfId, versionNumber: 1,
+        occurrenceId: "occ-1", save: async () => {},
+      });
+      let edited = false;
+      store.write = async (ns, id, data) => {
+        await origWrite(ns, id, data);
+        if (!edited && JSON.stringify(data).includes('"status":"uncertain"')) {
+          edited = true;
+          updateWorkflow(state, "b1", wfId, 1, makeGraph("C01234AAA", "Edited body"));
+        }
+      };
+      const payloadRace = await decideWorkflowGate({
+        state, connections, ownerId: "alice", botId: "b1", workflowId: wfId, workflowRunId: run1.id,
+        approvalId: run1.steps.find((s) => s.nodeId === "g")!.approvalId!, approved: true, save: async () => {},
+      });
+      store.write = origWrite;
+      expect(sent).toHaveLength(0);
+      expect(payloadRace?.status).toBe("stale");
+      expect(payloadRace?.workflowRun.status).toBe("interrupted");
+      expect(state.runs.find((r) => r.id === "r-v1")?.status).toBe("interrupted");
+
+      // Fresh v2 approval executes once with the edited payload.
+      state.runs.push({ id: "r-v2", botId: "b1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+      const run2 = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "r-v2", workflowId: wfId, versionNumber: 2,
+        occurrenceId: "occ-2", save: async () => {},
+      });
+      const v2Ok = await decideWorkflowGate({
+        state, connections, ownerId: "alice", botId: "b1", workflowId: wfId, workflowRunId: run2.id,
+        approvalId: run2.steps.find((s) => s.nodeId === "g")!.approvalId!, approved: true, save: async () => {},
+      });
+      expect(v2Ok?.workflowRun.status).toBe("completed");
+      expect(sent).toEqual([{ channel: "C01234AAA", text: "Edited body" }]);
+
+      // 2. Destination edit during final provider persistence -> 0 old-destination writes, stale/interrupted.
+      state.runs.push({ id: "r-v2-dest", botId: "b1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+      const run2b = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "r-v2-dest", workflowId: wfId, versionNumber: 2,
+        occurrenceId: "occ-2b", save: async () => {},
+      });
+      edited = false;
+      store.write = async (ns, id, data) => {
+        await origWrite(ns, id, data);
+        if (!edited && JSON.stringify(data).includes('"status":"uncertain"')) {
+          edited = true;
+          updateWorkflow(state, "b1", wfId, 2, makeGraph("C01234BBB", "Edited body"));
+        }
+      };
+      const destRace = await decideWorkflowGate({
+        state, connections, ownerId: "alice", botId: "b1", workflowId: wfId, workflowRunId: run2b.id,
+        approvalId: run2b.steps.find((s) => s.nodeId === "g")!.approvalId!, approved: true, save: async () => {},
+      });
+      store.write = origWrite;
+      expect(sent).toHaveLength(1);
+      expect(destRace?.status).toBe("stale");
+      expect(destRace?.workflowRun.status).toBe("interrupted");
+
+      // Fresh v3 approval executes once to the new destination C01234BBB.
+      state.runs.push({ id: "r-v3", botId: "b1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+      const run3 = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "r-v3", workflowId: wfId, versionNumber: 3,
+        occurrenceId: "occ-3", save: async () => {},
+      });
+      const v3Ok = await decideWorkflowGate({
+        state, connections, ownerId: "alice", botId: "b1", workflowId: wfId, workflowRunId: run3.id,
+        approvalId: run3.steps.find((s) => s.nodeId === "g")!.approvalId!, approved: true, save: async () => {},
+      });
+      expect(v3Ok?.workflowRun.status).toBe("completed");
+      expect(sent).toEqual([
+        { channel: "C01234AAA", text: "Edited body" },
+        { channel: "C01234BBB", text: "Edited body" },
+      ]);
+    } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });

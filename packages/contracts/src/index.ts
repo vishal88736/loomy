@@ -34,6 +34,9 @@ export type {
   StepRun,
   WorkflowRun,
   WorkflowSnapshot,
+  WorkflowDraftBody,
+  WorkflowDraftInput,
+  WorkflowUpdateInput,
   GraphValidation,
 } from "./workflow.js";
 
