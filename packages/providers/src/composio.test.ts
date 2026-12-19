@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ComposioGmail } from "./composio.js";
+import { ComposioClient, ComposioGmail, TOOLKIT_ALLOWLIST } from "./composio.js";
 import { ConnectionService } from "./connections.js";
 import { FixtureStore, ProviderError } from "./store.js";
 
@@ -110,4 +110,78 @@ test("owner-bound Gmail connection, explicit approvals and ambiguous draft dedup
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("C2: generalized Composio client enforces toolkit allowlist, callback binding, host validation and revocation", async () => {
+  let accountStatus = "ACTIVE";
+  let returnedToolkit = "slack";
+  let redirectUrl = "https://connect.composio.dev/link/slack_1";
+  let revoked = 0;
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (url.pathname === "/api/v3.1/tool_router/session") {
+      return Response.json({ session_id: "trs_slack" });
+    }
+    if (url.pathname === "/api/v3.1/tool_router/session/trs_slack/link") {
+      return Response.json({ connected_account_id: "ca_slack", redirect_url: redirectUrl });
+    }
+    if (url.pathname === "/api/v3.1/connected_accounts") {
+      const user = url.searchParams.get("user_ids");
+      if (user !== "alice") return Response.json({ items: [] });
+      return Response.json({
+        items: [{ id: "ca_slack", status: accountStatus, toolkit: { slug: returnedToolkit }, is_disabled: false, auth_config: { is_disabled: false } }],
+      });
+    }
+    if (url.pathname === "/api/v3.1/connected_accounts/ca_slack/revoke") {
+      revoked += 1;
+      return new Response(null, { status: 204 });
+    }
+    if (url.pathname === "/api/v3.1/tools/execute/proxy") {
+      if (accountStatus !== "ACTIVE") return Response.json({ status: 401, data: { error: "revoked" } });
+      return Response.json({ status: 200, data: { ok: true, endpoint: body.endpoint } });
+    }
+    return new Response(null, { status: 404 });
+  };
+  const client = new ComposioClient("fake-key", fetcher);
+
+  // All 15 real apps are in the server-owned allowlist; Google Photos uses Picker origin only.
+  assert.equal(Object.keys(TOOLKIT_ALLOWLIST).length, 15);
+  assert.deepEqual(TOOLKIT_ALLOWLIST["google-photos"]?.allowedOrigins, ["https://photospicker.googleapis.com"]);
+
+  // Reject unsafe redirect host.
+  redirectUrl = "https://evil.example/oauth";
+  await assert.rejects(client.startConnection("alice", "slack"), status(503));
+  redirectUrl = "https://connect.composio.dev/link/slack_1";
+  const attempt = await client.startConnection("alice", "slack");
+  assert.equal(attempt.providerAccountId, "ca_slack");
+
+  // Callback validation rejects wrong owner, wrong account, mismatched toolkit, and expiry.
+  const bound = { ownerId: "alice", app: "slack" as const, providerAccountId: "ca_slack", expiresAt: Date.now() + 60_000 };
+  await assert.rejects(client.verifyCallback("bob", bound, { ownerId: "bob", accountId: "ca_slack", toolkitSlug: "slack" }), status(404));
+  await assert.rejects(client.verifyCallback("alice", bound, { ownerId: "alice", accountId: "ca_other", toolkitSlug: "slack" }), status(409));
+  await assert.rejects(client.verifyCallback("alice", bound, { ownerId: "alice", accountId: "ca_slack", toolkitSlug: "github" }), status(409));
+  assert.equal(await client.verifyCallback("alice", { ...bound, expiresAt: Date.now() - 1 }, { ownerId: "alice", accountId: "ca_slack", toolkitSlug: "slack" }), "revoked");
+  // Duplicate valid callbacks are idempotent.
+  assert.equal(await client.verifyCallback("alice", bound, { ownerId: "alice", accountId: "ca_slack", toolkitSlug: "slack" }), "connected");
+  assert.equal(await client.verifyCallback("alice", bound, { ownerId: "alice", accountId: "ca_slack", toolkitSlug: "slack" }), "connected");
+
+  // Mismatched toolkit in /connected_accounts returns undefined.
+  returnedToolkit = "github";
+  assert.equal(await client.status("alice", "ca_slack", "slack"), undefined);
+  returnedToolkit = "slack";
+  assert.equal(await client.status("bob", "ca_slack", "slack"), undefined);
+
+  // Proxy enforces allowed origins (SSRF guard) and maps revoked access to 409.
+  await assert.rejects(client.proxy("alice", "ca_slack", "slack", "https://attacker.example/steal", "GET"), status(400));
+  await assert.rejects(client.proxy("alice", "ca_slack", "google-photos", "https://photoslibrary.googleapis.com/v1/mediaItems", "GET"), status(400));
+  await assert.deepEqual(await client.proxy("alice", "ca_slack", "slack", "https://slack.com/api/conversations.replies?channel=C1&ts=1", "GET"), {
+    ok: true,
+    endpoint: "https://slack.com/api/conversations.replies?channel=C1&ts=1",
+  });
+  await client.revoke("alice", "ca_slack", "slack");
+  assert.equal(revoked, 1);
+  accountStatus = "REVOKED";
+  await assert.rejects(client.proxy("alice", "ca_slack", "slack", "https://slack.com/api/chat.postMessage", "POST", {}), status(409));
+  assert.equal(await client.status("alice", "ca_slack", "slack"), "revoked");
 });

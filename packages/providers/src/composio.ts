@@ -1,6 +1,7 @@
+import { APP_BY_ID, type AppId, type ConnectionState } from "@loomy/contracts";
+import type { AccountBroker } from "./connections.js";
 import { ProviderError } from "./store.js";
 
-type AccountStatus = "pending" | "connected" | "revoked";
 type InboxMessage = { subject: string; body: string };
 type ConnectedAccount = {
   id?: string;
@@ -10,12 +11,51 @@ type ConnectedAccount = {
   auth_config?: { is_disabled?: boolean };
 };
 
+export type ToolkitPolicy = {
+  slug: string;
+  allowedOrigins: readonly string[];
+  requiredScopes: readonly string[];
+};
+
 const api = "https://backend.composio.dev/api/v3.1";
-const gmail = "https://gmail.googleapis.com/gmail/v1/users/me";
+const gmailBase = "https://gmail.googleapis.com/gmail/v1/users/me";
 const connectHosts = new Set(["app.composio.dev", "connect.composio.dev"]);
 
-/** Fixed Gmail adapter. Neither the client nor a model chooses the upstream endpoint. */
-export class ComposioGmail {
+/** Server-owned allowlist mapping Loomy AppIds to Composio v3.1 toolkit slugs and API origins. */
+export const TOOLKIT_ALLOWLIST: Readonly<Partial<Record<AppId, ToolkitPolicy>>> = {
+  gmail: { slug: "gmail", allowedOrigins: ["https://gmail.googleapis.com"], requiredScopes: APP_BY_ID.get("gmail")!.requiredScopes },
+  "google-drive": { slug: "googledrive", allowedOrigins: ["https://www.googleapis.com"], requiredScopes: APP_BY_ID.get("google-drive")!.requiredScopes },
+  "google-docs": { slug: "googledocs", allowedOrigins: ["https://docs.googleapis.com"], requiredScopes: APP_BY_ID.get("google-docs")!.requiredScopes },
+  "google-sheets": { slug: "googlesheets", allowedOrigins: ["https://sheets.googleapis.com"], requiredScopes: APP_BY_ID.get("google-sheets")!.requiredScopes },
+  "google-slides": { slug: "googleslides", allowedOrigins: ["https://slides.googleapis.com"], requiredScopes: APP_BY_ID.get("google-slides")!.requiredScopes },
+  "google-calendar": { slug: "googlecalendar", allowedOrigins: ["https://www.googleapis.com"], requiredScopes: APP_BY_ID.get("google-calendar")!.requiredScopes },
+  "google-meet": { slug: "googlemeet", allowedOrigins: ["https://meet.googleapis.com"], requiredScopes: APP_BY_ID.get("google-meet")!.requiredScopes },
+  "google-photos": { slug: "googlephotos", allowedOrigins: ["https://photospicker.googleapis.com"], requiredScopes: APP_BY_ID.get("google-photos")!.requiredScopes },
+  "google-tasks": { slug: "googletasks", allowedOrigins: ["https://tasks.googleapis.com"], requiredScopes: APP_BY_ID.get("google-tasks")!.requiredScopes },
+  "google-contacts": { slug: "googlecontacts", allowedOrigins: ["https://people.googleapis.com"], requiredScopes: APP_BY_ID.get("google-contacts")!.requiredScopes },
+  "google-forms": { slug: "googleforms", allowedOrigins: ["https://forms.googleapis.com"], requiredScopes: APP_BY_ID.get("google-forms")!.requiredScopes },
+  "google-chat": { slug: "googlechat", allowedOrigins: ["https://chat.googleapis.com"], requiredScopes: APP_BY_ID.get("google-chat")!.requiredScopes },
+  slack: { slug: "slack", allowedOrigins: ["https://slack.com"], requiredScopes: APP_BY_ID.get("slack")!.requiredScopes },
+  github: { slug: "github", allowedOrigins: ["https://api.github.com"], requiredScopes: APP_BY_ID.get("github")!.requiredScopes },
+  notion: { slug: "notion", allowedOrigins: ["https://api.notion.com"], requiredScopes: APP_BY_ID.get("notion")!.requiredScopes },
+};
+
+function policyFor(app: AppId): ToolkitPolicy {
+  const policy = TOOLKIT_ALLOWLIST[app];
+  if (!policy) throw new ProviderError(400, "Unsupported connected app");
+  return policy;
+}
+
+function validateConnectLink(raw: string): string {
+  const link = URL.canParse(raw) ? new URL(raw) : undefined;
+  if (!link || link.protocol !== "https:" || link.username || link.password || !connectHosts.has(link.host)) {
+    throw new ProviderError(503, "Composio returned an invalid Connect Link");
+  }
+  return link.href;
+}
+
+/** Generalized Composio v3.1 client enforcing toolkit allowlists, owner binding, and SSRF guards. */
+export class ComposioClient implements AccountBroker {
   constructor(private readonly apiKey: string, private readonly fetcher = fetch) {}
 
   private async request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
@@ -37,34 +77,42 @@ export class ComposioGmail {
     catch { throw new ProviderError(503, "Composio returned an unexpected response"); }
   }
 
-  /** Authenticate the provider from a session tied to Loomy's verified owner ID. */
-  async startConnection(ownerId: string) {
+  /** Authenticate the provider from a session tied to Loomy's verified owner ID and allowlisted toolkit. */
+  async startConnection(ownerId: string, app: AppId = "gmail") {
+    const policy = policyFor(app);
     const session = await this.request<{ session_id?: string }>("/tool_router/session", "POST", {
       user_id: ownerId,
-      toolkits: { enable: ["gmail"] },
+      toolkits: { enable: [policy.slug] },
       instant: false,
       workbench: { enable: false },
     });
     if (!session.session_id) throw new ProviderError(503, "Composio did not create a session");
     const attempt = await this.request<{ connected_account_id?: string; redirect_url?: string }>(
-      "/tool_router/session/" + encodeURIComponent(session.session_id) + "/link", "POST", { toolkit: "gmail" },
+      "/tool_router/session/" + encodeURIComponent(session.session_id) + "/link",
+      "POST",
+      { toolkit: policy.slug },
     );
     if (!attempt.connected_account_id || !attempt.redirect_url) {
       throw new ProviderError(503, "Composio did not create a Connect Link");
     }
-    const link = URL.canParse(attempt.redirect_url) ? new URL(attempt.redirect_url) : undefined;
-    if (!link || link.protocol !== "https:" || link.username || link.password || !connectHosts.has(link.host)) {
-      throw new ProviderError(503, "Composio returned an invalid Connect Link");
-    }
-    return { providerAccountId: attempt.connected_account_id, connectLink: link.href };
+    return {
+      providerAccountId: attempt.connected_account_id,
+      connectLink: validateConnectLink(attempt.redirect_url),
+    };
   }
 
-  /** Require the stored attempt ID under a server-derived identity and private account scope. */
-  async status(ownerId: string, accountId: string): Promise<AccountStatus | undefined> {
-    const params = new URLSearchParams({ user_ids: ownerId, connected_account_ids: accountId, toolkit_slugs: "gmail", account_type: "PRIVATE" });
+  /** Require the stored attempt ID under a server-derived owner identity, private scope, and matching toolkit. */
+  async status(ownerId: string, accountId: string, app: AppId = "gmail"): Promise<ConnectionState | undefined> {
+    const policy = policyFor(app);
+    const params = new URLSearchParams({
+      user_ids: ownerId,
+      connected_account_ids: accountId,
+      toolkit_slugs: policy.slug,
+      account_type: "PRIVATE",
+    });
     const result = await this.request<{ items: ConnectedAccount[] }>("/connected_accounts?" + params);
     if (!Array.isArray(result.items)) throw new ProviderError(503, "Composio returned an invalid account list");
-    const account = result.items.find(item => item.id === accountId && item.toolkit?.slug === "gmail");
+    const account = result.items.find((item) => item.id === accountId && item.toolkit?.slug === policy.slug);
     if (!account) return undefined;
     if (account.is_disabled !== false || account.auth_config?.is_disabled !== false) return "revoked";
     if (account.status === "ACTIVE") return "connected";
@@ -72,46 +120,87 @@ export class ComposioGmail {
     return "revoked";
   }
 
-  async revoke(ownerId: string, accountId: string) {
-    if (await this.status(ownerId, accountId) === "connected") {
+  /** Validate an OAuth callback against the owner-bound attempt before querying authoritative provider state. */
+  async verifyCallback(
+    ownerId: string,
+    attempt: { ownerId: string; app: AppId; providerAccountId: string; expiresAt: number },
+    returned: { ownerId: string; accountId: string; toolkitSlug?: string },
+  ): Promise<ConnectionState> {
+    const policy = policyFor(attempt.app);
+    if (ownerId !== attempt.ownerId || returned.ownerId !== attempt.ownerId) {
+      throw new ProviderError(404, "Connection attempt not found");
+    }
+    if (returned.accountId !== attempt.providerAccountId) {
+      throw new ProviderError(409, "Authorization account did not match the pending attempt");
+    }
+    if (returned.toolkitSlug && returned.toolkitSlug !== policy.slug) {
+      throw new ProviderError(409, "Authorization toolkit did not match the requested app");
+    }
+    if (Date.now() >= attempt.expiresAt) return "revoked";
+    return (await this.status(ownerId, attempt.providerAccountId, attempt.app)) ?? "revoked";
+  }
+
+  async revoke(ownerId: string, accountId: string, app: AppId = "gmail") {
+    if (await this.status(ownerId, accountId, app) === "connected") {
       await this.request("/connected_accounts/" + encodeURIComponent(accountId) + "/revoke", "POST");
     }
   }
 
-  private async google<T>(ownerId: string, accountId: string, path: string, method: "GET" | "POST", body?: unknown) {
-    const result = await this.request<{ status?: number; data?: T }>("/tools/execute/proxy", "POST", {
+  /** Proxy an allowlisted upstream API request through Composio without exposing tokens outside the server. */
+  async proxy<T = unknown>(
+    ownerId: string,
+    accountId: string,
+    app: AppId,
+    url: string,
+    method: "GET" | "POST" | "PATCH",
+    body?: unknown,
+    headers?: Record<string, string>,
+  ): Promise<T> {
+    const policy = policyFor(app);
+    const parsed = URL.canParse(url) ? new URL(url) : undefined;
+    if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password ||
+        !policy.allowedOrigins.includes(parsed.origin)) {
+      throw new ProviderError(400, "Disallowed provider endpoint");
+    }
+    const payload: Record<string, unknown> = {
       connected_account_id: accountId,
       user_id: ownerId,
-      endpoint: gmail + path,
+      endpoint: parsed.href,
       method,
       ...(body === undefined ? {} : { body }),
-    });
+      ...(headers ? { parameters: Object.entries(headers).map(([name, value]) => ({ name, value, in: "header" })) } : {}),
+    };
+    const result = await this.request<{ status?: number; data?: T }>("/tools/execute/proxy", "POST", payload);
+    const name = APP_BY_ID.get(app)?.displayName ?? "Connected app";
     if (result.status === 401 || result.status === 403) {
-      throw new ProviderError(409, "Gmail access is unavailable. Reconnect Gmail and check the requested permissions.");
+      throw new ProviderError(409, `${name} access is unavailable. Reconnect ${name} and check the requested permissions.`);
+    }
+    if (result.status === 429) {
+      throw new ProviderError(429, `${name} rate limit reached. Try again shortly.`);
     }
     if (result.status == null || result.status < 200 || result.status >= 300 || result.data == null) {
-      throw new ProviderError(503, "Gmail could not complete the request");
+      throw new ProviderError(503, `${name} could not complete the request`);
     }
     return result.data;
   }
 
-  /** Return a bounded inbox preview, with untrusted HTML/attachments kept outside the model. */
+  /** Return a bounded Gmail inbox preview, with untrusted HTML/attachments kept outside the model. */
   async read(ownerId: string, accountId: string): Promise<InboxMessage[]> {
-    const result = await this.google<{ messages?: { id?: string }[] }>(
-      ownerId, accountId, "/messages?labelIds=INBOX&maxResults=5", "GET",
+    const result = await this.proxy<{ messages?: { id?: string }[] }>(
+      ownerId, accountId, "gmail", gmailBase + "/messages?labelIds=INBOX&maxResults=5", "GET",
     );
     return Promise.all((result.messages ?? []).slice(0, 5)
-      .filter(item => typeof item.id === "string" && /^[A-Za-z0-9_-]+$/.test(item.id))
+      .filter((item) => typeof item.id === "string" && /^[A-Za-z0-9_-]+$/.test(item.id))
       .map(async ({ id }) => {
-        const message = await this.google<{ snippet?: string; payload?: { headers?: {name?: string; value?: string}[] } }>(
-          ownerId, accountId, "/messages/" + id + "?format=metadata&metadataHeaders=Subject", "GET",
+        const message = await this.proxy<{ snippet?: string; payload?: { headers?: { name?: string; value?: string }[] } }>(
+          ownerId, accountId, "gmail", gmailBase + "/messages/" + id + "?format=metadata&metadataHeaders=Subject", "GET",
         );
-        const subject = message.payload?.headers?.find(header => header.name?.toLowerCase() === "subject")?.value;
+        const subject = message.payload?.headers?.find((header) => header.name?.toLowerCase() === "subject")?.value;
         return { subject: subject?.slice(0, 512) || "(No subject)", body: message.snippet?.slice(0, 500) ?? "" };
       }));
   }
 
-  /** Store an unsent plain-text draft. There is no mail-sending operation. */
+  /** Store an unsent plain-text Gmail draft. There is no mail-sending operation. */
   async createDraft(ownerId: string, accountId: string, draft: { subject: string; body: string }) {
     const parts: string[] = [];
     let chunk = "";
@@ -132,9 +221,12 @@ export class ComposioGmail {
       "",
       encodedBody.match(/.{1,76}/g)?.join("\r\n") ?? "",
     ].join("\r\n");
-    const result = await this.google<{ id?: string }>(ownerId, accountId, "/drafts", "POST", {
+    const result = await this.proxy<{ id?: string }>(ownerId, accountId, "gmail", gmailBase + "/drafts", "POST", {
       message: { raw: Buffer.from(mime).toString("base64url") },
     });
     if (!result.id) throw new ProviderError(503, "Gmail did not confirm that the draft was created");
   }
 }
+
+/** Backward-compatible Gmail-specialized alias over the generalized Composio client. */
+export class ComposioGmail extends ComposioClient {}
