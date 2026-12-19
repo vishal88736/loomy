@@ -1,5 +1,7 @@
 /** Shared web/API payloads for the Loomy pilot. */
 import type { BotAvatar } from "./avatar.js";
+import type { ApprovalDecisionStatus } from "./apps.js";
+export * from "./apps.js";
 
 export type Bot = { id: string; name: string; instructions: string; createdAt: string; avatar?: BotAvatar };
 export type RunStatus = "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled" | "interrupted";
@@ -27,21 +29,8 @@ export type Approval = {
   id: string;
   runId: string;
   summary: string;
-  status: "pending" | "approved" | "denied" | "stale" | "uncertain";
+  status: ApprovalDecisionStatus;
   preview?: string;
-};
-export type Connection = {
-  id: string;
-  app: "fixture-inbox" | "gmail";
-  status: "pending" | "connected" | "revoked";
-  connectLink?: string;
-};
-export type DraftApproval = {
-  id: string;
-  connectionId: string;
-  operationId: string;
-  summary: string;
-  status: Approval["status"];
 };
 export type Schedule = { id: string; botId: string; prompt: string; cron: string; timezone: string; enabled: boolean; lastRunId?: string; nextRunAt?: string };
 export type ScheduleReceipt = { scheduleId: string; occurrenceId: string; runId: string };

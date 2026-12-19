@@ -9,7 +9,7 @@
     "./schedule": "./src/schedule.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit --strict --skipLibCheck --target ES2022 --module ESNext --moduleResolution bundler --resolveJsonModule src/index.ts src/auth.ts src/avatar.ts src/schedule.ts"
+    "typecheck": "tsc --noEmit --strict --skipLibCheck --target ES2022 --module ESNext --moduleResolution bundler --resolveJsonModule src/index.ts src/apps.ts src/auth.ts src/avatar.ts src/schedule.ts"
   },
   "dependencies": {
     "open-bot-avatar": "0.5.2",

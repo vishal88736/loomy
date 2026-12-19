@@ -1,18 +1,65 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import type { Connection, DraftApproval } from "@loomy/contracts";
+import { APP_BY_ID, type ActionApproval, type AppId, type CapabilityId, type Connection, type ConnectionState, type DraftApproval, isAppId } from "@loomy/contracts";
 import { ComposioGmail } from "./composio.js";
 import { FixtureStore, ProviderError } from "./store.js";
 
 type Draft = { operationId: string; subject: string; body: string };
-type Pending = { approval: DraftApproval; draft: Draft; runId?: string };
-type Account = {
+type LegacyPending = { approval: DraftApproval; draft: Draft; runId?: string };
+type LegacyAccount = {
   connection: Connection;
   providerAccountId?: string;
   attemptExpiresAt?: number;
-  pending: Pending[];
+  pending: LegacyPending[];
   drafts: Draft[];
 };
+
+export type StoredPending = {
+  approval: DraftApproval;
+  app: AppId;
+  capability: CapabilityId;
+  destination: string;
+  payloadHash: string;
+  payload: unknown;
+  preview?: string;
+  draft?: Draft;
+  runId?: string;
+};
+
+export type StoredAccount = {
+  connection: Connection;
+  providerAccountId?: string;
+  attemptExpiresAt?: number;
+  drafts: Draft[];
+  pending: StoredPending[];
+};
+
+type OwnerConnections = {
+  version: 2;
+  migratedLegacy?: boolean;
+  accounts: Record<string, StoredAccount>;
+};
+
+export type AccountBroker = {
+  startConnection(ownerId: string, app?: AppId): Promise<{ providerAccountId: string; connectLink: string }>;
+  status(ownerId: string, accountId: string, app?: AppId): Promise<ConnectionState | undefined>;
+  revoke(ownerId: string, accountId: string, app?: AppId): Promise<void>;
+  read(ownerId: string, accountId: string): Promise<{ subject: string; body: string }[]>;
+  createDraft(ownerId: string, accountId: string, draft: { subject: string; body: string }): Promise<void>;
+  proxy?(ownerId: string, accountId: string, app: AppId, url: string, method: "GET" | "POST" | "PATCH", body?: unknown): Promise<unknown>;
+};
+
+function canonical(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
+  return "{" + entries.map(([key, val]) => JSON.stringify(key) + ":" + canonical(val)).join(",") + "}";
+}
+
+/** Stable SHA-256 hash tying an approval to the exact destination and payload. */
+export function hashPayload(value: unknown): string {
+  return createHash("sha256").update(canonical(value)).digest("hex");
+}
 
 function draftInput(draft: Draft) {
   if (!draft.operationId || draft.operationId.length > 128 || !draft.subject.trim() || draft.subject.length > 512 ||
@@ -21,30 +68,61 @@ function draftInput(draft: Draft) {
   }
 }
 
-/** Per-owner brokerage shared by the API and native runner on the single host. */
+/** Per-owner multi-app brokerage shared by the API and native runner on the single host. */
 export class ConnectionService {
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly namespace: string;
+  private readonly legacyNamespace: string;
 
-  constructor(private readonly store: FixtureStore, private readonly gmail?: ComposioGmail) {
-    this.namespace = gmail ? "gmail-accounts" : "accounts";
+  constructor(private readonly store: FixtureStore, readonly broker?: AccountBroker) {
+    this.namespace = broker ? "gmail-connections-v2" : "connections-v2";
+    this.legacyNamespace = broker ? "gmail-accounts" : "accounts";
   }
 
-  /** A per-owner serialized transaction avoids racing approval and revoke/reconnect. */
-  private transaction<T>(ownerId: string, task: (account: Account | undefined) => Promise<T>): Promise<T> {
-    const result = (this.queues.get(ownerId) ?? Promise.resolve()).then(async () =>
-      task(await this.store.read<Account>(this.namespace, ownerId)));
+  /** A per-owner serialized transaction avoids racing migration, connect, approval, and revoke. */
+  private transaction<T>(ownerId: string, task: (record: OwnerConnections) => Promise<T>): Promise<T> {
+    const result = (this.queues.get(ownerId) ?? Promise.resolve()).then(async () => {
+      let record = await this.store.read<OwnerConnections>(this.namespace, ownerId);
+      if (!record || record.version !== 2) {
+        record = { version: 2, migratedLegacy: false, accounts: {} };
+      }
+      if (!record.migratedLegacy) {
+        const legacy = await this.store.read<LegacyAccount>(this.legacyNamespace, ownerId);
+        if (legacy?.connection?.id && !record.accounts[legacy.connection.id]) {
+          record.accounts[legacy.connection.id] = {
+            connection: { ...legacy.connection },
+            providerAccountId: legacy.providerAccountId,
+            attemptExpiresAt: legacy.attemptExpiresAt,
+            drafts: [...(legacy.drafts ?? [])],
+            pending: (legacy.pending ?? []).map((item) => ({
+              approval: { ...item.approval },
+              app: legacy.connection.app,
+              capability: "gmail.draft.create",
+              destination: `${legacy.connection.app}:drafts`,
+              payloadHash: hashPayload({ destination: `${legacy.connection.app}:drafts`, payload: item.draft }),
+              payload: item.draft,
+              preview: item.draft.body,
+              draft: { ...item.draft },
+              runId: item.runId,
+            })),
+          };
+        }
+        record.migratedLegacy = true;
+        await this.store.write(this.namespace, ownerId, record);
+      }
+      return task(record);
+    });
     const settled = result.catch(() => {});
     this.queues.set(ownerId, settled);
     void settled.then(() => { if (this.queues.get(ownerId) === settled) this.queues.delete(ownerId); });
     return result;
   }
 
-  private write(ownerId: string, account: Account) {
-    return this.store.write(this.namespace, ownerId, account);
+  private write(ownerId: string, record: OwnerConnections) {
+    return this.store.write(this.namespace, ownerId, record);
   }
 
-  private markRevoked(account: Account) {
+  private markRevoked(account: StoredAccount) {
     account.connection.status = "revoked";
     delete account.connection.connectLink;
     for (const pending of account.pending) {
@@ -52,75 +130,106 @@ export class ConnectionService {
     }
   }
 
-  private async refresh(ownerId: string, account: Account) {
-    if (!this.gmail || !account.providerAccountId || account.connection.status === "revoked") return;
-    const observed = await this.gmail.status(ownerId, account.providerAccountId);
+  private async refresh(ownerId: string, record: OwnerConnections, account: StoredAccount): Promise<boolean> {
+    if (!this.broker || !account.providerAccountId || account.connection.status === "revoked") return false;
+    const observed = await this.broker.status(ownerId, account.providerAccountId, account.connection.app);
     if (observed === "connected") {
-      if (account.connection.status === "connected") return;
+      if (account.connection.status === "connected") return false;
       account.connection.status = "connected";
       delete account.connection.connectLink;
     } else if (observed === "revoked" || account.connection.status === "connected" || Date.now() >= (account.attemptExpiresAt ?? 0)) {
       this.markRevoked(account);
     } else {
-      return;
+      return false;
     }
-    await this.write(ownerId, account);
+    await this.write(ownerId, record);
+    return true;
   }
 
-  async list(ownerId: string): Promise<Connection[]> {
-    return this.transaction(ownerId, async account => {
-      if (!account) return [];
-      await this.refresh(ownerId, account);
-      return [account.connection];
-    });
-  }
-
-  /** Only an authenticated owner's explicit connect request can open a Gmail authorization. */
-  async connect(ownerId: string): Promise<Connection> {
-    return this.transaction(ownerId, async account => {
-      if (account) {
-        await this.refresh(ownerId, account);
-        if (account.connection.status !== "revoked") return account.connection;
+  async list(ownerId: string, app?: AppId): Promise<Connection[]> {
+    return this.transaction(ownerId, async (record) => {
+      const items = Object.values(record.accounts).filter((item) => !app || item.connection.app === app);
+      for (const account of items) {
+        await this.refresh(ownerId, record, account);
       }
-      const attempt = await this.gmail?.startConnection(ownerId);
-      const connection: Connection = attempt
-        ? { id: randomUUID(), app: "gmail", status: "pending", connectLink: attempt.connectLink }
-        : { id: randomUUID(), app: "fixture-inbox", status: "connected" };
-      await this.write(ownerId, {
-        connection, drafts: account?.drafts ?? [], pending: account?.pending ?? [],
-        ...(attempt && { providerAccountId: attempt.providerAccountId, attemptExpiresAt: Date.now() + 15 * 60_000 }),
-      });
-      return connection;
+      return items.map((item) => ({ ...item.connection }));
     });
   }
 
-  private owned(account: Account | undefined, connectionId: string): Account {
-    if (!account || account.connection.id !== connectionId) throw new ProviderError(404, "Connection not found");
+  async get(ownerId: string, connectionId: string): Promise<Connection> {
+    return this.transaction(ownerId, async (record) => {
+      const account = this.owned(record, connectionId);
+      await this.refresh(ownerId, record, account);
+      return { ...account.connection };
+    });
+  }
+
+  /** Only an authenticated owner's explicit connect request can open a provider authorization. */
+  async connect(ownerId: string, app?: AppId): Promise<Connection> {
+    const requested: AppId = app ?? (this.broker ? "gmail" : "fixture-inbox");
+    if (!isAppId(requested) || !APP_BY_ID.has(requested)) {
+      throw new ProviderError(400, "Unknown app");
+    }
+    if (this.broker && requested === "fixture-inbox") {
+      throw new ProviderError(400, "Demo inbox is only available in fixture mode");
+    }
+    return this.transaction(ownerId, async (record) => {
+      const existing = Object.values(record.accounts).filter((item) => item.connection.app === requested);
+      for (const item of existing) {
+        await this.refresh(ownerId, record, item);
+        if (item.connection.status !== "revoked") return { ...item.connection };
+      }
+      const attempt = this.broker ? await this.broker.startConnection(ownerId, requested) : undefined;
+      const connection: Connection = attempt
+        ? { id: randomUUID(), app: requested, status: "pending", connectLink: attempt.connectLink }
+        : { id: randomUUID(), app: requested, status: "connected" };
+      const prior = existing.at(-1);
+      record.accounts[connection.id] = {
+        connection,
+        drafts: prior ? [...prior.drafts] : [],
+        pending: prior ? [...prior.pending] : [],
+        ...(attempt && { providerAccountId: attempt.providerAccountId, attemptExpiresAt: Date.now() + 15 * 60_000 }),
+      };
+      await this.write(ownerId, record);
+      return { ...connection };
+    });
+  }
+
+  private owned(record: OwnerConnections, connectionId: string): StoredAccount {
+    const account = record.accounts[connectionId];
+    if (!account) throw new ProviderError(404, "Connection not found");
     return account;
   }
 
-  private async requireConnection(ownerId: string, account: Account | undefined, connectionId: string) {
-    const current = this.owned(account, connectionId);
-    await this.refresh(ownerId, current);
-    if (current.connection.status !== "connected") throw new ProviderError(409, "Connect your inbox in Connections first");
+  async requireAccount(ownerId: string, connectionId: string): Promise<StoredAccount> {
+    return this.transaction(ownerId, async (record) => this.requireInTx(ownerId, record, connectionId));
+  }
+
+  private async requireInTx(ownerId: string, record: OwnerConnections, connectionId: string) {
+    const current = this.owned(record, connectionId);
+    await this.refresh(ownerId, record, current);
+    if (current.connection.status !== "connected") {
+      const name = APP_BY_ID.get(current.connection.app)?.displayName ?? "your app";
+      throw new ProviderError(409, `Connect ${name} in Connections first`);
+    }
     return current;
   }
 
   async revoke(ownerId: string, connectionId: string): Promise<Connection> {
-    return this.transaction(ownerId, async account => {
-      const current = this.owned(account, connectionId);
-      if (current.providerAccountId) await this.gmail?.revoke(ownerId, current.providerAccountId);
+    return this.transaction(ownerId, async (record) => {
+      const current = this.owned(record, connectionId);
+      if (current.providerAccountId) await this.broker?.revoke(ownerId, current.providerAccountId, current.connection.app);
       this.markRevoked(current);
-      await this.write(ownerId, current);
-      return current.connection;
+      await this.write(ownerId, record);
+      return { ...current.connection };
     });
   }
 
-  async read(ownerId: string, connectionId: string): Promise<{ messages: {subject: string; body: string}[]; drafts: Draft[] }> {
-    return this.transaction(ownerId, async account => {
-      const current = await this.requireConnection(ownerId, account, connectionId);
-      const messages = this.gmail && current.providerAccountId
-        ? await this.gmail.read(ownerId, current.providerAccountId)
+  async read(ownerId: string, connectionId: string): Promise<{ messages: { subject: string; body: string }[]; drafts: Draft[] }> {
+    return this.transaction(ownerId, async (record) => {
+      const current = await this.requireInTx(ownerId, record, connectionId);
+      const messages = this.broker && current.providerAccountId
+        ? await this.broker.read(ownerId, current.providerAccountId)
         : [{ subject: "Welcome to the demo inbox", body: "This test message is not from an external account." }];
       return { messages, drafts: current.drafts };
     });
@@ -129,57 +238,173 @@ export class ConnectionService {
   /** Operation IDs deduplicate staging of a draft across a durable model retry. */
   async requestDraft(ownerId: string, connectionId: string, draft: Draft, runId?: string): Promise<DraftApproval> {
     draftInput(draft);
-    return this.transaction(ownerId, async account => {
-      const current = await this.requireConnection(ownerId, account, connectionId);
-      const existing = current.pending.find(p => p.approval.operationId === draft.operationId);
+    return this.transaction(ownerId, async (record) => {
+      const current = await this.requireInTx(ownerId, record, connectionId);
+      const destination = `${current.connection.app}:drafts`;
+      const digest = hashPayload({ destination, payload: draft });
+      const existing = current.pending.find((item) => item.approval.operationId === draft.operationId);
       if (existing) {
-        if (existing.draft.subject !== draft.subject || existing.draft.body !== draft.body ||
-            existing.approval.connectionId !== connectionId || existing.runId !== runId) {
+        if (existing.payloadHash !== digest || existing.approval.connectionId !== connectionId || existing.runId !== runId) {
           throw new ProviderError(409, "Operation ID already used with a different payload");
         }
-        return existing.approval;
+        return { ...existing.approval };
       }
       const approval: DraftApproval = {
-        id: randomUUID(), connectionId, operationId: draft.operationId,
-        summary: "Create draft: " + draft.subject, status: "pending",
+        id: randomUUID(),
+        connectionId,
+        operationId: draft.operationId,
+        summary: "Create draft: " + draft.subject,
+        status: "pending",
       };
-      current.pending.push({ approval, draft: { ...draft }, runId });
-      await this.write(ownerId, current);
-      return approval;
+      current.pending.push({
+        approval,
+        app: current.connection.app,
+        capability: "gmail.draft.create",
+        destination,
+        payloadHash: digest,
+        payload: { ...draft },
+        preview: draft.body,
+        draft: { ...draft },
+        runId,
+      });
+      await this.write(ownerId, record);
+      return { ...approval };
+    });
+  }
+
+  /** Stage any write action with a payload hash bound to owner, run, app, capability, and destination. */
+  async requestAction(
+    ownerId: string,
+    connectionId: string,
+    input: {
+      operationId: string;
+      capability: CapabilityId;
+      destination: string;
+      payload: unknown;
+      summary: string;
+      preview?: string;
+    },
+    runId?: string,
+  ): Promise<ActionApproval> {
+    if (!input.operationId || input.operationId.length > 200 || !input.destination.trim() || !input.summary.trim()) {
+      throw new ProviderError(400, "Invalid action approval request");
+    }
+    return this.transaction(ownerId, async (record) => {
+      const current = await this.requireInTx(ownerId, record, connectionId);
+      const digest = hashPayload({
+        ownerId,
+        runId: runId ?? null,
+        connectionId,
+        app: current.connection.app,
+        capability: input.capability,
+        destination: input.destination,
+        payload: input.payload,
+      });
+      const existing = current.pending.find((item) => item.approval.operationId === input.operationId);
+      if (existing) {
+        if (existing.payloadHash !== digest || existing.approval.connectionId !== connectionId || existing.runId !== runId) {
+          throw new ProviderError(409, "Operation ID already used with a different payload");
+        }
+        return {
+          ...existing.approval,
+          app: existing.app,
+          capability: existing.capability,
+          destination: existing.destination,
+          payloadHash: existing.payloadHash,
+          preview: existing.preview,
+          runId: existing.runId,
+        };
+      }
+      const approval: DraftApproval = {
+        id: randomUUID(),
+        connectionId,
+        operationId: input.operationId,
+        summary: input.summary.slice(0, 500),
+        status: "pending",
+      };
+      const stored: StoredPending = {
+        approval,
+        app: current.connection.app,
+        capability: input.capability,
+        destination: input.destination,
+        payloadHash: digest,
+        payload: input.payload,
+        preview: input.preview?.slice(0, 4000),
+        runId,
+      };
+      current.pending.push(stored);
+      await this.write(ownerId, record);
+      return {
+        ...approval,
+        app: stored.app,
+        capability: stored.capability,
+        destination: stored.destination,
+        payloadHash: stored.payloadHash,
+        preview: stored.preview,
+        runId: stored.runId,
+      };
     });
   }
 
   /** Persist uncertainty before a non-idempotent upstream call, including crashes after it commits. */
-  async respondApproval(ownerId: string, approvalId: string, decision: "approve" | "deny", runId?: string): Promise<DraftApproval> {
-    return this.transaction(ownerId, async account => {
-      const pending = account?.pending.find(p => p.approval.id === approvalId && p.runId === runId);
+  async respondApproval(
+    ownerId: string,
+    approvalId: string,
+    decision: "approve" | "deny",
+    runId?: string,
+    executor?: (pending: StoredPending, account: StoredAccount) => Promise<unknown>,
+  ): Promise<DraftApproval> {
+    return this.transaction(ownerId, async (record) => {
+      let account: StoredAccount | undefined;
+      let pending: StoredPending | undefined;
+      for (const candidate of Object.values(record.accounts)) {
+        const hit = candidate.pending.find((item) => item.approval.id === approvalId && item.runId === runId);
+        if (hit) {
+          account = candidate;
+          pending = hit;
+          break;
+        }
+      }
       if (!account || !pending) throw new ProviderError(404, "Approval not found");
       const approval = pending.approval;
       if (approval.status !== "pending") {
         if (runId && (approval.status === "uncertain" || approval.status === "stale" ||
-            approval.status === (decision === "approve" ? "approved" : "denied"))) return approval;
+            approval.status === (decision === "approve" ? "approved" : "denied"))) return { ...approval };
         throw new ProviderError(409, "Approval no longer pending");
       }
       if (decision === "deny") {
         approval.status = "denied";
       } else {
-        try { await this.requireConnection(ownerId, account, approval.connectionId); }
+        try { await this.requireInTx(ownerId, record, approval.connectionId); }
         catch (error) {
-          if (runId && pending.approval.status === "stale") return approval;
+          if (runId && pending.approval.status === "stale") return { ...approval };
           throw error;
         }
-        if (this.gmail && account.providerAccountId) {
+        if (executor) {
           approval.status = "uncertain";
-          await this.write(ownerId, account);
-          try { await this.gmail.createDraft(ownerId, account.providerAccountId, pending.draft); }
-          catch { return approval; }
-        } else {
+          await this.write(ownerId, record);
+          try { await executor(pending, account); }
+          catch { return { ...approval }; }
+        } else if (this.broker && account.providerAccountId && pending.draft) {
+          approval.status = "uncertain";
+          await this.write(ownerId, record);
+          try { await this.broker.createDraft(ownerId, account.providerAccountId, pending.draft); }
+          catch { return { ...approval }; }
+        } else if (pending.draft) {
           account.drafts.push(pending.draft);
         }
         approval.status = "approved";
       }
-      await this.write(ownerId, account);
-      return approval;
+      await this.write(ownerId, record);
+      return { ...approval };
+    });
+  }
+
+  /** Execute a read-only call against an owner's active connection. */
+  async runWithConnection<T>(ownerId: string, connectionId: string, task: (account: StoredAccount) => Promise<T>): Promise<T> {
+    return this.transaction(ownerId, async (record) => {
+      const account = await this.requireInTx(ownerId, record, connectionId);
+      return task(account);
     });
   }
 }

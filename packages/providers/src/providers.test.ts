@@ -138,3 +138,54 @@ test("router refuses unverified run starts and invalid approvals", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("C1: legacy migration is idempotent and supports multi-app, multi-owner, concurrent connect and restart", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-c1-"));
+  try {
+    const store = new FixtureStore(dir);
+    // Seed a legacy v1 record with one pending draft approval.
+    const legacyDraft = { operationId: "op-legacy", subject: "Carry me", body: "Preserve this approval" };
+    await store.write("accounts", "alice", {
+      connection: { id: "legacy-conn-1", app: "fixture-inbox", status: "connected" },
+      drafts: [],
+      pending: [{
+        approval: { id: "legacy-app-1", connectionId: "legacy-conn-1", operationId: "op-legacy", summary: "Create draft: Carry me", status: "pending" },
+        draft: legacyDraft,
+        runId: "run-legacy",
+      }],
+    });
+    const first = new ConnectionService(store);
+    const list1 = await first.list("alice");
+    assert.deepEqual(list1, [{ id: "legacy-conn-1", app: "fixture-inbox", status: "connected" }]);
+
+    // Run migration again from a fresh service instance (simulated restart).
+    const second = new ConnectionService(store);
+    const list2 = await second.list("alice");
+    assert.deepEqual(list2, list1);
+
+    // Concurrent connect for the same app deduplicates; different apps coexist.
+    const [slackA, slackB, github] = await Promise.all([
+      second.connect("alice", "slack"),
+      second.connect("alice", "slack"),
+      second.connect("alice", "github"),
+    ]);
+    assert.equal(slackA.id, slackB.id);
+    assert.notEqual(slackA.id, github.id);
+    assert.equal((await second.list("alice")).length, 3);
+    assert.equal((await second.list("alice", "slack")).length, 1);
+
+    // Second owner stays isolated.
+    assert.deepEqual(await second.list("bob"), []);
+    await assert.rejects(second.get("bob", slackA.id), status(404));
+
+    // Preserved legacy pending draft approval still approves cleanly after migration and restart.
+    const decided = await second.respondApproval("alice", "legacy-app-1", "approve", "run-legacy");
+    assert.equal(decided.status, "approved");
+    assert.equal((await second.read("alice", "legacy-conn-1")).drafts.length, 1);
+
+    // Unknown app IDs are rejected with HTTP 400.
+    await assert.rejects(second.connect("alice", "not-an-app" as never), status(400));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
