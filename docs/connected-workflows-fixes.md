@@ -66,7 +66,8 @@ Use this evidence format for each item.
 
 ### F05 · Keep valid waits subscribed · B3, B4
 
-- [ ] Recover stalled streams without abandoning healthy queued or waiting runs.
+- [x] Recover stalled streams without abandoning healthy queued or waiting runs.
+  > 2026-12-19T15:50Z · unit + fake wait simulation · `@loomy/web typecheck`, `@loomy/web test` (13/13) · Before: `followRunEvents` incremented `snapshotRetries` on valid quiet non-terminal snapshots (stopping before approval) and had no timeout on JSON snapshot fetches (hanging 3s test timeout). After: `recoverSnapshot` bounds each snapshot request with `snapshotTimeoutMs` (`AbortSignal.any`), resets error retries/backoff on valid snapshots so healthy `queued`/`waiting` runs stay observed past 6 snapshots and 2+ minutes, retries only real transport/HTTP/timeout errors with backoff, preserves late artifacts and ordered dedup, rejects cross-run events, cancels cleanly on abort, and exports shared `terminalRunStatuses` reused by `use-run-events.ts`. · `apps/web/src/lib/api.ts`, `apps/web/src/lib/use-run-events.ts`, `apps/web/tests/events.test.ts` · Full browser queue/bot-switch/refresh suite runs in F10.
 
 **Reproduce.** Send only SSE heartbeats and six valid unchanged waiting snapshots, then approve. The subscriber stopped before the decision. A separate hanging JSON request required external cancellation.
 

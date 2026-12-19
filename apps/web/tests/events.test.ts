@@ -80,7 +80,7 @@ test("heartbeat-only stalled SSE stream recovers via bounded JSON snapshot witho
   assert.equal(states.at(-1), "connected");
 });
 
-test("persistent stall stops after bounded snapshot retries with an unavailable state", async () => {
+test("persistent snapshot transport errors stop after bounded retries with an unavailable state", async () => {
   const states: string[] = [];
   let failure: string | undefined;
   let snapshotCalls = 0;
@@ -98,10 +98,7 @@ test("persistent stall stops after bounded snapshot retries with an unavailable 
     request: async (path) => {
       if (path.includes("format=json")) {
         snapshotCalls += 1;
-        return Response.json({
-          run: { id: "a", botId: "bot-1", prompt: "hi", status: "running", createdAt: "2026-01-01" },
-          events: [],
-        });
+        throw new Error("503 temporary outage");
       }
       return new Response(new ReadableStream<Uint8Array>({
         start(ctrl) { ctrl.close(); },
@@ -110,7 +107,7 @@ test("persistent stall stops after bounded snapshot retries with an unavailable 
   });
   assert.equal(snapshotCalls, 2);
   assert.equal(states.at(-1), "unavailable");
-  assert.match(failure ?? "", /stalled/i);
+  assert.match(failure ?? "", /reconnect/i);
 });
 
 test("dropped socket replays overlapping cursor once in order", async () => {
@@ -146,4 +143,165 @@ test("dropped socket replays overlapping cursor once in order", async () => {
   });
   assert.deepEqual(received, [first, second]);
   assert.equal(sseCalls, 2);
+});
+
+test("F05: healthy quiet waiting run stays subscribed past 6 snapshots and 2 minutes until decision arrives", async () => {
+  const received: RunEvent[] = [];
+  const states: string[] = [];
+  let failure: string | undefined;
+  let snapshotCalls = 0;
+  let elapsedMs = 0;
+  const controller = new AbortController();
+  const encoder = new TextEncoder();
+  const approvalEvent: RunEvent = { id: 3, at: "2026-01-01", runId: "a", type: "approval", approval: { id: "ap1", runId: "a", summary: "Post", status: "approved" } };
+  const artifactEvent: RunEvent = { id: 5, at: "2026-01-01", runId: "a", type: "artifact", artifact: { id: "ar1", runId: "a", kind: "screenshot", contentType: "image/png" } };
+
+  await followRunEvents({
+    botId: "bot-1",
+    runId: "a",
+    cursor: 0,
+    signal: controller.signal,
+    stallTimeoutMs: 25,
+    maxSnapshotRetries: 2,
+    retryBaseMs: 5,
+    onEvents: (batch) => { received.push(...batch); },
+    onConnection: (state) => { states.push(state); },
+    onFailure: (message) => { failure = message; },
+    request: async (path, options) => {
+      if (path.includes("format=json")) {
+        snapshotCalls += 1;
+        // Simulate ~20s per quiet wait cycle so 7 snapshots span > 2 minutes.
+        elapsedMs += 20_000;
+        if (snapshotCalls < 8) {
+          return Response.json({
+            run: { id: "a", botId: "bot-1", prompt: "hi", status: snapshotCalls < 3 ? "queued" : "waiting", createdAt: "2026-01-01" },
+            events: [],
+          });
+        }
+        return Response.json({
+          run: { id: "a", botId: "bot-1", prompt: "hi", status: "completed", createdAt: "2026-01-01" },
+          events: [approvalEvent, second, artifactEvent],
+        });
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          const timer = setInterval(() => {
+            try { ctrl.enqueue(encoder.encode(": heartbeat\n\n")); } catch { clearInterval(timer); }
+          }, 10);
+          options?.signal?.addEventListener("abort", () => {
+            clearInterval(timer);
+            try { ctrl.close(); } catch {}
+          }, { once: true });
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+
+  assert.ok(elapsedMs >= 120_000);
+  assert.equal(snapshotCalls, 8);
+  assert.equal(failure, undefined);
+  assert.equal(states.at(-1), "connected");
+  assert.deepEqual(received, [approvalEvent, second, artifactEvent]);
+});
+
+test("F05: hanging JSON snapshot times out at snapshotTimeoutMs and recovers or stops after retries", async () => {
+  let snapshotCalls = 0;
+  let abortedByTimeout = 0;
+  const states: string[] = [];
+  let failure: string | undefined;
+  await followRunEvents({
+    botId: "bot-1",
+    runId: "a",
+    cursor: 0,
+    signal: new AbortController().signal,
+    stallTimeoutMs: 20,
+    snapshotTimeoutMs: 30,
+    maxSnapshotRetries: 1,
+    retryBaseMs: 5,
+    onEvents: () => {},
+    onConnection: (state) => { states.push(state); },
+    onFailure: (message) => { failure = message; },
+    request: async (path, options) => {
+      if (path.includes("format=json")) {
+        snapshotCalls += 1;
+        return new Promise<Response>((_, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            abortedByTimeout += 1;
+            reject(new DOMException("Aborted", "AbortError"));
+          }, { once: true });
+        });
+      }
+      return new Response(new ReadableStream<Uint8Array>({ start(ctrl) { ctrl.close(); } }), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  assert.equal(snapshotCalls, 2);
+  assert.equal(abortedByTimeout, 2);
+  assert.equal(states.at(-1), "unavailable");
+  assert.match(failure ?? "", /reconnect/i);
+});
+
+test("F05: abort stops quiet wait cleanly, denial finishes cleanly, and cross-run events are rejected", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  let failure: string | undefined;
+  const waiting = followRunEvents({
+    botId: "bot-1",
+    runId: "a",
+    cursor: 0,
+    signal: controller.signal,
+    stallTimeoutMs: 100,
+    retryBaseMs: 5,
+    onEvents: () => {},
+    onConnection: () => {},
+    onFailure: (message) => { failure = message; },
+    request: async () => {
+      calls += 1;
+      controller.abort();
+      return Response.json({ run: { id: "a", botId: "bot-1", prompt: "hi", status: "waiting", createdAt: "2026-01-01" }, events: [] });
+    },
+  });
+  await waiting;
+  assert.equal(calls, 1);
+  assert.equal(failure, undefined);
+
+  // Cross-run snapshot event is rejected instead of leaking into the wrong chat.
+  let crossRunFailure: string | undefined;
+  await followRunEvents({
+    botId: "bot-1",
+    runId: "a",
+    cursor: 0,
+    signal: new AbortController().signal,
+    stallTimeoutMs: 25,
+    maxSnapshotRetries: 0,
+    retryBaseMs: 5,
+    onEvents: () => { throw new Error("Must not emit foreign event"); },
+    onConnection: () => {},
+    onFailure: (message) => { crossRunFailure = message; },
+    request: async (path) => path.includes("format=json")
+      ? Response.json({ run: { id: "other", botId: "bot-1", prompt: "x", status: "completed", createdAt: "2026-01-01" }, events: [] })
+      : new Response(new ReadableStream<Uint8Array>({ start(ctrl) { ctrl.close(); } }), { headers: { "content-type": "text/event-stream" } }),
+  });
+  assert.ok(crossRunFailure);
+
+  // Denied approval completes cleanly without error.
+  const denied: RunEvent = { id: 2, at: "2026-01-01", runId: "a", type: "approval", approval: { id: "ap2", runId: "a", summary: "Post", status: "denied" } };
+  const got: RunEvent[] = [];
+  await followRunEvents({
+    botId: "bot-1",
+    runId: "a",
+    cursor: 0,
+    signal: new AbortController().signal,
+    stallTimeoutMs: 25,
+    retryBaseMs: 5,
+    onEvents: (batch) => got.push(...batch),
+    onConnection: () => {},
+    onFailure: (msg) => { if (msg) assert.fail(`Unexpected failure: ${msg}`); },
+    request: async (path) => path.includes("format=json")
+      ? Response.json({ run: { id: "a", botId: "bot-1", prompt: "hi", status: "completed", createdAt: "2026-01-01" }, events: [denied, second] })
+      : new Response(new ReadableStream<Uint8Array>({ start(ctrl) { ctrl.close(); } }), { headers: { "content-type": "text/event-stream" } }),
+  });
+  assert.deepEqual(got, [denied, second]);
 });

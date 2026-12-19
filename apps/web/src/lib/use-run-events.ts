@@ -3,9 +3,9 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { saveRunEvents } from "./use-chat-history";
 import { useEffect, useState } from "react";
-import { type ApiClient, followRunEvents, mergeEvents, type StreamConnection } from "./api";
-import type { ChatRun, RunEvent, RunStatus } from "./contracts";
-export const terminalStatuses = new Set<RunStatus>(["completed", "failed", "cancelled", "interrupted"]);
+import { type ApiClient, followRunEvents, mergeEvents, terminalRunStatuses, type StreamConnection } from "./api";
+import type { ChatRun, RunEvent } from "./contracts";
+export const terminalStatuses = terminalRunStatuses;
 export function useRunEvents(api: ApiClient, run: ChatRun) {
   const client = useQueryClient();
   // Subscribe from the cached cursor once per mount, even while history grows at either end.

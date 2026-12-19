@@ -73,7 +73,7 @@ export function mergeEvents(previous: RunEvent[], incoming: RunEvent[]): RunEven
   return [...byId.values()].sort((a, b) => a.id - b.id);
 }
 
-const terminalRunStatuses = new Set<RunStatus>(["completed", "failed", "cancelled", "interrupted"]);
+export const terminalRunStatuses = new Set<RunStatus>(["completed", "failed", "cancelled", "interrupted"]);
 
 export type StreamConnection = "connecting" | "connected" | "reconnecting" | "unavailable";
 
@@ -84,6 +84,7 @@ export type FollowOptions = {
   cursor: number;
   signal: AbortSignal;
   stallTimeoutMs?: number;
+  snapshotTimeoutMs?: number;
   maxSnapshotRetries?: number;
   retryBaseMs?: number;
   onEvents(events: RunEvent[]): void;
@@ -96,6 +97,7 @@ export async function followRunEvents(options: FollowOptions): Promise<void> {
   const {
     request, botId, runId, signal,
     stallTimeoutMs = 15_000,
+    snapshotTimeoutMs = 10_000,
     maxSnapshotRetries = 5,
     retryBaseMs = 500,
     onEvents, onConnection, onFailure,
@@ -134,29 +136,30 @@ export async function followRunEvents(options: FollowOptions): Promise<void> {
   };
 
   async function recoverSnapshot(): Promise<"done" | "continue" | "unavailable"> {
+    const snapAbort = new AbortController();
+    const snapTimer = setTimeout(() => snapAbort.abort(), snapshotTimeoutMs);
+    snapTimer.unref?.();
     try {
       const response = await request(`${runPath(botId, runId)}/events?cursor=${cursor}&format=json`, {
-        signal,
+        signal: AbortSignal.any([signal, snapAbort.signal]),
         headers: { Accept: "application/json", "Last-Event-ID": String(cursor) },
       });
       if (signal.aborted) return "done";
+      if (snapAbort.signal.aborted) throw new DOMException("Snapshot timed out", "AbortError");
       const data = await response.json() as { run?: Run; events?: RunEvent[] };
       if (data.run && data.run.id !== runId) throw new Error("Snapshot belongs to another run.");
-      const progressed = Array.isArray(data.events) ? acceptBatch(data.events) : 0;
+      if (Array.isArray(data.events)) acceptBatch(data.events);
+      // A valid snapshot proves the run is reachable; never exhaust error retries on quiet queued/waiting runs.
+      snapshotRetries = 0;
+      failures = 0;
+      onConnection("connected");
+      onFailure(undefined);
       if (terminal || (data.run && terminalRunStatuses.has(data.run.status))) {
         if (!terminal && data.run) {
           // Ensure the UI sees the terminal status even if the journal snapshot omitted it.
           onEvents([{ id: cursor + 1, runId, at: new Date().toISOString(), type: "status", status: data.run.status }]);
         }
-        onConnection("connected");
-        onFailure(undefined);
         return "done";
-      }
-      if (!progressed) snapshotRetries += 1;
-      if (snapshotRetries > maxSnapshotRetries) {
-        onConnection("unavailable");
-        onFailure("Updates stalled while waiting for this reply. Refresh to check the latest status.");
-        return "unavailable";
       }
       return "continue";
     } catch (error) {
@@ -173,6 +176,8 @@ export async function followRunEvents(options: FollowOptions): Promise<void> {
         return "unavailable";
       }
       return "continue";
+    } finally {
+      clearTimeout(snapTimer);
     }
   }
 
