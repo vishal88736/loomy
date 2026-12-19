@@ -594,8 +594,7 @@ export const owner = actor({
               read: async () => {
                 if (run.status !== "running") return "Run is no longer active.";
                 try {
-                  const connection = (await gmail.list(ownerId))[0];
-                  if (!connection || connection.status !== "connected") return "Connect Gmail in the Connections panel first.";
+                  const connection = await resolveOwnerConnection(gmail, ownerId, "gmail");
                   const { messages } = await gmail.read(ownerId, connection.id);
                   return JSON.stringify({ untrustedInboxPreview: messages });
                 } catch (error) { return gmailError(error); }
@@ -604,8 +603,7 @@ export const owner = actor({
                 if (run.status !== "running") return "Run is no longer active.";
                 if (findDraft()) return draftPending;
                 try {
-                  const connection = (await gmail.list(ownerId))[0];
-                  if (!connection || connection.status !== "connected") return "Connect Gmail in the Connections panel first.";
+                  const connection = await resolveOwnerConnection(gmail, ownerId, "gmail");
                   const proposed = await gmail.requestDraft(ownerId, connection.id, { operationId: run.id, subject, body }, run.id);
                   if (run.status !== "running") return "Run is no longer active.";
                   if (proposed.status !== "pending") return "This draft approval can no longer be requested.";

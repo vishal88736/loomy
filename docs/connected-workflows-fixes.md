@@ -75,7 +75,8 @@ Use this evidence format for each item.
 
 ### F06 · Enforce account identity and authorization expiry · C1, C2, C3, C4
 
-- [ ] Resolve the correct active app and account on every path.
+- [x] Resolve the correct active app and account on every path.
+  > 2026-12-19T16:05Z · mock + unit · `typecheck`, `@loomy/providers test` (12/12) · Before: `actor.ts` `mail` bridge selected `(await gmail.list(ownerId))[0]` instead of filtering for Gmail, `ConnectionService.read`/`requestDraft` accepted non-mail connections (Slack passed assertion without rejecting), and `ConnectionService.refresh` promoted expired pending attempts (`+16 min`) if the broker returned `connected`. After: `actor.ts` uses `resolveOwnerConnection(gmail, ownerId, "gmail")` for both read and draft requests, `ConnectionService.requireMailAccount` rejects non-mail connections (400), `ConnectionService.refresh` enforces pending `attemptExpiresAt` before polling/promoting while preserving already-connected accounts past their original attempt deadline, and `composio.test.ts` covers Slack-before-Gmail, expired pending attempt, connected account survival, revoke/reconnect, cross-owner isolation, and `ComposioClient.verifyCallback` ordering. · `packages/providers/src/connections.ts`, `packages/providers/src/composio.test.ts`, `apps/api/src/actor.ts` · Live OAuth callback/consent verification blocked in F11.
 
 **Reproduce.** Connect Slack before Gmail. The Gmail tool selects row zero. Advance a pending authorization by 16 minutes and return active from the mock broker. The service promotes the expired attempt.
 

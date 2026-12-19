@@ -185,3 +185,79 @@ test("C2: generalized Composio client enforces toolkit allowlist, callback bindi
   await assert.rejects(client.proxy("alice", "ca_slack", "slack", "https://slack.com/api/chat.postMessage", "POST", {}), status(409));
   assert.equal(await client.status("alice", "ca_slack", "slack"), "revoked");
 });
+
+test("F06: pending attempts expire before promotion, connected accounts survive deadline, and mail rejects non-mail connections", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-f06-"));
+  const realNow = Date.now;
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  let statusCalls = 0;
+  let nextId = 1;
+  const accounts = new Map<string, { ownerId: string; app: string; status: "connected" | "pending" | "revoked" }>();
+  const broker = {
+    startConnection: async (ownerId: string, app = "gmail") => {
+      const id = `acct-${nextId++}`;
+      accounts.set(id, { ownerId, app, status: "pending" });
+      return { providerAccountId: id, connectLink: `https://connect.composio.dev/link/${id}` };
+    },
+    status: async (ownerId: string, id: string, app = "gmail") => {
+      statusCalls += 1;
+      const item = accounts.get(id);
+      if (!item || item.ownerId !== ownerId || item.app !== app) return undefined;
+      return item.status;
+    },
+    revoke: async (_ownerId: string, id: string) => {
+      const item = accounts.get(id);
+      if (item) item.status = "revoked";
+    },
+    read: async () => [{ subject: "Hi", body: "Gmail ok" }],
+    createDraft: async () => {},
+  };
+  try {
+    const service = new ConnectionService(new FixtureStore(dir), broker);
+    // Connect Slack before Gmail.
+    const slack = await service.connect("alice", "slack");
+    accounts.get("acct-1")!.status = "connected";
+    assert.equal((await service.get("alice", slack.id)).status, "connected");
+    // Mail read/draft rejects a Slack connection ID.
+    await assert.rejects(service.read("alice", slack.id), status(400));
+    await assert.rejects(service.requestDraft("alice", slack.id, { operationId: "op1", subject: "S", body: "B" }), status(400));
+
+    // Pending Gmail attempt expires at +16 min even if the broker now reports ACTIVE.
+    const gmailPending = await service.connect("alice", "gmail");
+    assert.equal(gmailPending.status, "pending");
+    now += 16 * 60_000;
+    accounts.get("acct-2")!.status = "connected";
+    const beforeExpiredPoll = statusCalls;
+    const afterExpiry = await service.get("alice", gmailPending.id);
+    assert.equal(afterExpiry.status, "revoked");
+    assert.equal(statusCalls, beforeExpiredPoll);
+
+    // Already-connected Slack account survives past its original attempt deadline.
+    assert.equal((await service.get("alice", slack.id)).status, "connected");
+
+    // Reconnect opens a fresh attempt and Gmail filter selects the connected Gmail account, not Slack.
+    const gmailFresh = await service.connect("alice", "gmail");
+    assert.notEqual(gmailFresh.id, gmailPending.id);
+    accounts.get("acct-3")!.status = "connected";
+    assert.equal((await service.get("alice", gmailFresh.id)).status, "connected");
+    const gmailOnly = await service.list("alice", "gmail");
+    assert.equal(gmailOnly.filter((c) => c.status === "connected")[0]?.id, gmailFresh.id);
+    assert.equal((await service.read("alice", gmailFresh.id)).messages[0].body, "Gmail ok");
+
+    // Denied/revoked consent fails closed and reconnect creates a fresh connected identity.
+    await service.revoke("alice", gmailFresh.id);
+    assert.equal((await service.get("alice", gmailFresh.id)).status, "revoked");
+    await assert.rejects(service.read("alice", gmailFresh.id), status(409));
+    const reconnected = await service.connect("alice", "gmail");
+    assert.notEqual(reconnected.id, gmailFresh.id);
+    accounts.get("acct-4")!.status = "connected";
+    assert.equal((await service.get("alice", reconnected.id)).status, "connected");
+    // Cross-owner lookup remains isolated.
+    await assert.rejects(service.read("bob", reconnected.id), status(404));
+    assert.deepEqual(await service.list("bob", "gmail"), []);
+  } finally {
+    Date.now = realNow;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

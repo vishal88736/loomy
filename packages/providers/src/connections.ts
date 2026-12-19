@@ -165,12 +165,18 @@ export class ConnectionService {
 
   private async refresh(ownerId: string, record: OwnerConnections, account: StoredAccount): Promise<boolean> {
     if (!this.broker || !account.providerAccountId || account.connection.status === "revoked") return false;
+    // Enforce authorization attempt expiry before polling or promoting a pending attempt.
+    if (account.connection.status === "pending" && Date.now() >= (account.attemptExpiresAt ?? 0)) {
+      this.markRevoked(account);
+      await this.write(ownerId, record);
+      return true;
+    }
     const observed = await this.observeStatus(ownerId, account.providerAccountId, account.connection.app);
     if (observed === "connected") {
       if (account.connection.status === "connected") return false;
       account.connection.status = "connected";
       delete account.connection.connectLink;
-    } else if (observed === "revoked" || account.connection.status === "connected" || Date.now() >= (account.attemptExpiresAt ?? 0)) {
+    } else if (observed === "revoked" || account.connection.status === "connected") {
       this.markRevoked(account);
     } else {
       return false;
@@ -266,9 +272,16 @@ export class ConnectionService {
     });
   }
 
+  private requireMailAccount(account: StoredAccount) {
+    if (account.connection.app !== "gmail" && account.connection.app !== "fixture-inbox") {
+      throw new ProviderError(400, "Selected connection is not a mailbox account.");
+    }
+  }
+
   async read(ownerId: string, connectionId: string): Promise<{ messages: { subject: string; body: string }[]; drafts: Draft[] }> {
     return this.transaction(ownerId, async (record) => {
       const current = await this.requireInTx(ownerId, record, connectionId);
+      this.requireMailAccount(current);
       const messages = this.broker && current.providerAccountId
         ? await this.broker.read(ownerId, current.providerAccountId)
         : [{ subject: "Welcome to the demo inbox", body: "This test message is not from an external account." }];
@@ -281,6 +294,7 @@ export class ConnectionService {
     draftInput(draft);
     return this.transaction(ownerId, async (record) => {
       const current = await this.requireInTx(ownerId, record, connectionId);
+      this.requireMailAccount(current);
       const destination = `${current.connection.app}:drafts`;
       const digest = hashPayload({ destination, payload: draft });
       const existing = current.pending.find((item) => item.approval.operationId === draft.operationId);
