@@ -414,20 +414,22 @@ test("Rivet retries a background push without a client or another bot turn", asy
   const send = vi.mocked(sendNotification);
   send.mockRejectedValueOnce({statusCode:503}).mockResolvedValue({statusCode:201, headers:{}, body:""});
   try {
-    expect(await parsed(await request("push"))).toEqual({publicKey:keys.publicKey});
-    expect((await request("push","POST",{...subscription, endpoint:"https://localhost/test"})).status).toBe(400);
-    expect((await request("push","POST",subscription)).status).toBe(204);
-    expect(await parsed(await request("push/status","POST",{endpoint},"fixture-bob"))).toEqual({subscribed:false});
-    expect((await request("push","DELETE",{endpoint},"fixture-bob")).status).toBe(204);
-    const bot = await parsed<Bot>(await request("bots","POST",{name:"Notify"}));
+    // Isolate under fixture-bob so earlier fixture-alice runs cannot trigger a stale push debounce.
+    const pushOwner = "fixture-bob";
+    expect(await parsed(await request("push", "GET", undefined, pushOwner))).toEqual({publicKey:keys.publicKey});
+    expect((await request("push","POST",{...subscription, endpoint:"https://localhost/test"},pushOwner)).status).toBe(400);
+    expect((await request("push","POST",subscription,pushOwner)).status).toBe(204);
+    expect(await parsed(await request("push/status","POST",{endpoint},"fixture-alice"))).toEqual({subscribed:false});
+    expect((await request("push","DELETE",{endpoint},"fixture-alice")).status).toBe(204);
+    const bot = await parsed<Bot>(await request("bots","POST",{name:"Notify"},pushOwner));
     const path = "bots/"+bot.id+"/runs";
-    const run = await parsed<Run>(await request(path,"POST",{prompt:"private message"}));
+    const run = await parsed<Run>(await request(path,"POST",{prompt:"private message"},pushOwner));
     await expect.poll(() => send.mock.calls.length, {timeout:22_000}).toBe(2);
     expect(send.mock.calls[0][1]).toEqual(send.mock.calls[1][1]);
     expect(send.mock.calls[0][1]).not.toContain("private message");
-    expect(await parsed(await request(path))).toEqual([{...run, status:"completed"}]);
+    expect(await parsed(await request(path, "GET", undefined, pushOwner))).toEqual([{...run, status:"completed"}]);
   } finally {
-    await request("push","DELETE",{endpoint});
+    await request("push","DELETE",{endpoint},"fixture-bob");
     vi.unstubAllEnvs();
     send.mockReset();
   }

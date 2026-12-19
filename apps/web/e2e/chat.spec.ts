@@ -563,12 +563,12 @@ test("only the hovered avatar reacts across sign-in, bot list, chat and schedule
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.setViewportSize({ width: 320, height: 700 });
   await page.goto("/sign-in");
-  const signInAvatars = page.locator("main [data-shape]");
+  const mascots = page.locator("main img[src*='/mascots/loomy-']");
   await expect(page.locator(".loomy-mark")).toHaveCSS("background-image", /loomy\.svg/);
-  await expect(signInAvatars).toHaveCount(2);
-  await expect(signInAvatars.first()).toHaveAttribute("data-shape", "cat");
-  await expect(signInAvatars.last()).toHaveAttribute("data-shape", "barbell");
-  await expect(signInAvatars.last().locator("canvas")).toBeVisible();
+  await expect(mascots).toHaveCount(2);
+  await expect(mascots.first()).toHaveAttribute("src", "/mascots/loomy-wink.png");
+  await expect(mascots.last()).toHaveAttribute("src", "/mascots/loomy-cheer.png");
+  await expect(mascots.last()).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 
   async function checkMovement(avatar: Locator, neighbors: Locator[] = []) {
@@ -591,7 +591,6 @@ test("only the hovered avatar reacts across sign-in, bot list, chat and schedule
     expect(await others()).toEqual(before);
   }
 
-  await checkMovement(signInAvatars.first(), [signInAvatars.last()]);
   await page.setViewportSize({ width: 1100, height: 700 });
   await capture(page, "sign-in-avatars.png");
   await signIn(page);
