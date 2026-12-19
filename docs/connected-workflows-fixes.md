@@ -95,7 +95,8 @@ Use this evidence format for each item.
 
 ### F08 · Pin the version displayed in chat · D2, D3, D6
 
-- [ ] Keep the rendered graph, saved version, approval and executed version consistent.
+- [x] Keep the rendered graph, saved version, approval and executed version consistent.
+  > 2026-12-19T16:10Z · fixture + local Rivet · `typecheck`, `vitest run src/workflows.test.ts` (11/11), `vitest run src/runtime.test.ts -t "F08"` (1 passed / 22 skipped) · Before: `workflow-card.tsx` posted to `/run` with no version, `http.ts` ignored any version body, `workflows.ts:snapshotFor` silently fell back to the latest version when passed a nonexistent version, `workflow-card.tsx` overlaid mismatched `latestRun` step badges, and `chat.spec.ts` wrote routine screenshots into tracked `docs/workflow-review/`. After: `POST /workflows/:id/run` accepts strict optional `{ version }`, `GET /workflows/:id?version=N` validates the requested version, `snapshotFor`/`getWorkflow` return 404 for nonexistent versions and scope `latestRun` to the displayed version, `workflow-card.tsx` sends `{ version: snap.version.version }` and only overlays matching run steps, and `chat.spec.ts` defaults routine screenshots to `test-results/workflow-review` (honoring `LOOMY_SCREENSHOT_DIR`), supplies quoted `"meeting notes"`, checks `/compatible|cycle/i` on invalid edge, asserts `{ version: 3 }` request payload, and verifies `"demo-page-9"` in Approval preview. · `apps/api/src/workflows.ts`, `apps/api/src/http.ts`, `apps/api/src/runtime.test.ts`, `apps/web/src/components/workflow-card.tsx`, `apps/web/e2e/chat.spec.ts` · Full browser E2E run executes in F10.
 
 **Reproduce.** Keep v1 visible, edit to v2 and click Run on v1. The [card](../apps/web/src/components/workflow-card.tsx) posts without a version and the [route](../apps/api/src/http.ts) uses the latest version.
 

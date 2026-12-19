@@ -23,10 +23,13 @@ export function ensureWorkflowState(state: OwnerState) {
 function snapshotFor(state: OwnerState, workflow: Workflow, versionNumber?: number): WorkflowSnapshot {
   ensureWorkflowState(state);
   const versions = state.workflowVersions![workflow.id] ?? [];
-  const version = versions.find((item) => item.version === (versionNumber ?? workflow.currentVersion)) ?? versions.at(-1)!;
+  const version = versions.find((item) => item.version === (versionNumber ?? workflow.currentVersion));
+  if (!version) {
+    throw new WorkflowConflictError(404, `Workflow version ${versionNumber ?? workflow.currentVersion} not found.`);
+  }
   const latestRun = [...state.workflowRuns!]
     .reverse()
-    .find((item) => item.workflowId === workflow.id);
+    .find((item) => item.workflowId === workflow.id && item.version === version.version);
   const check = validateWorkflowGraph(version);
   return {
     workflow: { ...workflow },
@@ -64,6 +67,9 @@ export function getWorkflow(state: OwnerState, botId: string, workflowId: string
   ensureWorkflowState(state);
   const wf = state.workflows!.find((item) => item.botId === botId && item.id === workflowId);
   if (!wf) return null;
+  if (version !== undefined && !(state.workflowVersions![workflowId] ?? []).some((item) => item.version === version)) {
+    return null;
+  }
   return snapshotFor(state, wf, version);
 }
 

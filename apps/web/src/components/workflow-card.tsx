@@ -63,9 +63,12 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   const nodeMap = useMemo(() => new Map(nodes.map((n, i) => [n.id, { node: n, index: i }])), [nodes]);
   const stepStatus = useMemo(() => {
     const map = new Map<string, StepStatus>();
-    for (const step of snap.latestRun?.steps ?? []) map.set(step.nodeId, step.status);
+    // Overlay step badges only when the recorded run matches the version displayed on this card.
+    if (snap.latestRun?.version === snap.version.version) {
+      for (const step of snap.latestRun.steps) map.set(step.nodeId, step.status);
+    }
     return map;
-  }, [snap.latestRun]);
+  }, [snap.latestRun, snap.version.version]);
   const selected = nodes.find((n) => n.id === selectedId);
   const dirty = JSON.stringify(nodes) !== JSON.stringify(snap.version.nodes) || JSON.stringify(edges) !== JSON.stringify(snap.version.edges);
   const executedVersion = snap.latestRun?.version ?? snap.version.version;
@@ -149,8 +152,8 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   async function runNow() {
     setBusy(true); setError(undefined);
     try {
-      const run = await api.json<Run>(`${basePath}/run`, post());
-      setNotice("Workflow run queued.");
+      const run = await api.json<Run>(`${basePath}/run`, post({ version: snap.version.version }));
+      setNotice(`Workflow run queued (v${snap.version.version}).`);
       onRunStarted?.(run);
     } catch (cause) { setError(message(cause)); }
     finally { setBusy(false); }

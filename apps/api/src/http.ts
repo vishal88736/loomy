@@ -288,7 +288,12 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
             if (method === "POST") return unwrap(await owner.createWorkflow(botId, await body(request, workflowDraftInput) as never), 201);
           }
           if (path.length === 4) {
-            if (method === "GET") return respond(await owner.getWorkflow(botId, id));
+            if (method === "GET") {
+              const rawVer = url.searchParams.get("version");
+              const ver = rawVer === null ? undefined : Number(rawVer);
+              if (ver !== undefined && (!Number.isSafeInteger(ver) || ver < 1)) return json({ error: "Invalid workflow version" }, 400);
+              return respond(await owner.getWorkflow(botId, id, ver));
+            }
             if (method === "PATCH") {
               const input = await body(request, workflowUpdateInput);
               const { expectedVersion, ...draft } = input;
@@ -299,7 +304,13 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
             if (action === "pause" && method === "POST") return unwrap(await owner.setWorkflowStatus(botId, id, "paused"));
             if (action === "resume" && method === "POST") return unwrap(await owner.setWorkflowStatus(botId, id, "active"));
             if (action === "archive" && method === "POST") return unwrap(await owner.setWorkflowStatus(botId, id, "archived"));
-            if (action === "run" && method === "POST") return respond(await owner.runWorkflow(botId, id), 202);
+            if (action === "run" && method === "POST") {
+              const raw = await request.text();
+              const input = raw.trim()
+                ? z.object({ version: z.number().int().min(1).optional() }).strict().parse(JSON.parse(raw))
+                : {};
+              return respond(await owner.runWorkflow(botId, id, input.version), 202);
+            }
           }
           if (path.length === 7 && action === "runs" && path[6] && method === "POST") {
             return notFound();

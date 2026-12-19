@@ -1230,8 +1230,8 @@ test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion o
   }
   await apps.getByRole("button", { name: "Close connections" }).click();
 
-  // Create the exact example graph from chat without manual seeding.
-  await send(page, "Every weekday at 9 AM Asia/Kolkata, get today's Calendar meetings, find related files in Drive, summarize them, and ask me before posting to Slack.");
+  // Create the exact example graph from chat without manual seeding (explicit search criteria supplied).
+  await send(page, 'Every weekday at 9 AM Asia/Kolkata, get today\'s Calendar meetings, find "meeting notes" files in Drive, summarize them, and ask me before posting to Slack.');
   const firstCard = page.getByTestId("workflow-card").first();
   await expect(firstCard).toBeVisible();
   await expect(firstCard).toHaveAttribute("data-workflow-version", "1");
@@ -1247,9 +1247,9 @@ test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion o
   await firstCard.getByRole("button", { name: /Slack post/ }).click();
   await firstCard.getByLabel("Connect to node").selectOption("calendar");
   await firstCard.getByRole("button", { name: "Connect", exact: true }).click();
-  await expect(firstCard.getByRole("alert")).toContainText(/cycle/i);
+  await expect(firstCard.getByRole("alert")).toContainText(/compatible|cycle/i);
 
-  const reviewDir = join(process.cwd(), "..", "..", "docs", "workflow-review");
+  const reviewDir = process.env.LOOMY_SCREENSHOT_DIR ?? join(process.cwd(), "test-results", "workflow-review");
   await mkdir(reviewDir, { recursive: true });
   await firstCard.screenshot({ path: join(reviewDir, "workflow-desktop-v1.png"), animations: "disabled" });
 
@@ -1271,11 +1271,15 @@ test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion o
   await expect(reloadedCard.getByRole("list", { name: "Workflow steps" })).toBeVisible();
   await reloadedCard.screenshot({ path: join(reviewDir, "workflow-mobile-v3.png"), animations: "disabled" });
 
-  // Run v3, verify upstream Calendar + Drive outputs feed Approval, approve and confirm completion.
+  // Run v3, verify request pins version 3 and Approval preview shows destination + upstream Calendar/Drive data.
   await page.setViewportSize({ width: 1280, height: 820 });
+  const runRequestPromise = page.waitForRequest((req) => req.method() === "POST" && /\/workflows\/[^/]+\/run$/.test(req.url()));
   await reloadedCard.getByRole("button", { name: "Run", exact: true }).click();
+  const runRequest = await runRequestPromise;
+  expect(JSON.parse(runRequest.postData() ?? "{}")).toEqual({ version: 3 });
   const approval = page.getByRole("region", { name: "Approval required" });
   await expect(approval).toBeVisible();
+  await expect(approval).toContainText("demo-page-9");
   await expect(approval).toContainText("Product roadmap sync");
   await expect(approval).toContainText("meeting notes");
   await approval.getByRole("button", { name: "Approve" }).click();

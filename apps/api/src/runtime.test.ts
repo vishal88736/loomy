@@ -674,3 +674,45 @@ test("F04/B1: ordinary chat turn succeeds when connector status refresh fails an
     piSpy.mockRestore();
   }
 });
+
+test("F08: run endpoint pins the requested version and rejects nonexistent versions", async () => {
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "F08 Pinning", instructions: "" }));
+  const path = `bots/${bot.id}`;
+  await parsed(await request("connections/connect", "POST", { app: "google-calendar" }));
+  const v1 = await parsed<{ workflow: { id: string }; version: { version: number; name: string; nodes: unknown[]; edges: unknown[] } }>(
+    await request(`${path}/workflows`, "POST", {
+      name: "Pinned check",
+      cron: "0 9 * * 1-5",
+      timezone: "Asia/Kolkata",
+      nodes: [
+        { id: "trigger", kind: "trigger", label: "Weekdays 9 AM", config: { cron: "0 9 * * 1-5", timezone: "Asia/Kolkata" } },
+        { id: "calendar", kind: "action", label: "Calendar", app: "google-calendar", capability: "calendar.list", config: {} },
+      ],
+      edges: [{ id: "e1", from: "trigger", fromOutput: "tick", to: "calendar", toInput: "trigger" }],
+    }),
+  );
+  await parsed(await request(`${path}/workflows/${v1.workflow.id}`, "PATCH", {
+    expectedVersion: 1,
+    name: "Pinned check",
+    cron: "0 10 * * 1-5",
+    timezone: "UTC",
+    nodes: v1.version.nodes,
+    edges: v1.version.edges,
+  }));
+
+  // Nonexistent version must be rejected instead of falling back to v2.
+  const badVersion = await request(`${path}/workflows/${v1.workflow.id}/run`, "POST", { version: 99 });
+  expect(badVersion.status).toBe(404);
+
+  // Explicit { version: 1 } must execute v1, not latest v2.
+  const run = await parsed<Run>(await request(`${path}/workflows/${v1.workflow.id}/run`, "POST", { version: 1 }));
+  expect(run.prompt).toContain("(v1)");
+  const ev = await events(await request(`${path}/runs/${run.id}/events`));
+  expect(ev.at(-1)).toMatchObject({ type: "status", status: "completed" });
+  const wfEvent = ev.find((e) => e.type === "workflow");
+  expect(wfEvent?.type).toBe("workflow");
+  if (wfEvent?.type === "workflow") {
+    expect(wfEvent.workflow.version.version).toBe(1);
+    expect(wfEvent.workflow.latestRun?.version).toBe(1);
+  }
+});
