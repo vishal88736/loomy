@@ -13,7 +13,7 @@ import { hasAllowance, usageMeter, usageSnapshot, limitMessage, noPlanMessage, s
 import { classifyTurnError, runPiTurn, recoverUsage } from "./pi.js";
 import { configuredConnections, configuredGmailConnections, executeCapability, invokeAdapter, ProviderError } from "@loomy/providers";
 import { resolveOwnerConnection, stageBoundWrite } from "./tools.js";
-import { createWorkflow, decideWorkflowGate, draftAndEmitWorkflow, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, missingAppsForNodes, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
+import { createWorkflow, decideWorkflowGate, draftAndEmitWorkflow, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, missingAppsForNodes, planWorkflowFromChat, setWorkflowStatus, syncStaleProviderApprovals, updateWorkflow, WorkflowConflictError } from "./workflows.js";
 import type { AppId, CapabilityId, WorkflowDraftBody, WorkflowDraftInput, WorkflowStatus } from "@loomy/contracts";
 
 const configuredEngine = (): "fixture" | "sarvam" | "bedrock" =>
@@ -47,6 +47,44 @@ function finishUsage(c: {
   }, runId, attempt, reconcile);
 }
 
+/** Shared active-app validation, update, provider-approval sync, hydration, and schedule sync helper. */
+async function applyWorkflowUpdate(
+  c: {
+    state: ReturnType<typeof newOwnerState>;
+    key: readonly string[];
+    saveState(options: { immediate: true }): Promise<void>;
+    schedule: {
+      cron(expr: string, action: "fire", ...args: [string]): Promise<unknown>;
+      after(delay: number, action: "pump"): Promise<unknown>;
+      cancel(id: string): Promise<void>;
+      list?(): Promise<unknown[]>;
+    };
+  },
+  botId: string,
+  workflowId: string,
+  expectedVersion: number,
+  input: WorkflowDraftBody,
+) {
+  const existing = getWorkflow(c.state, botId, workflowId);
+  if (!existing) return null;
+  const connections = configuredConnections();
+  if (existing.workflow.status === "active") {
+    const missing = await missingAppsForNodes(input.nodes, connections, c.key[0]);
+    if (missing.length) {
+      throw new WorkflowConflictError(409, `Connect ${missing.join(", ")} before updating an active workflow to use them.`);
+    }
+  }
+  const snap = updateWorkflow(c.state, botId, workflowId, expectedVersion, input);
+  if (!snap) return null;
+  await syncStaleProviderApprovals(c.state, connections, c.key[0], workflowId, snap.workflow.currentVersion);
+  const hydrated = await hydrateConnections(snap, connections, c.key[0]);
+  await syncWorkflowSchedule(c as never, hydrated);
+  await c.saveState({ immediate: true });
+  // Editing can invalidate a waiting approval and release an already queued turn.
+  if (c.state.runs.some((run) => run.status === "queued")) await c.schedule.after(10, "pump");
+  return hydrated;
+}
+
 export const owner = actor({
   state: newOwnerState(),
   db: db(),
@@ -76,6 +114,13 @@ export const owner = actor({
       if (wfTrigger) {
         const wfRun = c.state.workflowRuns?.find(item => item.runId === run.id);
         const uncertain = wfRun?.steps.some(step => step.status === "uncertain") ?? false;
+        // Reconcile host runs left waiting after a crash between terminal workflow persistence and host update.
+        if (run.status === "waiting" && !uncertain && wfRun && ["completed", "failed", "cancelled", "interrupted"].includes(wfRun.status)) {
+          const reconciled = wfRun.status === "completed" ? "completed" : wfRun.status === "cancelled" ? "cancelled" : wfRun.status === "failed" ? "failed" : "interrupted";
+          setStatus(c.state, run, reconciled);
+          c.log.info({msg:"Workflow run recovered after Actor wake",runId:run.id,status:reconciled});
+          continue;
+        }
         // Preserve genuine unanswered approvals; only reconcile waiting runs whose write became uncertain or mid-dispatch.
         if (run.status === "waiting" && !uncertain && wfRun?.status !== "running") continue;
         if (uncertain || wfRun?.status === "interrupted") {
@@ -195,37 +240,42 @@ export const owner = actor({
       if (target && !replyTo) return null;
       const run = enqueue(c.state, botId, prompt, imageIds, replyTo);
       c.log.info({msg:"Run admitted",runId:run.id,status:"queued"});
-      // Allow a workflow edit sent in chat to supersede a waiting workflow approval without reordering unrelated queued turns.
-      const waitingWf = !imageIds?.length && !replyTo && c.state.botEngines[botId] === "fixture"
-        ? c.state.workflowRuns?.find((item) => item.botId === botId && item.status === "waiting" &&
+      // Allow deterministic workflow edits sent in chat to supersede a waiting workflow approval
+      // without reordering unrelated queued turns, across all configured engines.
+      const waitingRuns = !imageIds?.length && !replyTo && !c.vars.activeBots[botId]
+        ? [...(c.state.workflowRuns ?? [])].reverse().filter((item) => item.botId === botId && item.status === "waiting" &&
             c.state.runs.some((other) => other.id === item.runId && other.status === "waiting"))
-        : undefined;
-      const waitingSnap = waitingWf ? getWorkflow(c.state, botId, waitingWf.workflowId) : undefined;
-      const waitingPlan = waitingSnap ? planWorkflowFromChat(prompt, waitingSnap) : undefined;
-      if (waitingWf && waitingSnap && waitingPlan?.kind === "update" && waitingPlan.workflowId === waitingWf.workflowId) {
+        : [];
+      const waitingMatch = waitingRuns
+        .map((wfRun) => {
+          const snap = getWorkflow(c.state, botId, wfRun.workflowId);
+          const plan = snap ? planWorkflowFromChat(prompt, snap) : undefined;
+          return snap && plan?.kind === "update" && plan.workflowId === wfRun.workflowId ? { wfRun, snap, plan } : undefined;
+        })
+        .find((item) => item !== undefined);
+      if (waitingMatch) {
+        c.vars.activeBots[botId] = true;
         setStatus(c.state, run, "running");
         try {
-          if (waitingSnap.workflow.status === "active") {
-            const missing = await missingAppsForNodes(waitingPlan.draft.nodes, configuredConnections(), c.key[0]);
-            if (missing.length) {
-              throw new WorkflowConflictError(409, `Connect ${missing.join(", ")} before updating an active workflow to use them.`);
+          const hydrated = await applyWorkflowUpdate(c as never, botId, waitingMatch.plan.workflowId, waitingMatch.plan.expectedVersion, waitingMatch.plan.draft);
+          if (run.status === "running") {
+            if (hydrated) {
+              emit(c.state, run.id, { type: "workflow", workflow: hydrated });
+              emit(c.state, run.id, { type: "text", text: waitingMatch.plan.reply });
+              setStatus(c.state, run, "completed");
+            } else {
+              emit(c.state, run.id, { type: "error", code: "provider_error", message: "Workflow not found." });
+              setStatus(c.state, run, "failed");
             }
           }
-          const saved = updateWorkflow(c.state, botId, waitingPlan.workflowId, waitingPlan.expectedVersion, waitingPlan.draft);
-          if (saved) {
-            const hydrated = await hydrateConnections(saved, configuredConnections(), c.key[0]);
-            await syncWorkflowSchedule(c, hydrated);
-            emit(c.state, run.id, { type: "workflow", workflow: hydrated });
-            emit(c.state, run.id, { type: "text", text: waitingPlan.reply });
-            setStatus(c.state, run, "completed");
-          } else {
-            emit(c.state, run.id, { type: "error", code: "provider_error", message: "Workflow not found." });
+        } catch (error) {
+          if (run.status === "running") {
+            const message = error instanceof WorkflowConflictError ? error.message : "Could not update workflow.";
+            emit(c.state, run.id, { type: "error", code: "provider_error", message });
             setStatus(c.state, run, "failed");
           }
-        } catch (error) {
-          const message = error instanceof WorkflowConflictError ? error.message : "Could not update workflow.";
-          emit(c.state, run.id, { type: "error", code: "provider_error", message });
-          setStatus(c.state, run, "failed");
+        } finally {
+          delete c.vars.activeBots[botId];
         }
         await c.saveState({ immediate: true });
         if (c.state.runs.some((item) => item.status === "queued")) await c.schedule.after(10, "pump");
@@ -413,21 +463,8 @@ export const owner = actor({
     },
     updateWorkflow: async (c, botId: string, workflowId: string, expectedVersion: number, input: WorkflowDraftBody) => {
       try {
-        const existing = getWorkflow(c.state, botId, workflowId);
-        if (!existing) return null;
-        if (existing.workflow.status === "active") {
-          const missing = await missingAppsForNodes(input.nodes, configuredConnections(), c.key[0]);
-          if (missing.length) {
-            return { ok: false as const, status: 409, error: `Connect ${missing.join(", ")} before updating an active workflow to use them.` };
-          }
-        }
-        const snap = updateWorkflow(c.state, botId, workflowId, expectedVersion, input);
-        if (!snap) return null;
-        const hydrated = await hydrateConnections(snap, configuredConnections(), c.key[0]);
-        await syncWorkflowSchedule(c, hydrated);
-        await c.saveState({ immediate: true });
-        // Editing can invalidate a waiting approval and release an already queued turn.
-        if (c.state.runs.some((run) => run.status === "queued")) await c.schedule.after(10, "pump");
+        const hydrated = await applyWorkflowUpdate(c as never, botId, workflowId, expectedVersion, input);
+        if (!hydrated) return null;
         return { ok: true as const, value: hydrated };
       } catch (error) {
         if (error instanceof WorkflowConflictError) return { ok: false as const, status: error.status, error: error.message };

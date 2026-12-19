@@ -4,7 +4,7 @@ import type { ActionApproval, AppId, ApprovalBinding, CapabilityId, Connection, 
 import { APP_BY_ID, isAppId } from "@loomy/contracts/apps";
 import { ComposioGmail } from "./composio.js";
 import { PhotoPickerService } from "./photos.js";
-import { FixtureStore, ProviderError } from "./store.js";
+import { FixtureStore, ProviderError, withTimeout } from "./store.js";
 
 type Draft = { operationId: string; subject: string; body: string };
 type LegacyPending = { approval: DraftApproval; draft: Draft; runId?: string };
@@ -141,22 +141,17 @@ export class ConnectionService {
   }
 
   private async observeStatus(ownerId: string, providerAccountId: string, app: AppId): Promise<ConnectionState | undefined> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const label = APP_BY_ID.get(app)?.displayName ?? app;
     try {
-      return await Promise.race([
+      return await withTimeout(
         this.broker!.status(ownerId, providerAccountId, app),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            reject(new ProviderError(504, `${APP_BY_ID.get(app)?.displayName ?? app} status check timed out. Try again shortly.`));
-          }, this.statusTimeoutMs);
-          timer.unref?.();
-        }),
-      ]);
+        this.statusTimeoutMs,
+        `${label} status check timed out. Try again shortly.`,
+        504,
+      );
     } catch (error) {
       if (error instanceof ProviderError) throw error;
-      throw new ProviderError(503, `${APP_BY_ID.get(app)?.displayName ?? app} is temporarily unavailable. Try again shortly.`);
-    } finally {
-      if (timer) clearTimeout(timer);
+      throw new ProviderError(503, `${label} is temporarily unavailable. Try again shortly.`);
     }
   }
 
@@ -497,6 +492,21 @@ export class ConnectionService {
       }
       await this.write(ownerId, record);
       return { ...approval };
+    });
+  }
+
+  /** Durably mark a superseded pending approval stale so provider storage matches actor state. */
+  async markApprovalStale(ownerId: string, approvalId: string, runId?: string): Promise<boolean> {
+    return this.transaction(ownerId, async (record) => {
+      for (const account of Object.values(record.accounts)) {
+        const hit = account.pending.find((item) => item.approval.id === approvalId && item.runId === runId);
+        if (!hit) continue;
+        if (hit.approval.status !== "pending") return false;
+        hit.approval.status = "stale";
+        await this.write(ownerId, record);
+        return true;
+      }
+      return false;
     });
   }
 

@@ -757,7 +757,11 @@ test("F01: chat edit invalidates pending approval across both chat and workflow 
   // Old v1 approval is already durably stale and rejected on BOTH decision routes.
   expect((await request(`${path}/runs/${wfRun1Host.id}/approvals/${approvalEv.approval.id}`, "POST", { approved: true })).status).toBe(404);
   expect((await request(`${path}/workflows/${wfId}/runs/${snap1.latestRun.id}/approvals/${approvalEv.approval.id}`, "POST", { approved: true })).status).toBe(404);
-  expect((await alice.events(bot.id, wfRun1Host.id, 0))?.run.status).toBe("interrupted");
+  const v1Journal = await alice.events(bot.id, wfRun1Host.id, 0);
+  expect(v1Journal?.run.status).toBe("interrupted");
+  const lastV1Approval = [...(v1Journal?.events ?? [])].reverse().find((e) => e.type === "approval");
+  expect(lastV1Approval?.type === "approval" ? lastV1Approval.approval.status : "").toBe("stale");
+  expect(v1Journal?.events.some((e) => e.type === "error" && /stale|updated to v2/i.test(e.message))).toBe(true);
 
   // Both unrelated queued messages proceed in their exact original FIFO order.
   await expect.poll(async () => (await alice.events(bot.id, queuedFollowUp1.id, 0))?.run.status, { timeout: 5000 }).toBe("completed");
@@ -766,12 +770,17 @@ test("F01: chat edit invalidates pending approval across both chat and workflow 
   const ev2 = (await alice.events(bot.id, queuedFollowUp2.id, 0))?.events.find((e) => e.type === "status" && e.status === "completed");
   expect(ev1 && ev2 && ev1.id < ev2.id).toBe(true);
 
-  // Running and approving the freshly updated v2 workflow succeeds against Notion demo-page-9 once.
+  // Running and concurrently double-approving v2 succeeds cleanly against Notion demo-page-9 once.
   const wfRun2Host = await parsed<Run>(await request(`${path}/workflows/${wfId}/run`, "POST", { version: 2 }));
   await expect.poll(async () => (await alice.events(bot.id, wfRun2Host.id, 0))?.run.status, { timeout: 5000 }).toBe("waiting");
   const v2Approval = (await alice.events(bot.id, wfRun2Host.id, 0))?.events.find((e) => e.type === "approval");
   if (v2Approval?.type !== "approval") throw new Error("Missing v2 approval");
   expect(v2Approval.approval.preview).toContain("demo-page-9");
-  expect((await request(`${path}/runs/${wfRun2Host.id}/approvals/${v2Approval.approval.id}`, "POST", { approved: true })).status).toBe(200);
+  const doubleApprove = await Promise.all([
+    request(`${path}/runs/${wfRun2Host.id}/approvals/${v2Approval.approval.id}`, "POST", { approved: true }),
+    request(`${path}/runs/${wfRun2Host.id}/approvals/${v2Approval.approval.id}`, "POST", { approved: true }),
+  ]);
+  expect(doubleApprove.filter((res) => res.status === 200)).toHaveLength(1);
+  expect(doubleApprove.filter((res) => res.status === 404)).toHaveLength(1);
   await expect.poll(async () => (await alice.events(bot.id, wfRun2Host.id, 0))?.run.status, { timeout: 5000 }).toBe("completed");
 });

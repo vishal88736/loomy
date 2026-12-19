@@ -180,6 +180,17 @@ describe("D1 workflow graph validation", () => {
         expect(JSON.stringify(notionNoPage.draft.nodes)).not.toContain("demo-page-1");
         expect(notionNoPage.reply).toContain("Notion page ID");
       }
+      const notionWithPage = planWorkflowFromChat("replace Slack with a Notion page demo-page-9", snap);
+      if (notionWithPage?.kind === "update") {
+        const snapV2 = updateWorkflow(state, "b1", snap.workflow.id, 1, notionWithPage.draft)!;
+        const msgEdit = planWorkflowFromChat('change message to "Updated summary text"', snapV2);
+        expect(msgEdit?.kind).toBe("update");
+        if (msgEdit?.kind === "update") {
+          const out = msgEdit.draft.nodes.find((n) => n.id === "output");
+          expect(out?.config.text).toBe("Updated summary text");
+          expect(out?.config.pageId).toBe("demo-page-9");
+        }
+      }
     }
 
     // Apostrophes like "today's" must not pair with quoted Drive queries.

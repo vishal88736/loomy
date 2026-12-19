@@ -3,6 +3,7 @@ import type { AppId, WorkflowNode } from "@loomy/contracts";
 import { APP_BY_ID } from "@loomy/contracts/apps";
 import { validateDestination } from "./tools.js";
 
+/** Read one named output port value from an upstream workflow step output. */
 export function extractPortValue(node: WorkflowNode | undefined, rawOutput: unknown, port: string): unknown {
   if (rawOutput === null || typeof rawOutput !== "object" || Array.isArray(rawOutput)) return rawOutput;
   const record = rawOutput as Record<string, unknown>;
@@ -13,6 +14,7 @@ export function extractPortValue(node: WorkflowNode | undefined, rawOutput: unkn
   return undefined;
 }
 
+/** Format upstream meeting, file, and port outputs into a bounded summary string. */
 export function summarizeUpstream(upstream: Record<string, unknown>): string {
   const parts: string[] = [];
   for (const [key, value] of Object.entries(upstream)) {
@@ -39,6 +41,7 @@ export function summarizeUpstream(upstream: Record<string, unknown>): string {
   return parts.join("\n") || "No upstream items returned.";
 }
 
+/** Validate and resolve the outbound destination and payload for an approval-gated write node. */
 export function resolveWriteRequest(node: WorkflowNode, summaryText: string): { destination: string; payload: Record<string, unknown> } {
   const cap = node.capability!;
   const app = node.app!;
@@ -87,6 +90,7 @@ export function resolveWriteRequest(node: WorkflowNode, summaryText: string): { 
   }
 }
 
+/** Render a human-readable approval preview containing app, account, destination, and payload. */
 export function formatApprovalPreview(app: AppId, destination: string, connectionId: string, payload: Record<string, unknown>) {
   const label = APP_BY_ID.get(app)?.displayName ?? app;
   const headerLines = [

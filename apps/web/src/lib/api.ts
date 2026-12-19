@@ -77,6 +77,19 @@ export function mergeEvents(previous: RunEvent[], incoming: RunEvent[]): RunEven
 
 export const terminalRunStatuses = new Set<RunStatus>(TERMINAL_RUN_STATUSES);
 
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted || ms <= 0) { resolve(); return; }
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
+
 export type StreamConnection = "connecting" | "connected" | "reconnecting" | "unavailable";
 
 export type FollowOptions = {
@@ -108,17 +121,6 @@ export async function followRunEvents(options: FollowOptions): Promise<void> {
   let failures = 0;
   let snapshotRetries = 0;
   let terminal = false;
-
-  const sleep = (ms: number) => new Promise<void>((resolve) => {
-    if (signal.aborted) { resolve(); return; }
-    const finish = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", finish);
-      resolve();
-    };
-    const timer = setTimeout(finish, ms);
-    signal.addEventListener("abort", finish, { once: true });
-  });
 
   const acceptBatch = (incoming: RunEvent[]) => {
     const fresh: RunEvent[] = [];
@@ -233,7 +235,7 @@ export async function followRunEvents(options: FollowOptions): Promise<void> {
       const recovery = await recoverSnapshot();
       if (recovery !== "continue") return;
     }
-    await sleep(Math.min(retryBaseMs * 2 ** failures++, 6000));
+    await abortableSleep(Math.min(retryBaseMs * 2 ** failures++, 6000), signal);
   }
 }
 
@@ -274,17 +276,6 @@ export async function pollPhotoPickerSession(options: PhotoPollOptions): Promise
   let errorRetries = 0;
   const path = `/connections/${encodeURIComponent(connectionId)}/photos/sessions/${encodeURIComponent(sessionId)}`;
 
-  const sleep = (ms: number) => new Promise<void>((resolve) => {
-    if (signal.aborted || ms <= 0) { resolve(); return; }
-    const finish = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", finish);
-      resolve();
-    };
-    const timer = setTimeout(finish, ms);
-    signal.addEventListener("abort", finish, { once: true });
-  });
-
   if (Date.now() >= deadline) {
     if (!signal.aborted) onExpired();
     return;
@@ -295,12 +286,16 @@ export async function pollPhotoPickerSession(options: PhotoPollOptions): Promise
     if (delayNext) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) { onExpired(); return; }
-      await sleep(Math.min(intervalMs, remaining));
+      await abortableSleep(Math.min(intervalMs, remaining), signal);
       if (signal.aborted) return;
     }
     delayNext = true;
-    if (Date.now() >= deadline || attempts >= maxAttempts) {
+    if (Date.now() >= deadline) {
       onExpired();
+      return;
+    }
+    if (attempts >= maxAttempts) {
+      onError("Still waiting for photo selection. Select Retry to keep checking.");
       return;
     }
     attempts += 1;
@@ -344,7 +339,7 @@ export async function pollPhotoPickerSession(options: PhotoPollOptions): Promise
       const remaining = deadline - Date.now();
       if (remaining <= 0) { onExpired(); return; }
       const backoffMs = Math.min(30_000, retryBaseMs * 2 ** (errorRetries - 1));
-      await sleep(Math.min(backoffMs, remaining));
+      await abortableSleep(Math.min(backoffMs, remaining), signal);
       delayNext = false;
     } finally {
       clearTimeout(timer);

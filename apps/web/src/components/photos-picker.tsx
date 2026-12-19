@@ -5,14 +5,19 @@ import { type PhotoPickerSessionView, validatePhotoPickerUri } from "@loomy/cont
 import { type ApiClient, message, pollPhotoPickerSession, post } from "@/lib/api";
 import { Button } from "./ui/button";
 
+/** Render the Google Photos Picker session handoff, polling controls, and selected items. */
 export function PhotosPickerPanel({ api, connectionId, fixture }: { api: ApiClient; connectionId: string; fixture: boolean }) {
   const [session, setSession] = useState<PhotoPickerSessionView>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [pollTrigger, setPollTrigger] = useState<{ count: number; immediate: boolean }>({ count: 0, immediate: false });
+  const sessionRef = useRef<PhotoPickerSessionView | undefined>(undefined);
   const pollAbortRef = useRef<AbortController | undefined>(undefined);
   const mountedRef = useRef(true);
   const actionGenRef = useRef(0);
+  const lastFocusAtRef = useRef(0);
+
+  useEffect(() => { sessionRef.current = session; }, [session]);
 
   const stopPolling = useCallback(() => {
     pollAbortRef.current?.abort();
@@ -30,12 +35,11 @@ export function PhotosPickerPanel({ api, connectionId, fixture }: { api: ApiClie
 
   const sessionId = session?.sessionId;
   const sessionStatus = session?.status;
-  const expiresAt = session?.expiresAt;
-  const pollIntervalMs = session?.pollIntervalMs;
   const basePath = `/connections/${encodeURIComponent(connectionId)}/photos/sessions`;
 
   useEffect(() => {
-    if (!sessionId || sessionStatus !== "pending" || !expiresAt) {
+    const current = sessionRef.current;
+    if (!sessionId || sessionStatus !== "pending" || !current?.expiresAt) {
       stopPolling();
       return;
     }
@@ -46,12 +50,13 @@ export function PhotosPickerPanel({ api, connectionId, fixture }: { api: ApiClie
       request: api.request,
       connectionId,
       sessionId,
-      expiresAt,
-      pollIntervalMs,
+      expiresAt: current.expiresAt,
+      pollIntervalMs: current.pollIntervalMs,
       immediate: pollTrigger.immediate,
       signal: controller.signal,
       onSession: (next) => {
         if (!mountedRef.current || controller.signal.aborted) return;
+        sessionRef.current = next;
         setSession(next);
       },
       onError: (msg) => {
@@ -64,10 +69,13 @@ export function PhotosPickerPanel({ api, connectionId, fixture }: { api: ApiClie
       },
     });
 
+    // Coalesce paired focus + visibilitychange events when returning from the Picker tab.
     const onFocus = () => {
-      if (document.visibilityState === "visible" && mountedRef.current) {
-        setPollTrigger((prev) => ({ count: prev.count + 1, immediate: true }));
-      }
+      if (document.visibilityState !== "visible" || !mountedRef.current) return;
+      const now = Date.now();
+      if (now - lastFocusAtRef.current < 250) return;
+      lastFocusAtRef.current = now;
+      setPollTrigger((prev) => ({ count: prev.count + 1, immediate: true }));
     };
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onFocus);
@@ -77,7 +85,7 @@ export function PhotosPickerPanel({ api, connectionId, fixture }: { api: ApiClie
       controller.abort();
       if (pollAbortRef.current === controller) pollAbortRef.current = undefined;
     };
-  }, [api, connectionId, expiresAt, pollIntervalMs, pollTrigger, sessionId, sessionStatus, stopPolling]);
+  }, [api, connectionId, pollTrigger, sessionId, sessionStatus, stopPolling]);
 
   async function start() {
     stopPolling();
@@ -87,6 +95,7 @@ export function PhotosPickerPanel({ api, connectionId, fixture }: { api: ApiClie
     try {
       const created = await api.json<PhotoPickerSessionView>(basePath, post());
       if (!mountedRef.current || actionGenRef.current !== gen) return;
+      sessionRef.current = created;
       setPollTrigger({ count: 0, immediate: false });
       setSession(created);
     } catch (cause) {
@@ -115,12 +124,18 @@ export function PhotosPickerPanel({ api, connectionId, fixture }: { api: ApiClie
       const url = `${basePath}/${encodeURIComponent(session.sessionId)}/${action}`;
       if (action === "cancel") {
         const cancelled = await api.json<PhotoPickerSessionView>(url, post());
-        if (mountedRef.current && actionGenRef.current === gen) setSession(cancelled);
+        if (mountedRef.current && actionGenRef.current === gen) {
+          sessionRef.current = cancelled;
+          setSession(cancelled);
+        }
       } else {
         await api.json<PhotoPickerSessionView>(url, post());
         // Read the authoritative session state back so photos.get_selection runs on completion.
         const updated = await api.json<PhotoPickerSessionView>(`${basePath}/${encodeURIComponent(session.sessionId)}`);
-        if (mountedRef.current && actionGenRef.current === gen) setSession(updated);
+        if (mountedRef.current && actionGenRef.current === gen) {
+          sessionRef.current = updated;
+          setSession(updated);
+        }
       }
     } catch (cause) {
       if (mountedRef.current && actionGenRef.current === gen) setError(message(cause));

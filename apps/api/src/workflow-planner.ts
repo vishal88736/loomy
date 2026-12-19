@@ -161,6 +161,33 @@ export function planWorkflowFromChat(
     };
   }
 
+  // Follow-up edit 3: payload-only edit, e.g. 'change message to "Updated summary"'
+  const messageMatch = latest && /\b(?:change|update|set)\s+(?:the\s+)?(?:message|text|body)\s+to\s+"([^"]{1,2000})"/i.exec(text);
+  if (latest && messageMatch) {
+    const nextText = messageMatch[1];
+    let updated = false;
+    const nodes = latest.version.nodes.map((node) => {
+      if (node.capability === "slack.message.post" || node.capability === "notion.blocks.append" || node.capability === "chat.message.create") {
+        updated = true;
+        return { ...node, config: { ...node.config, text: nextText } };
+      }
+      if (node.capability === "gmail.draft.create" || node.capability === "github.issue.create") {
+        updated = true;
+        return { ...node, config: { ...node.config, body: nextText } };
+      }
+      return node;
+    });
+    if (updated) {
+      return {
+        kind: "update",
+        workflowId: latest.workflow.id,
+        expectedVersion: latest.workflow.currentVersion,
+        draft: { name: latest.version.name, cron: latest.version.cron, timezone: latest.version.timezone, nodes, edges: latest.version.edges },
+        reply: `Updated outbound message text in **${latest.version.name}** (v${latest.workflow.currentVersion + 1}).`,
+      };
+    }
+  }
+
   // Creation: multi-app connected workflow (Calendar + Drive -> Summary -> Approval -> Slack/Notion)
   const hasCalendar = /\bcalendar\b|\bmeeting/i.test(text);
   const hasDrive = /\bdrive\b|\bfiles?\b/i.test(text);

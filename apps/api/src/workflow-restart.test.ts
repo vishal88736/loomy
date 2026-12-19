@@ -2,9 +2,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
-import type { Bot, Run, RunEvent, WorkflowSnapshot } from "@loomy/contracts";
+import type { Bot, ChatPage, Run, RunEvent, WorkflowSnapshot } from "@loomy/contracts";
 
 type Counters = { writes: number; calendarReads: number; driveReads: number };
 
@@ -26,7 +27,7 @@ async function spawnChild(opts: {
   enginePort: number;
   crashMode: "none" | "after-write" | "after-calendar-during-drive";
 }): Promise<{ proc: ChildProcess; apiUrl: string }> {
-  const childPath = resolve("test/workflow-restart-child.ts");
+  const childPath = fileURLToPath(new URL("../test/workflow-restart-child.ts", import.meta.url));
   const proc = spawn(process.execPath, ["--import", "tsx", childPath], {
     env: {
       ...process.env,
@@ -50,7 +51,6 @@ async function spawnChild(opts: {
     proc.stdout?.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       buffer += text;
-      if (process.env.DEBUG_F02 === "1") process.stdout.write("[DEBUG-out] " + text);
       for (const line of buffer.split("\n")) {
         if (!line.trim().startsWith("{")) continue;
         try {
@@ -63,9 +63,7 @@ async function spawnChild(opts: {
       }
     });
     proc.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
-      stderr += text;
-      if (process.env.DEBUG_F02 === "1") process.stdout.write("[DEBUG-err] " + text);
+      stderr += chunk.toString("utf8");
     });
     proc.once("exit", (code, signal) => {
       clearTimeout(timer);
@@ -164,6 +162,10 @@ test("F02: SIGKILL after fixture write reconciles uncertain write across two res
       await expect.poll(async () => (await api<Bot[]>(next.apiUrl, "bots").catch(() => ({ status: 0 }))).status, { timeout: 25_000 }).toBe(200);
       const snap = await api<{ run: Run; events: RunEvent[] }>(next.apiUrl, `bots/${bot.id}/runs/${run.id}/events?cursor=0&format=json`);
       expect(snap.data.run.status).toBe("interrupted");
+      const history = await api<ChatPage>(next.apiUrl, `bots/${bot.id}/history`);
+      const historyRun = history.data.runs.find((item) => item.id === run.id);
+      expect(historyRun?.status).toBe("interrupted");
+      expect(historyRun?.events?.some((e) => e.type === "error" && /reconcil|uncertain/i.test(e.message))).toBe(true);
       const wfSnap = await api<WorkflowSnapshot>(next.apiUrl, `bots/${bot.id}/workflows/${wf.workflow.id}`);
       expect(wfSnap.data.latestRun?.status).toBe("interrupted");
       expect(wfSnap.data.latestRun?.steps.some((s) => s.status === "uncertain")).toBe(true);

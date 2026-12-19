@@ -12,6 +12,27 @@ export class ProviderError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
+/** Bound an asynchronous provider call with a cleared timeout, mapping expiry to a ProviderError. */
+export async function withTimeout<T>(
+  task: Promise<T>,
+  timeoutMs: number,
+  message: string,
+  status = 504,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      task,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ProviderError(status, message)), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Minimal private fixture storage; atomic renames prevent partial profile writes. */
 export class FixtureStore {
   constructor(private readonly directory: string) {}

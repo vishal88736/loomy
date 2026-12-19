@@ -2,7 +2,11 @@
 import type { AppId, CapabilityId } from "./apps.js";
 import { CAPABILITY_BY_ID, isAppId, isCapabilityId } from "@loomy/contracts/apps";
 
-export type WorkflowNodeKind = "trigger" | "action" | "summarize" | "approval";
+export const WORKFLOW_NODE_KINDS = ["trigger", "action", "summarize", "approval"] as const;
+export const WORKFLOW_DATA_TYPES = ["schedule", "events", "files", "items", "text", "approval", "any"] as const;
+export const WORKFLOW_DRAFT_STATUSES = ["draft", "active"] as const;
+
+export type WorkflowNodeKind = (typeof WORKFLOW_NODE_KINDS)[number];
 export type WorkflowStatus = "draft" | "active" | "paused" | "archived";
 export type StepStatus =
   | "pending"
@@ -25,7 +29,7 @@ export type WorkflowNode = {
   position?: { x: number; y: number };
 };
 
-export type WorkflowDataType = "schedule" | "events" | "files" | "items" | "text" | "approval" | "any";
+export type WorkflowDataType = (typeof WORKFLOW_DATA_TYPES)[number];
 export type PortMap = Readonly<Record<string, WorkflowDataType>>;
 export type NodePorts = { inputs: PortMap; outputs: PortMap };
 
@@ -336,9 +340,6 @@ export function validateWorkflowGraph(
   return { ok: true, order, missingInputs };
 }
 
-export const WORKFLOW_NODE_KINDS = ["trigger", "action", "summarize", "approval"] as const;
-export const WORKFLOW_DATA_TYPES = ["schedule", "events", "files", "items", "text", "approval", "any"] as const;
-export const WORKFLOW_DRAFT_STATUSES = ["draft", "active"] as const;
 export const WORKFLOW_INPUT_LIMITS = {
   maxNameLength: 120,
   maxCronLength: 120,
@@ -380,6 +381,7 @@ const DRAFT_KEYS = new Set(["name", "cron", "timezone", "status", "nodes", "edge
 const UPDATE_KEYS = new Set(["name", "cron", "timezone", "expectedVersion", "nodes", "edges"]);
 const NODE_KEYS = new Set(["id", "kind", "label", "app", "capability", "config", "position"]);
 const EDGE_KEYS = new Set(["id", "from", "fromOutput", "to", "toInput", "dataType"]);
+const POSITION_KEYS = new Set(["x", "y"]);
 const NODE_KIND_SET = new Set<string>(WORKFLOW_NODE_KINDS);
 const DATA_TYPE_SET = new Set<string>(WORKFLOW_DATA_TYPES);
 const DRAFT_STATUS_SET = new Set<string>(WORKFLOW_DRAFT_STATUSES);
@@ -422,7 +424,7 @@ function parseWorkflowBody(record: Record<string, unknown>): ParseResult<Workflo
     }
     let position: { x: number; y: number } | undefined;
     if (rawNode.position !== undefined) {
-      if (!isPlainObject(rawNode.position) || !hasOnlyKeys(rawNode.position, new Set(["x", "y"])) ||
+      if (!isPlainObject(rawNode.position) || !hasOnlyKeys(rawNode.position, POSITION_KEYS) ||
           typeof rawNode.position.x !== "number" || !Number.isFinite(rawNode.position.x) ||
           typeof rawNode.position.y !== "number" || !Number.isFinite(rawNode.position.y)) {
         return { ok: false, error: "Invalid node position" };
@@ -447,13 +449,15 @@ function parseWorkflowBody(record: Record<string, unknown>): ParseResult<Workflo
   for (const rawEdge of record.edges) {
     if (!isPlainObject(rawEdge) || !hasOnlyKeys(rawEdge, EDGE_KEYS)) return { ok: false, error: "Invalid workflow edge" };
     const id = readBoundedString(rawEdge.id, "edge id", WORKFLOW_INPUT_LIMITS.maxIdLength);
+    if (!id.ok) return id;
     const from = readBoundedString(rawEdge.from, "edge from", WORKFLOW_INPUT_LIMITS.maxIdLength);
+    if (!from.ok) return from;
     const fromOutput = readBoundedString(rawEdge.fromOutput, "edge fromOutput", WORKFLOW_INPUT_LIMITS.maxIdLength);
+    if (!fromOutput.ok) return fromOutput;
     const to = readBoundedString(rawEdge.to, "edge to", WORKFLOW_INPUT_LIMITS.maxIdLength);
+    if (!to.ok) return to;
     const toInput = readBoundedString(rawEdge.toInput, "edge toInput", WORKFLOW_INPUT_LIMITS.maxIdLength);
-    if (!id.ok || !from.ok || !fromOutput.ok || !to.ok || !toInput.ok) {
-      return { ok: false, error: "Invalid workflow edge" };
-    }
+    if (!toInput.ok) return toInput;
     if (rawEdge.dataType !== undefined && (typeof rawEdge.dataType !== "string" || !DATA_TYPE_SET.has(rawEdge.dataType))) {
       return { ok: false, error: "Invalid edge dataType" };
     }

@@ -128,6 +128,27 @@ export function createWorkflow(
   return snapshotFor(state, workflow);
 }
 
+const staleVersionMessage = (version: number) =>
+  `Workflow was updated to v${version}; request a fresh approval before running.`;
+
+/** Durably mark superseded provider-side approval records stale so storage matches actor state. */
+export async function syncStaleProviderApprovals(
+  state: OwnerState,
+  connections: ConnectionService | undefined,
+  ownerId: string,
+  workflowId: string,
+  currentVersion: number,
+): Promise<void> {
+  if (!connections) return;
+  for (const wfRun of state.workflowRuns ?? []) {
+    if (wfRun.workflowId !== workflowId || wfRun.version >= currentVersion) continue;
+    for (const step of wfRun.steps) {
+      if (step.status !== "stale" || !step.approvalId) continue;
+      await connections.markApprovalStale(ownerId, step.approvalId, wfRun.runId).catch(() => {});
+    }
+  }
+}
+
 /** Durably invalidate pending approvals belonging to superseded workflow versions so old cards never fire. */
 function invalidateSupersededApprovals(state: OwnerState, workflow: Workflow, newVersion: number) {
   const now = new Date().toISOString();
@@ -387,6 +408,21 @@ async function advanceWorkflowSteps(params: {
               nodeId: targetNode.id,
             },
           });
+          // Re-check workflow version after async staging so concurrent edits never emit a stale pending card.
+          if (workflow.currentVersion !== wfRun.version) {
+            await connections.markApprovalStale(ownerId, staged.id, runId).catch(() => {});
+            step.status = "stale";
+            step.error = staleVersionMessage(workflow.currentVersion);
+            wfRun.status = "interrupted";
+            wfRun.finishedAt = new Date().toISOString();
+            markDependentsSkipped(wfRun.steps, version.edges, nodeId);
+            if (hostRun) {
+              emit(state, runId, { type: "error", message: step.error });
+              setStatus(state, hostRun, "interrupted");
+            }
+            await save();
+            break;
+          }
           step.status = "waiting_approval";
           step.approvalId = staged.id;
           step.connectionId = active.id;
@@ -717,7 +753,7 @@ export async function decideWorkflowGate(params: {
 
   // Enforce superseded-version check and the original run deadline before and after async validation.
   if (wf.currentVersion !== wfRun.version) {
-    return failGate("stale", `Workflow was updated to v${wf.currentVersion}; request a fresh approval before running.`, gate.nodeId);
+    return failGate("stale", staleVersionMessage(wf.currentVersion), gate.nodeId);
   }
   const runDeadline = resolveRunDeadline(wfRun, maxRuntimeMs);
   if (Date.now() > runDeadline) {
@@ -732,7 +768,7 @@ export async function decideWorkflowGate(params: {
     // Ensure the account still matches the exact connection identity approved by the user.
     const active = (await connections.list(ownerId, targetNode.app)).find((item) => item.id === gate.connectionId && item.status === "connected");
     if (wf.currentVersion !== wfRun.version) {
-      return failGate("stale", `Workflow was updated to v${wf.currentVersion}; request a fresh approval before running.`, gate.nodeId);
+      return failGate("stale", staleVersionMessage(wf.currentVersion), gate.nodeId);
     }
     if (Date.now() > runDeadline) {
       return failGate("failed", "Workflow expired while validating account status.", gate.nodeId);
@@ -787,7 +823,7 @@ export async function decideWorkflowGate(params: {
       return failGate("failed", "Workflow expired immediately before provider dispatch.", targetNode.id);
     }
     if (blockReason === "stale") {
-      return failGate("stale", `Workflow was updated to v${wf.currentVersion}; request a fresh approval before running.`, targetNode.id);
+      return failGate("stale", staleVersionMessage(wf.currentVersion), targetNode.id);
     }
 
     approval.status = decision.status;

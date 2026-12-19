@@ -492,9 +492,12 @@ test("F09: PhotoPickerService honors pollingConfig, bounds hanging polls, and re
     await assert.rejects(photos.get("alice", conn.id, created.sessionId), status(503));
     assert.equal((photos as unknown as { queues: Map<string, unknown> }).queues.size, 0);
 
-    // Hung upstream poll times out with 504 and releases the lock so subsequent calls proceed.
+    // Hung upstream poll times out with 504 without blocking another owner connection operation.
     pollBehavior = "hang";
-    await assert.rejects(photos.get("alice", conn.id, created.sessionId), status(504));
+    const hungPoll = photos.get("alice", conn.id, created.sessionId);
+    const otherOp = await connections.list("alice", "google-photos");
+    assert.equal(otherOp[0]?.status, "connected");
+    await assert.rejects(hungPoll, status(504));
     assert.equal((photos as unknown as { queues: Map<string, unknown> }).queues.size, 0);
 
     // Advancing past timeoutIn expires the session immediately.

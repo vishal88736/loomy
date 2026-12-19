@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "tsx src/server.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --exclude src/runtime.test.ts",
+    "test": "vitest run --exclude src/runtime.test.ts --exclude src/workflow-restart.test.ts",
     "start": "tsx src/server.ts",
     "smoke:harness": "tsx scripts/harness-gate.ts",
     "test:integration": "vitest run src/runtime.test.ts src/workflow-restart.test.ts"

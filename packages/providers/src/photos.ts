@@ -4,7 +4,7 @@ import type { PhotoPickerItem, PhotoPickerPollingConfig, PhotoPickerSessionView,
 import { validatePhotoPickerUri } from "@loomy/contracts/apps";
 import { invokeAdapter } from "./adapters.js";
 import type { ConnectionService, StoredAccount } from "./connections.js";
-import { FixtureStore, ProviderError } from "./store.js";
+import { FixtureStore, ProviderError, withTimeout } from "./store.js";
 
 export type { PhotoPickerItem, PhotoPickerPollingConfig, PhotoPickerSessionView, PhotoPickerStatus };
 
@@ -79,6 +79,7 @@ function requirePhotosApp(account: StoredAccount) {
   }
 }
 
+/** Owner- and connection-scoped Google Photos Picker session manager. */
 export class PhotoPickerService {
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly now: () => number;
@@ -104,31 +105,23 @@ export class PhotoPickerService {
     });
   }
 
-  private async pollUpstreamSession(
+  private pollUpstreamSession(
     ownerId: string,
     providerAccountId: string,
     providerSessionId: string,
   ): Promise<{ mediaItemsSet?: boolean; expireTime?: string; pollingConfig?: PhotoPickerPollingConfig }> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        this.connections.broker!.proxy!<{ mediaItemsSet?: boolean; expireTime?: string; pollingConfig?: PhotoPickerPollingConfig }>(
-          ownerId,
-          providerAccountId,
-          "google-photos",
-          `https://photospicker.googleapis.com/v1/sessions/${encodeURIComponent(providerSessionId)}`,
-          "GET",
-        ),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            reject(new ProviderError(504, "Google Photos Picker status check timed out. Try again shortly."));
-          }, this.pollTimeoutMs);
-          timer.unref?.();
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    return withTimeout(
+      this.connections.broker!.proxy!<{ mediaItemsSet?: boolean; expireTime?: string; pollingConfig?: PhotoPickerPollingConfig }>(
+        ownerId,
+        providerAccountId,
+        "google-photos",
+        `https://photospicker.googleapis.com/v1/sessions/${encodeURIComponent(providerSessionId)}`,
+        "GET",
+      ),
+      this.pollTimeoutMs,
+      "Google Photos Picker status check timed out. Try again shortly.",
+      504,
+    );
   }
 
   private async loadOwned(ownerId: string, connectionId: string | undefined, sessionId: string): Promise<StoredPhotoSession> {
@@ -150,71 +143,75 @@ export class PhotoPickerService {
     return true;
   }
 
+  /** Create a new pending Google Photos Picker session for an owned Google Photos connection. */
   async create(ownerId: string, connectionId: string): Promise<PhotoPickerSessionView> {
-    return this.connections.runWithConnection(ownerId, connectionId, async (account) => {
-      requirePhotosApp(account);
-      const raw = await invokeAdapter(this.connections, ownerId, account, "photos.pick", {}) as {
-        sessionId?: string;
-        pickerUri?: string;
-        expireTime?: string;
-        pollingConfig?: PhotoPickerPollingConfig;
-        demo?: boolean;
-      };
-      if (!raw.sessionId) throw new ProviderError(503, "Google Photos Picker did not return a session");
-      const pickerUri = requirePickerUri(raw.pickerUri);
-      const sessionId = randomUUID();
-      const nowMs = this.now();
-      const record: StoredPhotoSession = {
-        sessionId,
-        providerSessionId: raw.sessionId,
-        ownerId,
-        connectionId,
-        pickerUri,
-        expiresAt: new Date(nowMs + this.ttlMs).toISOString(),
-        status: "pending",
-        ...(raw.demo ? { demo: true } : {}),
-      };
-      applyPollingGuidance(record, nowMs, raw.expireTime, raw.pollingConfig);
-      await this.store.write(NAMESPACE, sessionId, record);
-      return toView(record);
-    });
+    const account = await this.connections.requireAccount(ownerId, connectionId);
+    requirePhotosApp(account);
+    const raw = await invokeAdapter(this.connections, ownerId, account, "photos.pick", {}) as {
+      sessionId?: string;
+      pickerUri?: string;
+      expireTime?: string;
+      pollingConfig?: PhotoPickerPollingConfig;
+      demo?: boolean;
+    };
+    if (!raw.sessionId) throw new ProviderError(503, "Google Photos Picker did not return a session");
+    const pickerUri = requirePickerUri(raw.pickerUri);
+    const sessionId = randomUUID();
+    const nowMs = this.now();
+    const record: StoredPhotoSession = {
+      sessionId,
+      providerSessionId: raw.sessionId,
+      ownerId,
+      connectionId,
+      pickerUri,
+      expiresAt: new Date(nowMs + this.ttlMs).toISOString(),
+      status: "pending",
+      ...(raw.demo ? { demo: true } : {}),
+    };
+    applyPollingGuidance(record, nowMs, raw.expireTime, raw.pollingConfig);
+    await this.store.write(NAMESPACE, sessionId, record);
+    return toView(record);
   }
 
   private async refreshSession(ownerId: string, session: StoredPhotoSession): Promise<PhotoPickerSessionView> {
     if (session.status === "cancelled" || session.status === "expired") return toView(session);
-    return this.connections.runWithConnection(ownerId, session.connectionId, async (account) => {
-      requirePhotosApp(account);
+    // Validate the connection quickly without holding the per-owner lock across slow Picker HTTP polls.
+    const account = await this.connections.requireAccount(ownerId, session.connectionId);
+    requirePhotosApp(account);
+    if (await this.expireIfPast(session)) return toView(session);
+    if (session.status === "ready") return toView(session);
+
+    const broker = this.connections.broker;
+    const isLive = Boolean(broker?.proxy && account.providerAccountId);
+    let readyToFetch = Boolean(session.fixtureReady);
+    if (isLive) {
+      const polled = await this.pollUpstreamSession(ownerId, account.providerAccountId!, session.providerSessionId);
+      applyPollingGuidance(session, this.now(), polled.expireTime, polled.pollingConfig);
       if (await this.expireIfPast(session)) return toView(session);
-      if (session.status === "ready") return toView(session);
-      const broker = this.connections.broker;
-      const isLive = Boolean(broker?.proxy && account.providerAccountId);
-      let readyToFetch = Boolean(session.fixtureReady);
-      if (isLive) {
-        const polled = await this.pollUpstreamSession(ownerId, account.providerAccountId!, session.providerSessionId);
-        applyPollingGuidance(session, this.now(), polled.expireTime, polled.pollingConfig);
-        if (await this.expireIfPast(session)) return toView(session);
-        readyToFetch = Boolean(polled.mediaItemsSet);
-      }
-      if (!readyToFetch) {
-        await this.store.write(NAMESPACE, session.sessionId, session);
-        return toView(session);
-      }
-      const selection = await invokeAdapter(
-        this.connections,
-        ownerId,
-        account,
-        "photos.get_selection",
-        { sessionId: session.providerSessionId },
-      ) as { items?: PhotoPickerItem[] };
-      if (await this.expireIfPast(session)) return toView(session);
-      session.status = "ready";
-      session.fixtureReady = false;
-      session.items = (selection.items ?? []).slice(0, 25);
+      readyToFetch = Boolean(polled.mediaItemsSet);
+    }
+    if (!readyToFetch) {
       await this.store.write(NAMESPACE, session.sessionId, session);
       return toView(session);
-    });
+    }
+    const selection = await invokeAdapter(
+      this.connections,
+      ownerId,
+      account,
+      "photos.get_selection",
+      { sessionId: session.providerSessionId },
+    ) as { items?: PhotoPickerItem[] };
+    // Re-check connection status after upstream reads so revocation blocks saving or returning items.
+    await this.connections.requireAccount(ownerId, session.connectionId);
+    if (await this.expireIfPast(session)) return toView(session);
+    session.status = "ready";
+    session.fixtureReady = false;
+    session.items = (selection.items ?? []).slice(0, 25);
+    await this.store.write(NAMESPACE, session.sessionId, session);
+    return toView(session);
   }
 
+  /** Poll an owned Picker session and return its current status, guidance, and items when ready. */
   async get(ownerId: string, connectionId: string, sessionId: string): Promise<PhotoPickerSessionView> {
     return this.withLock(sessionId, async () => {
       const session = await this.loadOwned(ownerId, connectionId, sessionId);
@@ -244,6 +241,7 @@ export class PhotoPickerService {
     });
   }
 
+  /** Cancel a pending Picker session so later polls or tool reads cannot return items. */
   async cancel(ownerId: string, connectionId: string, sessionId: string): Promise<PhotoPickerSessionView> {
     return this.withLock(sessionId, async () => {
       const session = await this.loadOwned(ownerId, connectionId, sessionId);

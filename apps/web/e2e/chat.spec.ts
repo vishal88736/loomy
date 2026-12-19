@@ -1349,7 +1349,7 @@ test("F09: Google Photos Picker automatically completes after transient failure 
   await page.route("**/api/loomy/connections/*/photos/sessions", async (route) => {
     if (route.request().method() !== "POST") return route.continue();
     createCount += 1;
-    const id = createCount === 1 ? "sess-auto-1" : createCount === 2 ? "sess-exp-1" : "sess-cancel-1";
+    const id = createCount === 1 ? "sess-auto-1" : createCount === 2 ? "sess-exp-1" : createCount === 3 ? "sess-cancel-1" : "sess-unmount-1";
     activeSession = id;
     const expiresAt = id === "sess-exp-1"
       ? new Date(Date.now() + 900).toISOString()
@@ -1431,4 +1431,13 @@ test("F09: Google Photos Picker automatically completes after transient failure 
   const pollsAtCancel = pollHits.filter((id) => id === "sess-cancel-1").length;
   await page.waitForTimeout(500);
   expect(pollHits.filter((id) => id === "sess-cancel-1").length).toBe(pollsAtCancel);
+
+  // Case 4: unmounting the picker (closing Connections dialog) stops polling cleanly.
+  await picker.getByRole("button", { name: "Select photos" }).click();
+  await expect(picker).toHaveAttribute("data-status", "pending");
+  await panel.getByRole("button", { name: "Close connections" }).click();
+  await expect(panel).toBeHidden();
+  const pollsAtUnmount = pollHits.filter((id) => id === "sess-unmount-1").length;
+  await page.waitForTimeout(500);
+  expect(pollHits.filter((id) => id === "sess-unmount-1").length).toBe(pollsAtUnmount);
 });

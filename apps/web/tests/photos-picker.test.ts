@@ -124,4 +124,22 @@ test("F09: pollPhotoPickerSession stops on permanent 409, expiry, and abort", as
   abort.abort();
   await pending;
   assert.equal(countAbort, 0);
+
+  // 4. Hitting maxAttempts before expiresAt reports a retryable error rather than falsely expiring.
+  let maxAttemptErr: string | undefined;
+  let expiredCalled = false;
+  await pollPhotoPickerSession({
+    request: async () => Response.json(makeSession({ status: "pending", pollIntervalMs: 5 })),
+    connectionId: "conn-1",
+    sessionId: "sess-cap",
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    pollIntervalMs: 5,
+    maxAttempts: 2,
+    signal: new AbortController().signal,
+    onSession: () => {},
+    onError: (msg) => { maxAttemptErr = msg; },
+    onExpired: () => { expiredCalled = true; },
+  });
+  assert.equal(expiredCalled, false);
+  assert.match(maxAttemptErr ?? "", /Retry/);
 });

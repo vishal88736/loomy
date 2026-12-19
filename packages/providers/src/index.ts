@@ -10,7 +10,7 @@ import { executeCapability, invokeAdapter } from "./adapters.js";
 import { PhotoPickerService } from "./photos.js";
 import { FixtureStore, ProviderError } from "./store.js";
 export { BrowserService, ComposioClient, configuredConnections, configuredGmailConnections, ConnectionService, executeCapability, FixtureStore, hashPayload, invokeAdapter, PhotoPickerService, ProviderError, TOOLKIT_ALLOWLIST };
-export type { PhotoPickerItem, PhotoPickerSessionView, PhotoPickerStatus } from "./photos.js";
+export type { PhotoPickerItem, PhotoPickerPollingConfig, PhotoPickerSessionView, PhotoPickerStatus } from "./photos.js";
 export type { Connection, DraftApproval } from "@loomy/contracts";
 
 function json(payload: unknown, status = 200) {
