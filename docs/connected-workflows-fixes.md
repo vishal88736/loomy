@@ -1,12 +1,26 @@
 # Loomy connected workflows repair plan
 
-**Release blocked.** Resume with [the implementation prompt](connected-workflows-prompt.md). Use this section as the current priority list. Older review results below describe earlier revisions.
+**Release blocked.** Use the [continuation prompt](connected-workflows-prompt.md) with this checklist. The earlier review and repair entries below are historical.
 
-## Remaining work after b9e47e7
+## Current checklist
+
+- [ ] **F11 / R2 · Staging access.** Obtain explicit approval for the target and candidate SHA. Use a scoped role, dedicated accounts and the required provider configuration. Verify the deployed SHA, runtime mode and rollback path. Keep credentials in the appropriate secret store.
+- [ ] **F04 / B1 · Signed-in chat.** Verify fresh and existing bots, reconnect during a response, an unrelated connector outage and isolation between two owners. Leave interactive production sign-in to the user.
+- [ ] **F06 / F09 · Live connections.** Follow the [C5 operation matrix](production-handoff.md) and [Google service coverage](google-service-coverage.md). Verify OAuth expiry, revocation and all 15 integrations with dedicated accounts. Include Workspace for Meet and Chat, plus Picker selection, cancellation and expiry. Record each outcome and blocker separately.
+- [ ] **D6 · Destination verification.** With permission for external writes, repeat the weekday brief on desktop and mobile. Validate the exact approved content in Notion, verify one append, check denial produces no write and record cleanup. A fixture receipt cannot establish delivery.
+- [ ] **F11 · Final decision.** Record redacted evidence, UTC time, candidate revision, checks skipped and rollback readiness. Keep paid Sarvam and usage checks separately gated.
+
+## Local verification after 40a606e
+
+- [x] **F08 · Historical saves and run results** (`1235ff1`). A v1 result carrying v2 metadata previously saved as v3 over another tab’s changes. Save now checks the displayed graph version. Pause and resume keep the draft on that version. Playwright covered two workflows on one bot, disabled Run during edits, a stale save, a pinned v1 run interrupted before approval, a rejected historical save and a pause response retaining the other tab’s v2 query.
+- [x] **D6 · Synthetic read-back.** The persisted v3 approval contains the meeting and Drive data. The output step received the same payload and recorded one fixture append to `demo-page-9`. Live destination evidence remains open.
+- [x] **Checks.** Workspace typecheck, lint, build, unit and env tests (17 prototype, 16 web, 19 providers, 70 API, 6 env), rollout tests and prepare-env (5) passed. Default integration passed 19 with 7 skipped. Extended integration passed 21 with 5 live skips. Playwright passed 41/41. After adding the receipt assertion, web typecheck, lint and the focused F08 and D3/D6 tests passed again (2/2).
+
+## Earlier repair evidence through 40a606e
 
 All locally achievable repairs and review findings landed across `a57839b..8aea645`. On `54c26ee`, frozen install, typecheck, lint, unit tests (prototype `17/17`, web `16/16`, providers `19/19`, api `70/70`, env validator `6/6`), production build, default integration (`19 passed, 7 skipped`), extended cron + long-run integration (`21 passed, 5 skipped`), and deploy/env checks passed. Only `apps/web` changed after `54c26ee`: `6142097` re-passed web typecheck, lint, unit (`16/16`), and production build; `8aea645` passed Playwright `40/40` (`3.0m`). Five live smoke tests remain skipped. F11 / R2 live acceptance remains **blocked**.
 
-### 1. F09 · Start with the two failing Photos regressions
+### 1. F09 · Photos regressions
 
 - [x] Preserve the local edits in `packages/providers/src/adapters.test.ts` and `packages/providers/src/providers.test.ts` and unify the Photos Picker lifecycle (`a57839b`).
   > 2026-12-19T18:22Z · mock + fixture · `tsx --test --test-name-pattern 'Google Photos|PhotoPickerService' packages/providers/src/adapters.test.ts packages/providers/src/providers.test.ts` · Before: `picked.status` was `undefined` (bypassed `PhotoPickerService`), `https://example.com/fake-google-picker` was accepted, and revoked/expired cached `ready` sessions could still return items. After: `ConnectionService.photos` is the single owner/connection-scoped session instance used by HTTP router, `executeCapability`, chat tools, and workflows; upstream IDs stay private (UUID `sessionId`); `validatePhotoPickerUri` allows only HTTPS `https://photospicker.google.com` and `https://photos.google.com`; pending, cancelled, expired, and revoked sessions (including cached `ready` items) fail closed (`409` / `404`). · `a57839b` (`packages/contracts/src/apps.ts`, `packages/providers/src/photos.ts`, `packages/providers/src/connections.ts`, `packages/providers/src/adapters.ts`, `packages/providers/src/index.ts`) · Live Picker API blocked in F11.
@@ -164,7 +178,7 @@ Use this evidence format for each item.
 
 ### F08 · Pin the version displayed in chat · D2, D3, D6
 
-- [ ] Keep the rendered graph, saved version, approval and executed version consistent.
+- [x] Keep the rendered graph, saved version, approval and executed version consistent in fixtures. See the follow-up at `1235ff1` above.
   > 2026-12-19T16:10Z · fixture + local Rivet · `typecheck`, `vitest run src/workflows.test.ts` (11/11), `vitest run src/runtime.test.ts -t "F08"` (1 passed / 22 skipped) · Before: `workflow-card.tsx` posted to `/run` with no version, `http.ts` ignored any version body, `workflows.ts:snapshotFor` silently fell back to the latest version when passed a nonexistent version, `workflow-card.tsx` overlaid mismatched `latestRun` step badges, and `chat.spec.ts` wrote routine screenshots into tracked `docs/workflow-review/`. After: `POST /workflows/:id/run` accepts strict optional `{ version }`, `GET /workflows/:id?version=N` validates the requested version, `snapshotFor`/`getWorkflow` return 404 for nonexistent versions and scope `latestRun` to the displayed version, `workflow-card.tsx` sends `{ version: snap.version.version }` and only overlays matching run steps, and `chat.spec.ts` defaults routine screenshots to `test-results/workflow-review` (honoring `LOOMY_SCREENSHOT_DIR`), supplies quoted `"meeting notes"`, checks `/compatible|cycle/i` on invalid edge, asserts `{ version: 3 }` request payload, and verifies `"demo-page-9"` in Approval preview. · `apps/api/src/workflows.ts`, `apps/api/src/http.ts`, `apps/api/src/runtime.test.ts`, `apps/web/src/components/workflow-card.tsx`, `apps/web/e2e/chat.spec.ts` · Full browser E2E run executes in F10.
 
 **Reproduce.** Keep v1 visible, edit to v2 and click Run on v1. The [card](../apps/web/src/components/workflow-card.tsx) posts without a version and the [route](../apps/api/src/http.ts) uses the latest version.
