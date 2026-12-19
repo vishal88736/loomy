@@ -1,48 +1,81 @@
-/** The same silhouettes as the chat picker, with pen-and-pencil props for each job. */
+/** The Loomy bunny-robot mascot crew, with pen-and-pencil props for each job. */
 import { type CSSProperties, useId } from "react";
-import { avatarDefinition } from "@loomy/contracts/avatar";
 
 export type Character = "mango" | "marigold" | "summit";
-const fills = { mango: "var(--tangerine)", marigold: "var(--denim)", summit: "var(--lilac)" };
-const shade = {
-  mango: "M21 78l11-12-7 14 11-13-8 17 15-16-10 17 14-15-7 15 12-13-6 11 14-14-6 11 15-15",
-  marigold: "M12 56l8-8-6 11 7-7m1 24 10-14-5 17 13-15-9 14 14-12-6 11 8-9-4 15 14-15-10 19 17-19-9 18 13-14-3 7 13-11-5 10",
-  summit: "M11 70l14-14-12 21 22-19-18 22 19-15-11 15 14-10-8 11 13-11-5 10 14-10-4 10 12-10-3 10 11-10-4 10 12-11-4 10 12-11",
+const earColors = {
+  mango: "#938bff",
+  marigold: "#6fa8ff",
+  summit: "#b08dff",
+};
+const hoodieColors = {
+  mango: "#272159",
+  marigold: "#1e2a5e",
+  summit: "#32225f",
+};
+const starColors = {
+  mango: "#9ce8ff",
+  marigold: "#ffe07d",
+  summit: "#c7c4ff",
 };
 
 export function Doodle({ bot, working = false }: { bot: Character; working?: boolean }) {
-  const { body, eyes } = avatarDefinition(bot);
-  const x = eyes.x + (working ? bot === "mango" ? 6 : -3 : 0);
-  const y = eyes.y - (working ? 5 : 0);
-  return <svg aria-hidden viewBox={working ? "-12 0 124 110" : "0 0 100 100"} className="doodle" fill="none">
-    <g strokeWidth={working ? 1.95 : 2.35}>
-      <path fill={fills[bot]} d={body.path} />
-      <path d={shade[bot]} strokeWidth="2.3" opacity=".21" />
-      <path d={bot === "mango" ? "M29 44Q32 32 45 31M28 49l-.5 2" : bot === "summit" ? "M22 54L36 27M20 58l-1 2" : "M22 34Q21 20 33 24M41 23q3-9 12-8"} stroke="var(--color-sheet)" strokeWidth="2.6" opacity=".72" />
-      <g className="bot-eyes" strokeWidth="6.2">
-        <path d={`M${x-8} ${y-5}v11m16 -11v11`}/>
+  const ear = earColors[bot];
+  const hoodie = hoodieColors[bot];
+  const star = starColors[bot];
+  const eyeShift = working ? (bot === "mango" ? 2 : -1.5) : 0;
+  return <svg aria-hidden viewBox={working ? "-12 -2 124 114" : "0 0 100 102"} className="doodle" fill="none">
+    <g strokeWidth={working ? 2.1 : 2.5} strokeLinejoin="round" strokeLinecap="round" style={{ stroke: "#1e1646" }}>
+      {/* Bunny ears */}
+      <path fill={ear} d="M34 40 C22 30, 17 12, 29 6 C40 2, 47 17, 43 37 Z" />
+      <path fill="#f2f0ff" opacity=".62" d="M31 34 C25 27, 24 16, 30 12 C36 9, 40 18, 38 31 Z" style={{ stroke: "none" }} />
+      <path fill={ear} d="M63 39 C65 25, 76 17, 85 24 C92 30, 82 44, 68 45 Z" />
+      <path fill="#f2f0ff" opacity=".5" d="M68 39 C70 30, 75 26, 80 29 C83 32, 78 40, 70 42 Z" style={{ stroke: "none" }} />
+      {/* Cozy hoodie body */}
+      {working && <g>
+        <path fill={hoodie} d="M25 80 C26 67, 36 63, 50 63 C64 63, 74 67, 75 80 L76 96 C66 101, 34 101, 24 96 Z" />
+        <path fill={star} d="M50 75 L52.1 80.4 L57.5 82.5 L52.1 84.6 L50 90 L47.9 84.6 L42.5 82.5 L47.9 80.4 Z" style={{ stroke: "none" }} />
+        <path fill="#f4f3ff" d="M32 95 C31 99, 44 102, 46 95 Z M54 95 C56 102, 69 99, 68 95 Z" />
+      </g>}
+      {/* Rounded white robot head */}
+      <path fill="#ffffff" d={working
+        ? "M18 55 C17 38, 32 29, 50 30 C68 30, 83 39, 82 56 C81 71, 67 77, 50 77 C33 77, 19 71, 18 55 Z"
+        : "M16 61 C15 41, 30 31, 50 32 C70 32, 85 42, 84 62 C83 80, 68 88, 50 88 C31 88, 17 80, 16 61 Z"} />
+      {/* Dark navy visor */}
+      <path fill="#0d0e28" d={working
+        ? "M25 55 C24 43, 36 37, 50 37 C64 37, 76 43, 75 55 C74 66, 63 71, 50 71 C37 71, 26 66, 25 55 Z"
+        : "M24 61 C23 47, 35 40, 50 40 C65 40, 77 47, 76 61 C75 74, 64 80, 50 80 C36 80, 25 74, 24 61 Z"} />
+      <path d={working ? "M32 44 C38 40, 48 39, 57 40" : "M31 48 C37 44, 48 43, 57 44"} strokeWidth="1.4" opacity=".32" style={{ stroke: "#8aa8ff" }} />
+      {/* Glowing cyan eyes — keep .bot-eyes for pointer glance and blink animations */}
+      <g className="bot-eyes" style={{ stroke: "#8ce6ff" }} fill="#8ce6ff">
+        {working ? <>
+          <rect x={36 + eyeShift} y="49" width="6.5" height="11" rx="3.25" style={{ stroke: "#8ce6ff" }} strokeWidth="1" />
+          <rect x={57.5 + eyeShift} y="49" width="6.5" height="11" rx="3.25" style={{ stroke: "#8ce6ff" }} strokeWidth="1" />
+        </> : <>
+          <rect x="36" y="53" width="7" height="12" rx="3.5" style={{ stroke: "#8ce6ff" }} strokeWidth="1" />
+          <rect x="57" y="53" width="7" height="12" rx="3.5" style={{ stroke: "#8ce6ff" }} strokeWidth="1" />
+        </>}
       </g>
-      {working && bot === "mango" && <g transform="translate(47 69) rotate(-12)">
-        <path d="M0 0L48 1L47 31L0 30Z" fill="var(--color-sheet)"/>
-        <path d="M1 28L18 14M46 29L30 14M0 0L23 19L48 1"/>
-        <path d="M24 22Q13 15 20 13Q22 12 24 15Q28 10 30 14Q32 16 24 22" fill="var(--poppy)" strokeWidth="1.3"/>
-        <path fill={fills.mango} d="M-5 11Q6 9 6 15T-4 21Q-12 21-10 15ZM49 13Q41 10 41 17T50 22Q57 20 54 15Z"/>
+      {working && bot === "mango" && <g transform="translate(47 72) rotate(-12)">
+        <path d="M0 0L46 1L45 29L0 28Z" fill="var(--color-sheet)"/>
+        <path d="M1 26L17 13M44 27L29 13M0 0L22 18L46 1"/>
+        <path d="M23 21Q12 14 19 12Q21 11 23 14Q27 9 29 13Q31 15 23 21" fill="var(--poppy)" strokeWidth="1.3"/>
+        <path fill={hoodie} d="M-5 10Q6 8 6 14T-4 20Q-12 20-10 14ZM47 12Q39 9 39 16T48 21Q55 19 52 14Z"/>
       </g>}
       {working && bot === "marigold" && <g>
-        <path fill={fills.marigold} d="M78 73Q94 67 93 82Q91 92 75 86Z"/>
-        <path d="M2 57L59 56Q63 56 64 60L72 91H11Z" fill="var(--color-sheet)"/>
-        <path d="M9 87L66 86L68 91H11Z" fill="var(--periwinkle)" stroke="none"/>
-        <path d="M11 91L86 90Q88 96 84 97L14 98Z" fill="var(--color-page)"/>
-        <path d="M36 67l2.6 5 5.4.6-4 3.8 1.1 5-5-2.6-4.7 3 1-5-4.3-3.9 5.3-.8z" fill="var(--butter)" strokeWidth="1.35"/>
-        <path d="M7 62l1 5M89 27l8-9m-3 16 11-3m-10 9 7 2"/>
+        <path fill={hoodie} d="M74 75Q89 69 88 83Q86 92 71 87Z"/>
+        <path d="M4 60L58 59Q62 59 63 63L70 92H12Z" fill="var(--color-sheet)"/>
+        <path d="M10 88L64 87L66 92H12Z" fill="var(--periwinkle)" style={{ stroke: "none" }}/>
+        <path d="M12 92L83 91Q85 96 81 97L15 98Z" fill="var(--color-page)"/>
+        <path d="M36 69l2.4 4.6 5 .5-3.7 3.5 1 4.6-4.6-2.4-4.3 2.8.9-4.6-4-3.6 4.9-.7z" fill="var(--butter)" strokeWidth="1.35"/>
+        <path d="M88 26l7-8m-3 14 10-3m-9 8 6 2"/>
       </g>}
-      {working && bot === "summit" && <g transform="translate(0 64) rotate(5)">
-        <path fill="var(--color-sheet)" d="M8 2L36 8L61-1L88 4L87 31L61 27L36 36L8 30Z"/>
-        <path d="M12 8l17 4-9 8-8 1zM38 29L51 13L57 22ZM67 6l16 3-2 15-8-6z" fill="var(--mint)" stroke="none"/>
-        <path d="M35 9L36 35M61 0V26" strokeWidth="1" />
-        <path d="M22 26Q29 11 42 18T70 11" strokeDasharray="2 3" strokeWidth="1.4"/>
-        <path d="M68 8l6 6m0-6-6 6" stroke="var(--poppy)" strokeWidth="2.8" />
-        <path d="M3 11Q13 8 14 16Q14 22 6 22Q-3 21 3 11ZM87 12C77 11 79 22 86 22C96 22 97 12 87 12" fill={fills.summit}/>
+      {working && bot === "summit" && <g transform="translate(2 68) rotate(5)">
+        <path fill="var(--color-sheet)" d="M8 2L35 8L59-1L84 4L83 29L59 25L35 34L8 28Z"/>
+        <path d="M12 8l16 4-9 8-7 1zM37 27L49 12L55 21ZM65 6l15 3-2 14-8-5z" fill="var(--mint)" style={{ stroke: "none" }}/>
+        <path d="M34 9L35 33M59 0V24" strokeWidth="1" />
+        <path d="M21 24Q28 11 41 17T67 11" strokeDasharray="2 3" strokeWidth="1.4"/>
+        <path d="M66 8l5 5m0-5-5 5" strokeWidth="2.6" style={{ stroke: "var(--poppy)" }} />
+        <path d="M3 10Q13 7 14 15Q14 21 6 21Q-3 20 3 10ZM83 11C74 10 76 21 82 21C92 21 93 11 83 11" fill={hoodie}/>
       </g>}
     </g>
   </svg>;

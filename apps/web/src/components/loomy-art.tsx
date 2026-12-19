@@ -1,6 +1,7 @@
 "use client";
 
 /** Small illustrations shared by the sign-in screen and the bot inbox. */
+import Image from "next/image";
 import { useRef, type ReactNode } from "react";
 
 /** The folded plane is drawn around its center so it can bank along the dashed line. */
@@ -16,9 +17,7 @@ function Plane() {
 
 export function EmptyInboxArt() {
   return <BotPortrait>
-    <svg aria-hidden viewBox="-75 -75 150 150" className="size-24 dark:invert dark:hue-rotate-180">
-      <Plane />
-    </svg>
+    <Image unoptimized src="/mascots/loomy-sit.png" alt="" width={144} height={139} className="h-36 w-auto object-contain" />
   </BotPortrait>;
 }
 

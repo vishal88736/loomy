@@ -8,8 +8,8 @@ import type { AuthMode } from "@/lib/supabase/gate";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ThemeToggle } from "./theme-toggle";
+import Image from "next/image";
 import { Landscape } from "./loomy-art";
-import { BotAvatar } from "./bot-avatar";
 
 export function SignIn({ mode, notice, passwordTestEnabled }: { mode: AuthMode; notice?: string; passwordTestEnabled: boolean }) {
   return <main className="flex min-h-svh flex-col items-center justify-center px-4 py-16">
@@ -17,9 +17,9 @@ export function SignIn({ mode, notice, passwordTestEnabled }: { mode: AuthMode; 
     <div className="absolute top-4 right-4"><ThemeToggle /></div>
     <div className="flex w-full max-w-sm flex-col items-center">
       <div aria-hidden className="flex items-end justify-center gap-2">
-        <BotAvatar avatar={{ shape: "cat", color: "#8b5cf6" }} size={64} />
+        <Image unoptimized src="/mascots/loomy-wink.png" alt="" width={72} height={74} className="size-[72px] object-contain" />
         <span className="loomy-mark size-28 bg-[url('/loomy.svg')] bg-contain bg-no-repeat" />
-        <BotAvatar avatar={{ shape: "barbell", color: "#1f7cf2" }} size={64} />
+        <Image unoptimized src="/mascots/loomy-cheer.png" alt="" width={72} height={74} className="size-[72px] object-contain" />
       </div>
       <h1 className="greeting mt-5">Loomy</h1>
       <p className="mt-3 text-center text-[15px] text-muted-foreground">Your personal assistant. Here, even when you’re away.</p>
