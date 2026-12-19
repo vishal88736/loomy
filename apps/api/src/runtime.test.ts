@@ -492,3 +492,42 @@ test("queued turns wait behind approval, cancel releases the queue, and quota bl
   okForm.set("audio", new Blob(["fixture"], { type: "audio/webm" }), "clip");
   expect((await request(`bots/${bot.id}/dictate`, "POST", okForm)).status).toBe(200);
 });
+
+test("D2/D4/D5: chat creates and updates validated workflows with cross-owner 404 and 409 version check", async () => {
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "Workflow bot", instructions: "" }));
+  const path = `bots/${bot.id}`;
+  const run1 = await parsed<Run>(await request(`${path}/runs`, "POST", {
+    prompt: "Every weekday at 9 AM Asia/Kolkata, get today's Calendar meetings, find related files in Drive, summarize them, and ask me before posting to Slack.",
+  }));
+  const ev1 = await events(await request(`${path}/runs/${run1.id}/events`));
+  const wfEvent = ev1.find(e => e.type === "workflow");
+  expect(wfEvent?.type).toBe("workflow");
+  if (wfEvent?.type !== "workflow") throw new Error("Missing workflow event");
+  const wfId = wfEvent.workflow.workflow.id;
+  expect(wfEvent.workflow.workflow.currentVersion).toBe(1);
+
+  // Follow-up edit bumps immutable version.
+  const run2 = await parsed<Run>(await request(`${path}/runs`, "POST", { prompt: "move this to 10 AM" }));
+  const ev2 = await events(await request(`${path}/runs/${run2.id}/events`));
+  const wfEvent2 = ev2.find(e => e.type === "workflow");
+  if (wfEvent2?.type !== "workflow") throw new Error("Missing updated workflow event");
+  expect(wfEvent2.workflow.workflow.currentVersion).toBe(2);
+  expect(wfEvent2.workflow.version.cron).toBe("0 10 * * 1-5");
+
+  // Second owner cannot inspect, edit, or execute Alice's workflow.
+  expect((await request(`${path}/workflows`, "GET", undefined, "fixture-bob")).status).toBe(404);
+  expect((await request(`${path}/workflows/${wfId}`, "GET", undefined, "fixture-bob")).status).toBe(404);
+  expect((await request(`${path}/workflows/${wfId}/run`, "POST", undefined, "fixture-bob")).status).toBe(404);
+
+  // Stale expectedVersion returns 409.
+  const stalePatch = await request(`${path}/workflows/${wfId}`, "PATCH", {
+    expectedVersion: 1,
+    name: wfEvent2.workflow.version.name,
+    nodes: wfEvent2.workflow.version.nodes,
+    edges: wfEvent2.workflow.version.edges,
+  });
+  expect(stalePatch.status).toBe(409);
+
+  // Pause & list.
+  expect((await parsed<{ workflow: { status: string } }>(await request(`${path}/workflows/${wfId}/pause`, "POST"))).workflow.status).toBe("paused");
+});

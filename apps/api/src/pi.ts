@@ -65,6 +65,10 @@ type PiHooks = {
     requestDraft(subject: string, body: string): Promise<string>;
   };
   capabilities?: CapabilityBridge;
+  workflows?: {
+    list(): Promise<string>;
+    draft(prompt: string): Promise<string>;
+  };
 };
 
 type ModelMessage = {role?:string;stopReason?:string;content?:unknown};
@@ -139,6 +143,13 @@ function turnTools(hooks: PiHooks, tavilyKey?: string) {
     ]}));
   }
   if (hooks.capabilities) installCapabilityTools(registry, hooks.capabilities);
+  if (hooks.workflows) {
+    const wf = hooks.workflows;
+    registry.install(defineExtension({ name: "loomy-workflows", tools: [
+      defineTool({ name: "workflow_list", description: "List this bot's saved visual workflows.", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text" as const, text: await wf.list() }] }) }),
+      defineTool({ name: "workflow_draft_from_request", description: "Create or update a validated visual node workflow from a natural-language request.", parameters: obj({ request: str({ minLength: 3, maxLength: 2000 }) }), replay: "safe", execute: async ({ request }) => ({ output: [{ type: "text" as const, text: await wf.draft(request) }] }) }),
+    ] }));
+  }
   if (tavilyKey) registry.install(webSearchExtension(tavilyKey));
   return registry;
 }

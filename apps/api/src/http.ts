@@ -13,6 +13,8 @@ import { dictate, audioClip } from "./dictation.js";
 import { limitMessage, noPlanMessage, planUsage, resolveAllowance } from "./usage.js";
 import { terminal } from "./state.js";
 import { scheduleInput } from "./schedules.js";
+import { WorkflowConflictError } from "./workflows.js";
+import { isAppId, isCapabilityId } from "@loomy/contracts/apps";
 
 const avatarInput = z.object({ shape: z.string(), color: z.string(), material: z.string().optional() }).strict().transform((input, ctx) => {
   const avatar = parseAvatar(input.shape, input.color, input.material);
@@ -24,6 +26,34 @@ const avatarInput = z.object({ shape: z.string(), color: z.string(), material: z
 });
 const botFields = z.object({ avatar: avatarInput.optional(), name: z.string().trim().min(1).max(120), instructions: z.string().max(20_000) }).strict();
 const botInput = botFields.extend({instructions:botFields.shape.instructions.default("")});
+const workflowDraftInput = z.object({
+  name: z.string().trim().min(1).max(120),
+  cron: z.string().trim().min(1).max(120).optional(),
+  timezone: z.string().trim().min(1).max(100).optional(),
+  status: z.enum(["draft", "active"]).optional(),
+  nodes: z.array(z.object({
+    id: z.string().min(1).max(64),
+    kind: z.enum(["trigger", "action", "summarize", "approval"]),
+    label: z.string().trim().min(1).max(120),
+    app: z.string().refine(isAppId, "Unknown app").optional(),
+    capability: z.string().refine(isCapabilityId, "Unknown capability").optional(),
+    config: z.record(z.string(), z.unknown()).default({}),
+    position: z.object({ x: z.number(), y: z.number() }).optional(),
+  })).min(1).max(25),
+  edges: z.array(z.object({
+    id: z.string().min(1).max(64),
+    from: z.string().min(1).max(64),
+    fromOutput: z.string().min(1).max(64),
+    to: z.string().min(1).max(64),
+    toInput: z.string().min(1).max(64),
+    dataType: z.enum(["schedule", "events", "files", "items", "text", "approval", "any"]).optional(),
+  })).max(40),
+}).strict();
+
+const workflowUpdateInput = workflowDraftInput.omit({ status: true }).extend({
+  expectedVersion: z.number().int().min(1),
+}).strict();
+
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "private, no-store" } });
 const notFound = () => json({ error: "Not found" }, 404);
 const body = async <T>(request: Request, schema: z.ZodType<T>) => schema.parse(await request.json());
@@ -244,10 +274,43 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
             if (method === "DELETE") return await owner.deleteSchedule(botId,id) ? new Response(null, {status:204}) : notFound();
           }
         }
+        if (sub === "workflows") {
+          const unwrap = (res: { ok: true; value: unknown } | { ok: false; status: number; error: string } | null, okStatus = 200) => {
+            if (res === null) return notFound();
+            if (!res.ok) return json({ error: res.error }, res.status);
+            return json(res.value, okStatus);
+          };
+          if (path.length === 3) {
+            if (method === "GET") return respond(await owner.workflows(botId));
+            if (method === "POST") return unwrap(await owner.createWorkflow(botId, await body(request, workflowDraftInput) as never), 201);
+          }
+          if (path.length === 4) {
+            if (method === "GET") return respond(await owner.getWorkflow(botId, id));
+            if (method === "PATCH") {
+              const input = await body(request, workflowUpdateInput);
+              const { expectedVersion, ...draft } = input;
+              return unwrap(await owner.updateWorkflow(botId, id, expectedVersion, draft as never));
+            }
+          }
+          if (path.length === 5) {
+            if (action === "pause" && method === "POST") return unwrap(await owner.setWorkflowStatus(botId, id, "paused"));
+            if (action === "resume" && method === "POST") return unwrap(await owner.setWorkflowStatus(botId, id, "active"));
+            if (action === "archive" && method === "POST") return unwrap(await owner.setWorkflowStatus(botId, id, "archived"));
+            if (action === "run" && method === "POST") return respond(await owner.runWorkflow(botId, id), 202);
+          }
+          if (path.length === 7 && action === "runs" && path[6] && method === "POST") {
+            return notFound();
+          }
+          if (path.length === 8 && action === "runs" && path[6] === "approvals" && method === "POST") {
+            const input = await body(request, z.object({ approved: z.boolean() }).strict());
+            return respond(await owner.decideWorkflowApproval(botId, id, itemId, path[7], input.approved));
+          }
+        }
       }
       if (provider) return await providerResponse(owner, provider, ownerId, request);
       return notFound();
     } catch (error) {
+      if (error instanceof WorkflowConflictError) return json({error:error.message}, error.status);
       if (error instanceof ProviderError) return json({error:error.message}, error.status);
       if (error instanceof z.ZodError || error instanceof SyntaxError) return json({error:"Invalid request"}, 400);
       return json({error:"Request failed"}, 500);

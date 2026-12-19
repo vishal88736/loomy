@@ -18,6 +18,8 @@ export const scheduleInput = z.object({
     catch { return false; }
   }, "Invalid timezone"),
   enabled: z.boolean().optional(),
+  workflowId: z.string().min(1).max(128).optional(),
+  workflowVersion: z.number().int().min(1).optional(),
 }).strict();
 
 type ScheduleInput = z.infer<typeof scheduleInput>;

@@ -36,6 +36,8 @@ export type OwnerState = {
   workflows?: import("@loomy/contracts").Workflow[];
   workflowVersions?: Record<string, import("@loomy/contracts").WorkflowVersion[]>;
   workflowRuns?: import("@loomy/contracts").WorkflowRun[];
+  /** Links admitted bot runs triggered manually or by cron to a pinned workflow version. */
+  workflowTriggers?: Record<string, { workflowId: string; version: number; occurrenceId: string }>;
   nextEventId: number;
   /** Fixed harness per bot; bases make streamed replay relative to the admitted turn. */
   botEngines: Record<string,"fixture" | "sarvam" | "bedrock">;
@@ -108,6 +110,13 @@ export function dispatchOccurrence(state: OwnerState, scheduleId: string, schedu
   const previous = state.receipts.find((item) => item.scheduleId === scheduleId && item.occurrenceId === occurrenceId);
   if (previous) return previous;
   const run = enqueue(state, schedule.botId, schedule.prompt);
+  if (schedule.workflowId && schedule.workflowVersion) {
+    (state.workflowTriggers ??= {})[run.id] = {
+      workflowId: schedule.workflowId,
+      version: schedule.workflowVersion,
+      occurrenceId,
+    };
+  }
   const receipt: ScheduleReceipt = { scheduleId, occurrenceId, runId: run.id };
   state.receipts.push(receipt);
   schedule.lastRunId = run.id;

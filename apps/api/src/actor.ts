@@ -13,7 +13,8 @@ import { hasAllowance, usageMeter, usageSnapshot, limitMessage, noPlanMessage, s
 import { classifyTurnError, runPiTurn, recoverUsage } from "./pi.js";
 import { configuredConnections, configuredGmailConnections, executeCapability, invokeAdapter, ProviderError } from "@loomy/providers";
 import { resolveOwnerConnection, stageBoundWrite } from "./tools.js";
-import type { AppId, CapabilityId } from "@loomy/contracts";
+import { createWorkflow, decideWorkflowGate, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
+import type { AppId, CapabilityId, WorkflowStatus, WorkflowVersion } from "@loomy/contracts";
 
 const configuredEngine = (): "fixture" | "sarvam" | "bedrock" =>
   process.env.LOOMY_MODEL_PROVIDER === "bedrock" ? "bedrock"
@@ -183,6 +184,29 @@ export const owner = actor({
     decide: async (c, botId: string, runId: string, id: string, approved: boolean) => {
       const run = c.state.runs.find(item => item.id === runId && item.botId === botId);
       if (!run || run.status !== "waiting" || c.vars.decidingRuns[runId]) return null;
+      if (c.state.workflowRuns?.some(item => item.runId === runId && item.steps.some(step => step.approvalId === id && step.status === "waiting_approval"))) {
+        const wfRun = c.state.workflowRuns.find(item => item.runId === runId && item.steps.some(step => step.approvalId === id && step.status === "waiting_approval"))!;
+        c.vars.decidingRuns[runId] = true;
+        try {
+          const decided = await decideWorkflowGate({
+            state: c.state,
+            connections: configuredConnections(),
+            ownerId: c.key[0],
+            botId,
+            workflowId: wfRun.workflowId,
+            workflowRunId: wfRun.id,
+            approvalId: id,
+            approved,
+            save: () => c.saveState({ immediate: true }),
+          });
+          if (!decided) return null;
+          await armPush(c);
+          await c.schedule.after(10, "pump");
+          return c.state.approvals.find(item => item.id === id) ?? null;
+        } finally {
+          delete c.vars.decidingRuns[runId];
+        }
+      }
       if (c.state.actionApprovals?.[id]) {
         const meta = c.state.actionApprovals[id];
         const pending = c.state.approvals.find(item => item.id === id && item.runId === runId && item.status === "pending");
@@ -273,6 +297,76 @@ export const owner = actor({
     createSchedule: (c, botId: string, input: ScheduleInput) => createSchedule(c, botId, input),
     updateSchedule: (c, botId: string, id: string, input: Partial<ScheduleInput>) => updateSchedule(c, botId, id, input),
     deleteSchedule: (c, botId: string, id: string) => deleteSchedule(c, botId, id),
+    workflows: async (c, botId: string, includeArchived = false) => {
+      const list = listWorkflows(c.state, botId, includeArchived);
+      if (!list) return null;
+      const broker = configuredConnections();
+      return Promise.all(list.map(item => hydrateConnections(item, broker, c.key[0])));
+    },
+    getWorkflow: async (c, botId: string, workflowId: string, version?: number) => {
+      const snap = getWorkflow(c.state, botId, workflowId, version);
+      if (!snap) return null;
+      return hydrateConnections(snap, configuredConnections(), c.key[0]);
+    },
+    createWorkflow: async (c, botId: string, input: Omit<WorkflowVersion, "version" | "createdAt"> & { status?: "draft" | "active" }) => {
+      try {
+        const snap = createWorkflow(c.state, botId, input);
+        if (!snap) return null;
+        await c.saveState({ immediate: true });
+        return { ok: true as const, value: await hydrateConnections(snap, configuredConnections(), c.key[0]) };
+      } catch (error) {
+        if (error instanceof WorkflowConflictError) return { ok: false as const, status: error.status, error: error.message };
+        throw error;
+      }
+    },
+    updateWorkflow: async (c, botId: string, workflowId: string, expectedVersion: number, input: Omit<WorkflowVersion, "version" | "createdAt">) => {
+      try {
+        const snap = updateWorkflow(c.state, botId, workflowId, expectedVersion, input);
+        if (!snap) return null;
+        await c.saveState({ immediate: true });
+        return { ok: true as const, value: await hydrateConnections(snap, configuredConnections(), c.key[0]) };
+      } catch (error) {
+        if (error instanceof WorkflowConflictError) return { ok: false as const, status: error.status, error: error.message };
+        throw error;
+      }
+    },
+    setWorkflowStatus: async (c, botId: string, workflowId: string, status: WorkflowStatus) => {
+      try {
+        const snap = setWorkflowStatus(c.state, botId, workflowId, status);
+        if (!snap) return null;
+        await c.saveState({ immediate: true });
+        return { ok: true as const, value: await hydrateConnections(snap, configuredConnections(), c.key[0]) };
+      } catch (error) {
+        if (error instanceof WorkflowConflictError) return { ok: false as const, status: error.status, error: error.message };
+        throw error;
+      }
+    },
+    runWorkflow: async (c, botId: string, workflowId: string, version?: number, occurrenceId?: string) => {
+      const snap = getWorkflow(c.state, botId, workflowId, version);
+      if (!snap) return null;
+      const run = enqueue(c.state, botId, `Run workflow: ${snap.version.name} (v${snap.version.version})`);
+      (c.state.workflowTriggers ??= {})[run.id] = {
+        workflowId,
+        version: snap.version.version,
+        occurrenceId: occurrenceId ?? `manual-${run.id}`,
+      };
+      await c.saveState({ immediate: true });
+      await c.schedule.after(10, "pump");
+      return run;
+    },
+    decideWorkflowApproval: async (c, botId: string, workflowId: string, workflowRunId: string, approvalId: string, approved: boolean) => {
+      return decideWorkflowGate({
+        state: c.state,
+        connections: configuredConnections(),
+        ownerId: c.key[0],
+        botId,
+        workflowId,
+        workflowRunId,
+        approvalId,
+        approved,
+        save: () => c.saveState({ immediate: true }),
+      });
+    },
     fire: async (c, id: string) => {
       // Use native scheduled occurrence rather than wall-clock time of delivery.
       if (!c.scheduledFire || c.scheduledFire.name !== id) return null;
@@ -302,9 +396,48 @@ export const owner = actor({
           setStatus(c.state, run, "failed");
           return;
         }
+        const trigger = c.state.workflowTriggers?.[run.id];
+        if (trigger) {
+          const wfRun = await executeWorkflowRun({
+            state: c.state,
+            connections: configuredConnections(),
+            ownerId: c.key[0],
+            botId: run.botId,
+            runId: run.id,
+            workflowId: trigger.workflowId,
+            versionNumber: trigger.version,
+            occurrenceId: trigger.occurrenceId,
+            save: () => c.saveState({ immediate: true }),
+          });
+          if (wfRun.status === "waiting") return;
+          if (wfRun.status === "completed") {
+            emit(c.state, run.id, { type: "text", text: `Workflow completed (v${wfRun.version}).` });
+            setStatus(c.state, run, "completed");
+          } else {
+            const firstErr = wfRun.steps.find(step => step.error)?.error ?? "Workflow failed.";
+            emit(c.state, run.id, { type: "error", code: "provider_error", message: firstErr });
+            setStatus(c.state, run, wfRun.status === "interrupted" ? "interrupted" : "failed");
+          }
+          return;
+        }
         const answers = new Map<string, QuestionAnswer>();
         for (const event of c.state.events) {
           if (event.runId === run.id && event.type === "answer") answers.set(event.questionId, event.answer);
+        }
+        const latestWf = listWorkflows(c.state, run.botId)?.at(-1);
+        const planned = engine === "fixture" && !answers.size && !run.imageIds?.length ? planWorkflowFromChat(run.prompt, latestWf) : undefined;
+        if (planned) {
+          const saved = planned.kind === "create"
+            ? createWorkflow(c.state, run.botId, planned.draft)
+            : updateWorkflow(c.state, run.botId, planned.workflowId, planned.expectedVersion, planned.draft);
+          if (saved) {
+            const hydrated = await hydrateConnections(saved, configuredConnections(), c.key[0]);
+            await c.saveState({ immediate: true });
+            emit(c.state, run.id, { type: "workflow", workflow: hydrated });
+            emit(c.state, run.id, { type: "text", text: planned.reply });
+            setStatus(c.state, run, "completed");
+            return;
+          }
         }
         const schedule = answers.size || run.imageIds?.length ? undefined : await scheduleCommand(c, run.botId, run.prompt) ?? (engine === "fixture" ? await demoSchedule(c, run.botId, run.prompt) : undefined);
         if (run.status !== "running") return;
@@ -358,6 +491,23 @@ export const owner = actor({
               const result=await scheduleCommand(c,run.botId,command);
               await c.saveState({immediate:true});
               return result;
+            },
+            workflows: {
+              list: async () => JSON.stringify((listWorkflows(c.state, run.botId) ?? []).map(item => ({ id: item.workflow.id, name: item.version.name, version: item.workflow.currentVersion, status: item.workflow.status }))),
+              draft: async (requestText: string) => {
+                if (run.status !== "running") return "Run is no longer active.";
+                const latest = listWorkflows(c.state, run.botId)?.at(-1);
+                const plan = planWorkflowFromChat(requestText, latest);
+                if (!plan) return "Could not parse a workflow graph from that request. Include trigger time, timezone, reads, and destination.";
+                const saved = plan.kind === "create"
+                  ? createWorkflow(c.state, run.botId, plan.draft)
+                  : updateWorkflow(c.state, run.botId, plan.workflowId, plan.expectedVersion, plan.draft);
+                if (!saved) return "Workflow could not be saved.";
+                const hydrated = await hydrateConnections(saved, configuredConnections(), c.key[0]);
+                emit(c.state, run.id, { type: "workflow", workflow: hydrated });
+                await c.saveState({ immediate: true });
+                return plan.reply;
+              },
             },
             mail: gmail && {
               read: async () => {

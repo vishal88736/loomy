@@ -1204,3 +1204,74 @@ test("multi-app catalog search, two simultaneous accounts, revoke and disabled r
   await expect(panel.getByText(/COMPOSIO_API_KEY/)).toBeVisible();
   await expect(panel.getByRole("button", { name: "Connect Gmail" })).toHaveCount(0);
 });
+
+test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion output, reloads, runs and approves", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await signIn(page);
+  await createBot(page, "Workflow studio");
+
+  // Connect Calendar, Drive, and Notion through the normal Apps UI.
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  const apps = page.getByRole("dialog", { name: "Connect apps" });
+  for (const label of ["Google Calendar", "Google Drive", "Notion"]) {
+    await apps.getByRole("searchbox", { name: "Search apps" }).fill(label);
+    const btn = apps.getByRole("button", { name: `Connect ${label}` });
+    if (await btn.count()) {
+      await btn.click();
+      await expect(apps.getByText(`${label} · connected`, { exact: true })).toBeVisible();
+    }
+  }
+  await apps.getByRole("button", { name: "Close connections" }).click();
+
+  // Create the exact example graph from chat without manual seeding.
+  await send(page, "Every weekday at 9 AM Asia/Kolkata, get today's Calendar meetings, find related files in Drive, summarize them, and ask me before posting to Slack.");
+  const firstCard = page.getByTestId("workflow-card").first();
+  await expect(firstCard).toBeVisible();
+  await expect(firstCard).toHaveAttribute("data-workflow-version", "1");
+  await expect(firstCard.getByRole("button", { name: /Calendar events/ })).toBeVisible();
+  await expect(firstCard.getByRole("button", { name: /Drive search/ })).toBeVisible();
+  await expect(firstCard.getByRole("button", { name: /Summary/ })).toBeVisible();
+  await expect(firstCard.getByRole("button", { name: /Slack post/ })).toBeVisible();
+  await expect(firstCard.getByText(/Missing app connection/)).toContainText("slack");
+
+  // Verify zoom and cycle rejection on the visual editor.
+  await firstCard.getByRole("button", { name: "Zoom in workflow" }).click();
+  await expect(firstCard.getByText("110%")).toBeVisible();
+  await firstCard.getByRole("button", { name: /Slack post/ }).click();
+  await firstCard.getByLabel("Connect to node").selectOption("calendar");
+  await firstCard.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(firstCard.getByRole("alert")).toContainText(/cycle/i);
+
+  const reviewDir = join(process.cwd(), "..", "..", "docs", "workflow-review");
+  await mkdir(reviewDir, { recursive: true });
+  await firstCard.screenshot({ path: join(reviewDir, "workflow-desktop-v1.png"), animations: "disabled" });
+
+  // Follow-up edits via chat: move to 10 AM, then replace Slack with Notion page.
+  await send(page, "move this to 10 AM");
+  await expect(page.getByTestId("workflow-card").last()).toHaveAttribute("data-workflow-version", "2");
+  await expect(page.getByTestId("workflow-card").last()).toContainText("0 10 * * 1-5");
+
+  await send(page, "replace Slack with a Notion page demo-page-9");
+  const latestCard = page.getByTestId("workflow-card").last();
+  await expect(latestCard).toHaveAttribute("data-workflow-version", "3");
+  await expect(latestCard).toContainText("Notion page append");
+
+  // Reload and confirm v3 persists, then check narrow mobile ordered list view.
+  await page.reload();
+  const reloadedCard = page.getByTestId("workflow-card").last();
+  await expect(reloadedCard).toHaveAttribute("data-workflow-version", "3");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(reloadedCard.getByRole("list", { name: "Workflow steps" })).toBeVisible();
+  await reloadedCard.screenshot({ path: join(reviewDir, "workflow-mobile-v3.png"), animations: "disabled" });
+
+  // Run v3, verify upstream Calendar + Drive outputs feed Approval, approve and confirm completion.
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await reloadedCard.getByRole("button", { name: "Run", exact: true }).click();
+  const approval = page.getByRole("region", { name: "Approval required" });
+  await expect(approval).toBeVisible();
+  await expect(approval).toContainText("Product roadmap sync");
+  await expect(approval).toContainText("meeting notes");
+  await approval.getByRole("button", { name: "Approve" }).click();
+  await expect(page.getByText("Workflow completed.")).toBeVisible();
+  await page.screenshot({ path: join(reviewDir, "workflow-completed.png"), animations: "disabled" });
+});

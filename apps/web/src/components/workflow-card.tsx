@@ -1,0 +1,305 @@
+"use client";
+/** Inline visual node workflow card rendered from persisted run events. */
+import { useMemo, useState } from "react";
+import Image from "next/image";
+import { AlertTriangle, CheckCircle2, Clock, Link2, List, Network, Pause, Play, Plus, Save, Trash2, ZoomIn, ZoomOut } from "lucide-react";
+import type { AppId, Run, StepStatus, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
+import { validateWorkflowGraph } from "@loomy/contracts/workflow";
+import { type ApiClient, botPath, message, patch, post } from "@/lib/api";
+import { Button } from "./ui/button";
+import { Input } from "./ui/input";
+
+const appSvg = new Set<string>(["gmail", "google-drive", "google-sheets", "google-calendar", "slack", "notion"]);
+const svgName: Partial<Record<AppId, string>> = {
+  gmail: "gmail",
+  "google-drive": "googledrive",
+  "google-sheets": "googlesheets",
+  "google-calendar": "googlecalendar",
+  slack: "slack",
+  notion: "notion",
+};
+
+const NODE_W = 126;
+const NODE_H = 54;
+
+const statusLabel: Record<StepStatus, string> = {
+  pending: "pending",
+  running: "running",
+  waiting_approval: "awaiting approval",
+  completed: "done",
+  failed: "failed",
+  denied: "denied",
+  stale: "stale",
+  uncertain: "uncertain",
+  skipped: "skipped",
+};
+
+function nodePosition(node: WorkflowNode, index: number) {
+  return node.position ?? { x: 16 + index * 185, y: 96 };
+}
+
+export function WorkflowCard({ api, botId, initial, onRunStarted }: {
+  api: ApiClient;
+  botId: string;
+  initial: WorkflowSnapshot;
+  onRunStarted?: (run: Run) => void;
+}) {
+  const [snap, setSnap] = useState<WorkflowSnapshot>(initial);
+  const [nodes, setNodes] = useState<WorkflowNode[]>(initial.version.nodes);
+  const [edges, setEdges] = useState<WorkflowEdge[]>(initial.version.edges);
+  const [selectedId, setSelectedId] = useState<string>(initial.version.nodes[0]?.id ?? "");
+  const [zoom, setZoom] = useState(1);
+  const [view, setView] = useState<"graph" | "list">("graph");
+  const [connectTo, setConnectTo] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
+
+  const validation = useMemo(
+    () => validateWorkflowGraph({ nodes, edges, cron: snap.version.cron, timezone: snap.version.timezone }),
+    [nodes, edges, snap.version.cron, snap.version.timezone],
+  );
+  const orderedIds = validation.ok ? validation.order : nodes.map((n) => n.id);
+  const nodeMap = useMemo(() => new Map(nodes.map((n, i) => [n.id, { node: n, index: i }])), [nodes]);
+  const stepStatus = useMemo(() => {
+    const map = new Map<string, StepStatus>();
+    for (const step of snap.latestRun?.steps ?? []) map.set(step.nodeId, step.status);
+    return map;
+  }, [snap.latestRun]);
+  const selected = nodes.find((n) => n.id === selectedId);
+  const dirty = JSON.stringify(nodes) !== JSON.stringify(snap.version.nodes) || JSON.stringify(edges) !== JSON.stringify(snap.version.edges);
+  const executedVersion = snap.latestRun?.version ?? snap.version.version;
+  const basePath = `${botPath(botId)}/workflows/${encodeURIComponent(snap.workflow.id)}`;
+
+  const canvasW = Math.max(760, ...nodes.map((n, i) => nodePosition(n, i).x + NODE_W + 16));
+  const canvasH = Math.max(256, ...nodes.map((n, i) => nodePosition(n, i).y + NODE_H + 24));
+
+  function updateNode(id: string, change: Partial<WorkflowNode>) {
+    setNodes((prev) => prev.map((node) => node.id === id ? { ...node, ...change } : node));
+    setNotice(undefined);
+    setError(undefined);
+  }
+
+  function addEdge() {
+    if (!selected || !connectTo || connectTo === selected.id) return;
+    if (edges.some((e) => e.from === selected.id && e.to === connectTo)) return;
+    const candidate: WorkflowEdge[] = [
+      ...edges,
+      { id: `e-${Date.now()}`, from: selected.id, fromOutput: "output", to: connectTo, toInput: "input" },
+    ];
+    const check = validateWorkflowGraph({ nodes, edges: candidate, cron: snap.version.cron, timezone: snap.version.timezone });
+    if (!check.ok) {
+      setError(check.errors.join(" "));
+      return;
+    }
+    setEdges(candidate);
+    setConnectTo("");
+    setError(undefined);
+  }
+
+  function removeEdge(edgeId: string) {
+    setEdges((prev) => prev.filter((e) => e.id !== edgeId));
+    setError(undefined);
+  }
+
+  async function save() {
+    if (!validation.ok) { setError(validation.errors.join(" ")); return; }
+    setBusy(true); setError(undefined); setNotice(undefined);
+    try {
+      const updated = await api.json<WorkflowSnapshot>(basePath, patch({
+        expectedVersion: snap.workflow.currentVersion,
+        name: snap.version.name,
+        ...(snap.version.cron ? { cron: snap.version.cron } : {}),
+        ...(snap.version.timezone ? { timezone: snap.version.timezone } : {}),
+        nodes,
+        edges,
+      }));
+      setSnap(updated);
+      setNodes(updated.version.nodes);
+      setEdges(updated.version.edges);
+      setNotice(`Saved v${updated.version.version}.`);
+    } catch (cause) { setError(message(cause)); }
+    finally { setBusy(false); }
+  }
+
+  async function togglePause() {
+    setBusy(true); setError(undefined);
+    try {
+      const next = await api.json<WorkflowSnapshot>(`${basePath}/${snap.workflow.status === "paused" ? "resume" : "pause"}`, post());
+      setSnap(next);
+      setNotice(next.workflow.status === "paused" ? "Workflow paused." : "Workflow active.");
+    } catch (cause) { setError(message(cause)); }
+    finally { setBusy(false); }
+  }
+
+  async function runNow() {
+    setBusy(true); setError(undefined);
+    try {
+      const run = await api.json<Run>(`${basePath}/run`, post());
+      setNotice("Workflow run queued.");
+      onRunStarted?.(run);
+    } catch (cause) { setError(message(cause)); }
+    finally { setBusy(false); }
+  }
+
+  const missingConns = snap.missingConnections ?? [];
+  const missingInputs = validation.ok ? validation.missingInputs : [];
+
+  return <section aria-label={`Workflow ${snap.version.name}`} data-testid="workflow-card" data-workflow-version={snap.version.version} className="w-full max-w-4xl rounded-2xl border bg-card p-3 text-sm shadow-xs">
+    <header className="flex flex-wrap items-center gap-2 border-b pb-2.5">
+      <div className="min-w-48 flex-1">
+        <h3 className="flex flex-wrap items-center gap-2 font-semibold">
+          <span>{snap.version.name}</span>
+          <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">v{snap.version.version}</span>
+          {executedVersion !== snap.version.version && (
+            <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-700 dark:text-amber-300">last run v{executedVersion}</span>
+          )}
+          <span className="rounded-full bg-muted px-2 py-0.5 text-xs capitalize text-muted-foreground">{snap.workflow.status}</span>
+        </h3>
+        {snap.version.cron && (
+          <p className="mt-0.5 flex items-center gap-1 text-xs text-muted-foreground">
+            <Clock className="size-3.5" /> {snap.version.cron} ({snap.version.timezone ?? "UTC"})
+          </p>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button type="button" size="xs" variant="outline" aria-label="Toggle graph or list view" onClick={() => setView(view === "graph" ? "list" : "graph")}>
+          {view === "graph" ? <><List className="size-3.5" /> List</> : <><Network className="size-3.5" /> Graph</>}
+        </Button>
+        {view === "graph" && <span className="hidden items-center gap-1 md:inline-flex">
+          <Button type="button" size="xs" variant="ghost" aria-label="Zoom out workflow" onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.1).toFixed(1))))}><ZoomOut className="size-3.5" /></Button>
+          <span className="text-[11px] tabular-nums text-muted-foreground">{Math.round(zoom * 100)}%</span>
+          <Button type="button" size="xs" variant="ghost" aria-label="Zoom in workflow" onClick={() => setZoom((z) => Math.min(1.4, Number((z + 0.1).toFixed(1))))}><ZoomIn className="size-3.5" /></Button>
+        </span>}
+        <Button type="button" size="xs" variant="outline" disabled={busy || !dirty} onClick={() => void save()}><Save className="size-3.5" /> Save</Button>
+        <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => void togglePause()}>
+          {snap.workflow.status === "paused" ? <><Play className="size-3.5" /> Resume</> : <><Pause className="size-3.5" /> Pause</>}
+        </Button>
+        <Button type="button" size="xs" disabled={busy || dirty} onClick={() => void runNow()}><Play className="size-3.5" /> Run</Button>
+      </div>
+    </header>
+
+    {(missingConns.length > 0 || missingInputs.length > 0) && (
+      <div className="mt-2 space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/10 p-2 text-xs text-amber-800 dark:text-amber-200">
+        {missingConns.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Missing app connection(s): {missingConns.join(", ")}. Connect them in Apps before running.</p>}
+        {missingInputs.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Needed before activation: {missingInputs.join("; ")}</p>}
+      </div>
+    )}
+
+    <div className={`mt-3 overflow-x-auto rounded-xl bg-muted/40 p-2 ${view === "list" ? "hidden" : "hidden md:block"}`}>
+      <div style={{ width: canvasW * zoom, height: canvasH * zoom }}>
+        <div className="relative origin-top-left" style={{ width: canvasW, height: canvasH, transform: `scale(${zoom})` }}>
+          <svg width={canvasW} height={canvasH} className="pointer-events-none absolute inset-0" aria-hidden>
+            <defs>
+              <marker id={`arrow-${snap.workflow.id}`} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                <path d="M0,0 L8,4 L0,8 Z" className="fill-muted-foreground" />
+              </marker>
+            </defs>
+            {edges.map((edge) => {
+              const fromEntry = nodeMap.get(edge.from);
+              const toEntry = nodeMap.get(edge.to);
+              if (!fromEntry || !toEntry) return null;
+              const p1 = nodePosition(fromEntry.node, fromEntry.index);
+              const p2 = nodePosition(toEntry.node, toEntry.index);
+              const x1 = p1.x + NODE_W;
+              const y1 = p1.y + NODE_H / 2;
+              const x2 = p2.x;
+              const y2 = p2.y + NODE_H / 2;
+              const mx = (x1 + x2) / 2;
+              return <path key={edge.id} d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`} fill="none" strokeWidth="2" className="stroke-muted-foreground/70" markerEnd={`url(#arrow-${snap.workflow.id})`} />;
+            })}
+          </svg>
+          {nodes.map((node, index) => {
+            const pos = nodePosition(node, index);
+            const active = node.id === selectedId;
+            const st = stepStatus.get(node.id);
+            const missing = node.app ? missingConns.includes(node.app) : false;
+            return <button
+              key={node.id}
+              type="button"
+              onClick={() => setSelectedId(node.id)}
+              style={{ left: pos.x, top: pos.y, width: NODE_W, height: NODE_H }}
+              aria-pressed={active}
+              className={`absolute flex flex-col justify-center rounded-xl border bg-card px-2.5 py-1.5 text-left shadow-xs transition ${active ? "border-primary ring-2 ring-primary/25" : "border-border hover:border-primary/50"} ${missing ? "border-amber-500" : ""}`}
+            >
+              <span className="flex items-center gap-1.5 truncate text-xs font-medium">
+                {node.app && appSvg.has(node.app) && svgName[node.app] && (
+                  <Image unoptimized src={`/art/apps/${svgName[node.app]}.svg`} width={14} height={14} alt="" className="size-3.5 shrink-0" />
+                )}
+                <span className="truncate">{node.label}</span>
+              </span>
+              <span className="mt-0.5 flex items-center gap-1 text-[10px] text-muted-foreground">
+                <span>{node.kind}</span>
+                {st && <span className="rounded bg-muted px-1 font-medium">{statusLabel[st]}</span>}
+                {st === "completed" && <CheckCircle2 className="size-3 text-emerald-600" />}
+              </span>
+            </button>;
+          })}
+        </div>
+      </div>
+    </div>
+
+    <ol aria-label="Workflow steps" className={`mt-3 space-y-2 ${view === "list" ? "block" : "md:hidden"}`}>
+      {orderedIds.map((id, idx) => {
+        const entry = nodeMap.get(id);
+        if (!entry) return null;
+        const { node } = entry;
+        const st = stepStatus.get(node.id);
+        return <li key={node.id}>
+          <button type="button" onClick={() => setSelectedId(node.id)} aria-pressed={node.id === selectedId}
+            className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs ${node.id === selectedId ? "border-primary bg-muted/60" : "border-border"}`}>
+            <span className="font-medium">{idx + 1}. {node.label}</span>
+            <span className="text-muted-foreground">{st ? statusLabel[st] : node.kind}</span>
+          </button>
+        </li>;
+      })}
+    </ol>
+
+    {selected && (
+      <div className="mt-3 rounded-xl border bg-muted/30 p-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex flex-1 items-center gap-1.5 min-w-44">
+            <span className="text-muted-foreground">Label</span>
+            <Input aria-label="Node label" className="h-8 text-xs" value={selected.label} onChange={(e) => updateNode(selected.id, { label: e.target.value })} />
+          </label>
+          {selected.capability === "drive.search" && (
+            <label className="flex flex-1 items-center gap-1.5 min-w-44">
+              <span className="text-muted-foreground">Query</span>
+              <Input aria-label="Drive query" className="h-8 text-xs" value={String(selected.config.query ?? "")} onChange={(e) => updateNode(selected.id, { config: { ...selected.config, query: e.target.value } })} />
+            </label>
+          )}
+          {selected.capability === "slack.message.post" && (
+            <label className="flex flex-1 items-center gap-1.5 min-w-44">
+              <span className="text-muted-foreground">Channel</span>
+              <Input aria-label="Slack channel" placeholder="C01234ABC" className="h-8 text-xs" value={String(selected.config.channel ?? "")} onChange={(e) => updateNode(selected.id, { config: { ...selected.config, channel: e.target.value } })} />
+            </label>
+          )}
+          {selected.capability === "notion.blocks.append" && (
+            <label className="flex flex-1 items-center gap-1.5 min-w-44">
+              <span className="text-muted-foreground">Page ID</span>
+              <Input aria-label="Notion page ID" className="h-8 text-xs" value={String(selected.config.pageId ?? "")} onChange={(e) => updateNode(selected.id, { config: { ...selected.config, pageId: e.target.value } })} />
+            </label>
+          )}
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <Link2 className="size-3.5 text-muted-foreground" />
+          <select aria-label="Connect to node" className="h-8 rounded-md border bg-background px-2 text-xs" value={connectTo} onChange={(e) => setConnectTo(e.target.value)}>
+            <option value="">Connect outgoing edge to…</option>
+            {nodes.filter((n) => n.id !== selected.id).map((n) => <option key={n.id} value={n.id}>{n.label}</option>)}
+          </select>
+          <Button type="button" size="xs" variant="outline" disabled={!connectTo} onClick={addEdge}><Plus className="size-3.5" /> Connect</Button>
+          {edges.filter((e) => e.from === selected.id).map((edge) => (
+            <span key={edge.id} className="inline-flex items-center gap-1 rounded-full bg-background px-2 py-0.5 border">
+              → {nodeMap.get(edge.to)?.node.label ?? edge.to}
+              <button type="button" aria-label={`Disconnect ${selected.label} from ${edge.to}`} onClick={() => removeEdge(edge.id)}><Trash2 className="size-3 text-muted-foreground hover:text-destructive" /></button>
+            </span>
+          ))}
+        </div>
+      </div>
+    )}
+
+    {!validation.ok && <p role="alert" className="mt-2 text-xs text-destructive">{validation.errors.join(" ")}</p>}
+    {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
+    {notice && <p role="status" className="mt-2 text-xs text-emerald-700 dark:text-emerald-400">{notice}</p>}
+  </section>;
+}

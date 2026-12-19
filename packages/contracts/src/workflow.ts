@@ -1,6 +1,6 @@
 /** Shared visual workflow graph types and pure DAG validation logic. */
 import type { AppId, CapabilityId } from "./apps.js";
-import { CAPABILITY_BY_ID } from "./apps.js";
+import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 
 export type WorkflowNodeKind = "trigger" | "action" | "summarize" | "approval";
 export type WorkflowStatus = "draft" | "active" | "paused" | "archived";

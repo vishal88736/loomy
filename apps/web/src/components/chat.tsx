@@ -1,6 +1,7 @@
 "use client";
 /** A durable run ID is created before subscription. Navigating away never cancels the run. */
 import { ApprovalCard, QuestionCard } from "./chat-decisions";
+import { WorkflowCard } from "./workflow-card";
 import { Dictation } from "./dictation";
 import { memo, useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, Mic, Paperclip, X, LoaderCircle, Monitor, Square } from "lucide-react";
@@ -118,7 +119,7 @@ export function Chat({ header, api, bot, fixture, showDetails, onCloseDetails, o
           onNearTop={history.data?.before && !history.olderError ? history.loadOlder : undefined}
           scrollClassName="overflow-auto [overflow-anchor:none] scroll-pt-20 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" className="mx-auto w-full max-w-4xl gap-6 px-4 pt-20 pb-5" style={{ "--chat-avatar-color": (bot.avatar ?? defaultAvatar).color } as CSSProperties}>
           {runs?.map((run, index) => <RunCard key={run.id} api={api} bot={bot} run={run} onImage={setPreview}
-            onReply={selectReply} previousAt={runs[index - 1]?.createdAt ?? history.data?.previousCreatedAt} />)}
+            onReply={selectReply} onRunStarted={history.addRun} previousAt={runs[index - 1]?.createdAt ?? history.data?.previousCreatedAt} />)}
           {pending && <ThinkingIndicator bot={bot} state="thinking" label="Thinking…" />}
         </ConversationContent>}
       {history.loadingOlder && <span role="status" className="chat-loading pointer-events-none absolute inset-x-0 top-16 mx-auto w-fit rounded-full bg-card px-3 py-1 text-xs shadow-sm">Loading earlier messages…</span>}
@@ -220,9 +221,9 @@ function ThinkingIndicator({ bot, state, label, children }: { bot: Bot; state: "
   </div>;
 }
 
-const RunCard = memo(function RunCard({ api, bot, run, onImage, onReply, previousAt }: {
+const RunCard = memo(function RunCard({ api, bot, run, onImage, onReply, onRunStarted, previousAt }: {
   api: ApiClient; bot: Bot; run: ChatRun; onImage: (path: string) => void;
-  onReply: (quote: ReplyQuote) => void; previousAt?: string;
+  onReply: (quote: ReplyQuote) => void; onRunStarted: (run: Run) => void; previousAt?: string;
 }) {
   const { events, connection, failure } = useRunEvents(api, run);
   const [actionError, setActionError] = useState<string>();
@@ -238,6 +239,8 @@ const RunCard = memo(function RunCard({ api, bot, run, onImage, onReply, previou
   const approvals = new Map<string, Approval>();
   for (const event of events) if (event.type === "approval") approvals.set(event.approval.id, event.approval);
   for (const approval of Object.values(overrides ?? {})) if (approvals.get(approval.id)?.status === "pending") approvals.set(approval.id, approval);
+  const workflows = events.flatMap((event) => event.type === "workflow" ? [event.workflow] : []);
+  const latestWorkflowById = new Map(workflows.map((wf) => [wf.workflow.id, wf]));
   const errors = events.flatMap((event) => event.type === "error" ? [event.message] : []);
   const terminal = terminalStatuses.has(currentStatus);
   async function stop() {
@@ -271,6 +274,7 @@ const RunCard = memo(function RunCard({ api, bot, run, onImage, onReply, previou
       active={currentStatus === "waiting" && !stopping}
       submit={answer => api.json(`${runPath(bot.id, run.id)}/questions/${encodeURIComponent(part.id)}`, post(answer))} />)}
     {Array.from(approvals.values()).map((approval) => <ApprovalCard key={approval.id} approval={approval} decide={(approved) => decide(approval, approved)} />)}
+    {Array.from(latestWorkflowById.values()).map((wf) => <WorkflowCard key={`${wf.workflow.id}-${wf.version.version}-${wf.latestRun?.id ?? "draft"}-${wf.latestRun?.status ?? ""}`} api={api} botId={bot.id} initial={wf} onRunStarted={onRunStarted} />)}
     {terminal && currentStatus !== "completed" && <p className="text-xs capitalize text-muted-foreground">{currentStatus}</p>}
     {connection === "reconnecting" && <p className="text-xs text-muted-foreground">Reconnecting…</p>}
     {connection === "connecting" && terminal && !parts.length && <p className="chat-loading text-xs text-muted-foreground">Loading reply…</p>}
