@@ -339,3 +339,68 @@ test("F06: ConnectionService and ComposioClient enforce callback identity, repla
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("F06: verifyCallback rechecks expiry after async status lookup without breaking connected accounts", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-f06-cb-exp-"));
+  const start = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  let nextAcct = 1;
+  let tickOnStatus = false;
+  const statuses = new Map<string, string>();
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/v3.1/tool_router/session") return Response.json({ session_id: `trs_${nextAcct}` });
+    if (url.pathname.endsWith("/link")) {
+      const id = `ca_${nextAcct++}`;
+      statuses.set(id, "INITIATED");
+      return Response.json({ connected_account_id: id, redirect_url: `https://connect.composio.dev/link/${id}` });
+    }
+    if (url.pathname === "/api/v3.1/connected_accounts") {
+      const id = url.searchParams.get("connected_account_ids") ?? "";
+      const toolkit = url.searchParams.get("toolkit_slugs") ?? "";
+      if (tickOnStatus && id === "ca_2") t.mock.timers.tick(16 * 60_000);
+      return Response.json({
+        items: statuses.has(id)
+          ? [{ id, status: statuses.get(id), toolkit: { slug: toolkit }, is_disabled: false, auth_config: { is_disabled: false } }]
+          : [],
+      });
+    }
+    if (url.pathname === "/api/v3.1/tools/execute/proxy") {
+      const body = JSON.parse(String(init?.body)) as { endpoint: string };
+      return Response.json({ status: 200, data: { ok: true, endpoint: body.endpoint } });
+    }
+    return new Response(null, { status: 404 });
+  };
+  try {
+    const client = new ComposioClient("fake-key", fetcher);
+    const service = new ConnectionService(new FixtureStore(dir), client);
+
+    // Account 1 (Slack) completes authorization and becomes connected.
+    const slack = await service.connect("alice", "slack");
+    statuses.set("ca_1", "ACTIVE");
+    assert.equal((await service.get("alice", slack.id)).status, "connected");
+
+    // Account 2 (GitHub) crosses expiry DURING the awaited status call in verifyCallback.
+    const github = await service.connect("alice", "github");
+    assert.equal(github.status, "pending");
+    statuses.set("ca_2", "ACTIVE");
+    tickOnStatus = true;
+    const cbState = await client.verifyCallback(
+      "alice",
+      { ownerId: "alice", app: "github", providerAccountId: "ca_2", expiresAt: start + 15 * 60_000 },
+      { ownerId: "alice", accountId: "ca_2", toolkitSlug: "github" },
+    );
+    assert.equal(cbState, "revoked");
+    tickOnStatus = false;
+
+    // Separate production polling path confirms the expired pending attempt revokes, while Slack stays usable.
+    assert.equal((await service.get("alice", github.id)).status, "revoked");
+    assert.equal((await service.get("alice", slack.id)).status, "connected");
+    const proxyRes = await service.runWithConnection("alice", slack.id, (account) =>
+      client.proxy("alice", account.providerAccountId!, "slack", "https://slack.com/api/conversations.replies?channel=C1&ts=1", "GET"));
+    assert.deepEqual(proxyRes, { ok: true, endpoint: "https://slack.com/api/conversations.replies?channel=C1&ts=1" });
+  } finally {
+    t.mock.timers.reset();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

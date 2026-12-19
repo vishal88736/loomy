@@ -138,7 +138,10 @@ export class ComposioClient implements AccountBroker {
       throw new ProviderError(409, "Authorization toolkit did not match the requested app");
     }
     if (Date.now() >= attempt.expiresAt) return "revoked";
-    return (await this.status(ownerId, attempt.providerAccountId, attempt.app)) ?? "revoked";
+    const observed = await this.status(ownerId, attempt.providerAccountId, attempt.app);
+    // Re-check expiry after async lookup so slow responses cannot promote an expired attempt.
+    if (Date.now() >= attempt.expiresAt) return "revoked";
+    return observed ?? "revoked";
   }
 
   async revoke(ownerId: string, accountId: string, app: AppId = "gmail") {
