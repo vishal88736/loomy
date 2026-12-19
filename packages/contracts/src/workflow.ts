@@ -1,6 +1,6 @@
 /** Shared visual workflow graph types and pure DAG validation logic. */
 import type { AppId, CapabilityId } from "./apps.js";
-import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
+import { CAPABILITY_BY_ID, isAppId, isCapabilityId } from "@loomy/contracts/apps";
 
 export type WorkflowNodeKind = "trigger" | "action" | "summarize" | "approval";
 export type WorkflowStatus = "draft" | "active" | "paused" | "archived";
@@ -330,4 +330,179 @@ export function validateWorkflowGraph(
   }
 
   return { ok: true, order, missingInputs };
+}
+
+export const WORKFLOW_NODE_KINDS = ["trigger", "action", "summarize", "approval"] as const;
+export const WORKFLOW_DATA_TYPES = ["schedule", "events", "files", "items", "text", "approval", "any"] as const;
+export const WORKFLOW_DRAFT_STATUSES = ["draft", "active"] as const;
+export const WORKFLOW_INPUT_LIMITS = {
+  maxNameLength: 120,
+  maxCronLength: 120,
+  maxTimezoneLength: 100,
+  maxIdLength: 64,
+  maxLabelLength: 120,
+  maxNodes: 25,
+  maxEdges: 40,
+} as const;
+
+export type WorkflowDraftInput = Omit<WorkflowVersion, "version" | "createdAt"> & {
+  status?: "draft" | "active";
+};
+
+export type WorkflowUpdateInput = Omit<WorkflowVersion, "version" | "createdAt"> & {
+  expectedVersion: number;
+};
+
+type ParseResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasOnlyKeys(record: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+  return Object.keys(record).every((key) => allowed.has(key));
+}
+
+function readBoundedString(value: unknown, label: string, max: number, trim = false): ParseResult<string> {
+  if (typeof value !== "string") return { ok: false, error: `Invalid ${label}` };
+  const normalized = trim ? value.trim() : value;
+  if (!normalized || normalized.length > max) return { ok: false, error: `Invalid ${label}` };
+  return { ok: true, value: normalized };
+}
+
+const DRAFT_KEYS = new Set(["name", "cron", "timezone", "status", "nodes", "edges"]);
+const UPDATE_KEYS = new Set(["name", "cron", "timezone", "expectedVersion", "nodes", "edges"]);
+const NODE_KEYS = new Set(["id", "kind", "label", "app", "capability", "config", "position"]);
+const EDGE_KEYS = new Set(["id", "from", "fromOutput", "to", "toInput", "dataType"]);
+const NODE_KIND_SET = new Set<string>(WORKFLOW_NODE_KINDS);
+const DATA_TYPE_SET = new Set<string>(WORKFLOW_DATA_TYPES);
+const DRAFT_STATUS_SET = new Set<string>(WORKFLOW_DRAFT_STATUSES);
+
+function parseWorkflowBody(record: Record<string, unknown>): ParseResult<Omit<WorkflowVersion, "version" | "createdAt">> {
+  const name = readBoundedString(record.name, "workflow name", WORKFLOW_INPUT_LIMITS.maxNameLength, true);
+  if (!name.ok) return name;
+
+  let cron: string | undefined;
+  if (record.cron !== undefined) {
+    const parsed = readBoundedString(record.cron, "cron", WORKFLOW_INPUT_LIMITS.maxCronLength, true);
+    if (!parsed.ok) return parsed;
+    cron = parsed.value;
+  }
+
+  let timezone: string | undefined;
+  if (record.timezone !== undefined) {
+    const parsed = readBoundedString(record.timezone, "timezone", WORKFLOW_INPUT_LIMITS.maxTimezoneLength, true);
+    if (!parsed.ok) return parsed;
+    timezone = parsed.value;
+  }
+
+  if (!Array.isArray(record.nodes) || record.nodes.length < 1 || record.nodes.length > WORKFLOW_INPUT_LIMITS.maxNodes) {
+    return { ok: false, error: "Invalid workflow nodes" };
+  }
+  const nodes: WorkflowNode[] = [];
+  for (const rawNode of record.nodes) {
+    if (!isPlainObject(rawNode) || !hasOnlyKeys(rawNode, NODE_KEYS)) return { ok: false, error: "Invalid workflow node" };
+    const id = readBoundedString(rawNode.id, "node id", WORKFLOW_INPUT_LIMITS.maxIdLength);
+    if (!id.ok) return id;
+    if (typeof rawNode.kind !== "string" || !NODE_KIND_SET.has(rawNode.kind)) return { ok: false, error: "Invalid node kind" };
+    const label = readBoundedString(rawNode.label, "node label", WORKFLOW_INPUT_LIMITS.maxLabelLength, true);
+    if (!label.ok) return label;
+    if (rawNode.app !== undefined && !isAppId(rawNode.app)) return { ok: false, error: "Unknown app" };
+    if (rawNode.capability !== undefined && !isCapabilityId(rawNode.capability)) return { ok: false, error: "Unknown capability" };
+    let config: Record<string, unknown> = {};
+    if (rawNode.config !== undefined) {
+      if (!isPlainObject(rawNode.config)) return { ok: false, error: "Invalid node config" };
+      config = rawNode.config;
+    }
+    let position: { x: number; y: number } | undefined;
+    if (rawNode.position !== undefined) {
+      if (!isPlainObject(rawNode.position) || !hasOnlyKeys(rawNode.position, new Set(["x", "y"])) ||
+          typeof rawNode.position.x !== "number" || !Number.isFinite(rawNode.position.x) ||
+          typeof rawNode.position.y !== "number" || !Number.isFinite(rawNode.position.y)) {
+        return { ok: false, error: "Invalid node position" };
+      }
+      position = { x: rawNode.position.x, y: rawNode.position.y };
+    }
+    nodes.push({
+      id: id.value,
+      kind: rawNode.kind as WorkflowNodeKind,
+      label: label.value,
+      ...(rawNode.app !== undefined ? { app: rawNode.app } : {}),
+      ...(rawNode.capability !== undefined ? { capability: rawNode.capability } : {}),
+      config,
+      ...(position ? { position } : {}),
+    });
+  }
+
+  if (!Array.isArray(record.edges) || record.edges.length > WORKFLOW_INPUT_LIMITS.maxEdges) {
+    return { ok: false, error: "Invalid workflow edges" };
+  }
+  const edges: WorkflowEdge[] = [];
+  for (const rawEdge of record.edges) {
+    if (!isPlainObject(rawEdge) || !hasOnlyKeys(rawEdge, EDGE_KEYS)) return { ok: false, error: "Invalid workflow edge" };
+    const id = readBoundedString(rawEdge.id, "edge id", WORKFLOW_INPUT_LIMITS.maxIdLength);
+    const from = readBoundedString(rawEdge.from, "edge from", WORKFLOW_INPUT_LIMITS.maxIdLength);
+    const fromOutput = readBoundedString(rawEdge.fromOutput, "edge fromOutput", WORKFLOW_INPUT_LIMITS.maxIdLength);
+    const to = readBoundedString(rawEdge.to, "edge to", WORKFLOW_INPUT_LIMITS.maxIdLength);
+    const toInput = readBoundedString(rawEdge.toInput, "edge toInput", WORKFLOW_INPUT_LIMITS.maxIdLength);
+    if (!id.ok || !from.ok || !fromOutput.ok || !to.ok || !toInput.ok) {
+      return { ok: false, error: "Invalid workflow edge" };
+    }
+    if (rawEdge.dataType !== undefined && (typeof rawEdge.dataType !== "string" || !DATA_TYPE_SET.has(rawEdge.dataType))) {
+      return { ok: false, error: "Invalid edge dataType" };
+    }
+    edges.push({
+      id: id.value,
+      from: from.value,
+      fromOutput: fromOutput.value,
+      to: to.value,
+      toInput: toInput.value,
+      ...(rawEdge.dataType !== undefined ? { dataType: rawEdge.dataType as WorkflowDataType } : {}),
+    });
+  }
+
+  return {
+    ok: true,
+    value: {
+      name: name.value,
+      ...(cron !== undefined ? { cron } : {}),
+      ...(timezone !== undefined ? { timezone } : {}),
+      nodes,
+      edges,
+    },
+  };
+}
+
+/** Shared strict parser for creating a workflow draft or active workflow. */
+export function parseWorkflowDraftInput(raw: unknown): ParseResult<WorkflowDraftInput> {
+  if (!isPlainObject(raw) || !hasOnlyKeys(raw, DRAFT_KEYS)) return { ok: false, error: "Invalid workflow payload" };
+  if (raw.status !== undefined && (typeof raw.status !== "string" || !DRAFT_STATUS_SET.has(raw.status))) {
+    return { ok: false, error: "Invalid workflow status" };
+  }
+  const base = parseWorkflowBody(raw);
+  if (!base.ok) return base;
+  return {
+    ok: true,
+    value: {
+      ...base.value,
+      ...(raw.status !== undefined ? { status: raw.status as "draft" | "active" } : {}),
+    },
+  };
+}
+
+/** Shared strict parser for updating a workflow version with optimistic concurrency. */
+export function parseWorkflowUpdateInput(raw: unknown): ParseResult<WorkflowUpdateInput> {
+  if (!isPlainObject(raw) || !hasOnlyKeys(raw, UPDATE_KEYS)) return { ok: false, error: "Invalid workflow update payload" };
+  if (typeof raw.expectedVersion !== "number" || !Number.isSafeInteger(raw.expectedVersion) || raw.expectedVersion < 1) {
+    return { ok: false, error: "Invalid expectedVersion" };
+  }
+  const base = parseWorkflowBody(raw);
+  if (!base.ok) return base;
+  return {
+    ok: true,
+    value: {
+      ...base.value,
+      expectedVersion: raw.expectedVersion,
+    },
+  };
 }

@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { validateWorkflowGraph } from "@loomy/contracts/workflow";
+import { parseWorkflowDraftInput, parseWorkflowUpdateInput, validateWorkflowGraph } from "@loomy/contracts/workflow";
 import type { WorkflowVersion } from "@loomy/contracts";
 import { ConnectionService, FixtureStore, ProviderError } from "@loomy/providers";
 import { dispatchOccurrence, newOwnerState } from "./state.js";
@@ -80,6 +80,27 @@ describe("D1 workflow graph validation", () => {
     const state = newOwnerState();
     expect(state.workflows).toBeUndefined();
     expect(state.workflowVersions).toBeUndefined();
+  });
+
+  test("F10: shared workflow input parsers enforce strict keys, bounds, app/capability checks and expectedVersion", () => {
+    const valid = {
+      name: "  Daily brief  ",
+      nodes: [{ id: "trigger", kind: "trigger", label: "Daily" }],
+      edges: [],
+    };
+    const parsedDraft = parseWorkflowDraftInput(valid);
+    expect(parsedDraft.ok).toBe(true);
+    if (parsedDraft.ok) {
+      expect(parsedDraft.value.name).toBe("Daily brief");
+      expect(parsedDraft.value.nodes[0]?.config).toEqual({});
+    }
+    expect(parseWorkflowDraftInput({ ...valid, extra: true }).ok).toBe(false);
+    expect(parseWorkflowDraftInput({ ...valid, nodes: [{ id: "a", kind: "action", label: "Bad", app: "nope" }] }).ok).toBe(false);
+    expect(parseWorkflowDraftInput({ ...valid, nodes: [{ id: "a", kind: "action", label: "Bad", capability: "nope" }] }).ok).toBe(false);
+    expect(parseWorkflowDraftInput({ ...valid, nodes: [{ id: "a", kind: "trigger", label: "Bad", position: { x: Infinity, y: 0 } }] }).ok).toBe(false);
+    expect(parseWorkflowUpdateInput({ ...valid, expectedVersion: 0 }).ok).toBe(false);
+    expect(parseWorkflowUpdateInput({ ...valid, expectedVersion: 2, status: "active" }).ok).toBe(false);
+    expect(parseWorkflowUpdateInput({ ...valid, expectedVersion: 2 }).ok).toBe(true);
   });
 
   test("F08: type-compatible cycle and incompatible edge return distinct errors", () => {

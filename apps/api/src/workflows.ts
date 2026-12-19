@@ -1,13 +1,16 @@
-/** Owner-scoped visual workflow CRUD, natural-language planner, DAG executor, and schedule integration. */
+/** Owner-scoped visual workflow CRUD, DAG executor, and approval-gate orchestration. */
 import { randomUUID } from "node:crypto";
 import { CronExpressionParser } from "cron-parser";
-import type { AppId, CapabilityId, Workflow, WorkflowEdge, WorkflowNode, WorkflowRun, WorkflowSnapshot, WorkflowStatus, WorkflowVersion, StepRun } from "@loomy/contracts";
+import type { AppId, Workflow, WorkflowEdge, WorkflowNode, WorkflowRun, WorkflowSnapshot, WorkflowStatus, WorkflowVersion, StepRun } from "@loomy/contracts";
 import { validateWorkflowGraph } from "@loomy/contracts/workflow";
-import { APP_BY_ID, CAPABILITY_BY_ID } from "@loomy/contracts/apps";
-import { describeSchedule, describeTimeZone } from "@loomy/contracts/schedule";
+import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import { executeCapability, invokeAdapter, ProviderError, type ConnectionService } from "@loomy/providers";
-import { resolveOwnerConnection, stageBoundWrite, validateDestination } from "./tools.js";
+import { resolveOwnerConnection, stageBoundWrite } from "./tools.js";
 import { emit, type OwnerState, setStatus, validateTimezone } from "./state.js";
+import { dayWindowInTimezone, planWorkflowFromChat } from "./workflow-planner.js";
+import { extractPortValue, formatApprovalPreview, resolveWriteRequest, summarizeUpstream } from "./workflow-ports.js";
+
+export { dayWindowInTimezone, planWorkflowFromChat };
 
 export class WorkflowConflictError extends Error {
   constructor(readonly status: number, message: string) {
@@ -208,179 +211,6 @@ export function setWorkflowStatus(
   return snapshotFor(state, workflow);
 }
 
-const timeRe = /\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i;
-
-function parseTime(text: string): { hour: number; minute: number } | undefined {
-  const m = timeRe.exec(text);
-  if (!m) return undefined;
-  const rawHour = Number(m[1]);
-  const minute = Number(m[2] ?? "0");
-  const period = m[3].toLowerCase();
-  if (rawHour < 1 || rawHour > 12 || minute > 59) return undefined;
-  return { hour: (rawHour % 12) + (period === "pm" ? 12 : 0), minute };
-}
-
-function parseZone(text: string): string {
-  if (/asia\/kolkata|india(?:n standard)?|\bist\b/i.test(text)) return "Asia/Kolkata";
-  if (/\butc\b/i.test(text)) return "UTC";
-  const match = /\b([A-Za-z_]+\/[A-Za-z_+-]+)\b/.exec(text);
-  if (match) {
-    try { validateTimezone(match[1]); return match[1]; } catch { /* ignore */ }
-  }
-  return "Asia/Kolkata";
-}
-
-function extractSlackChannel(text: string): string | undefined {
-  const m = /\b([CGD][A-Z0-9]{4,32})\b/.exec(text);
-  return m?.[1];
-}
-
-function extractNotionPage(text: string): string | undefined {
-  const m = /\bpage\s+([A-Za-z0-9-]{8,64})\b/i.exec(text);
-  return m?.[1];
-}
-
-function extractDriveQuery(text: string): string {
-  // Match paired double quotes or whitespace-delimited single quotes so apostrophes (e.g. "today's") are ignored.
-  const quoted = /"([^"]{2,100})"|(?:^|\s)'([^']{2,100})'(?=\s|[.,;!?]|$)/.exec(text);
-  return (quoted?.[1] ?? quoted?.[2] ?? "").trim();
-}
-
-/** Compute ISO UTC bounds for "today" in the given IANA timezone. */
-export function dayWindowInTimezone(timeZone: string, now = new Date()): { timeMin: string; timeMax: string; timeZone: string } {
-  const safeZone = (() => {
-    try { validateTimezone(timeZone); return timeZone; } catch { return "UTC"; }
-  })();
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: safeZone, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-  }).formatToParts(now);
-  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
-  const localAsUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second"));
-  const offsetMs = localAsUtc - now.getTime();
-  const startUtc = new Date(Date.UTC(get("year"), get("month") - 1, get("day"), 0, 0, 0) - offsetMs);
-  const endUtc = new Date(startUtc.getTime() + 86_400_000 - 1);
-  return { timeMin: startUtc.toISOString(), timeMax: endUtc.toISOString(), timeZone: safeZone };
-}
-
-function extractPortValue(node: WorkflowNode | undefined, rawOutput: unknown, port: string): unknown {
-  if (rawOutput === null || typeof rawOutput !== "object" || Array.isArray(rawOutput)) return rawOutput;
-  const record = rawOutput as Record<string, unknown>;
-  if (port in record) return record[port];
-  if (node?.kind === "trigger" && port === "tick") return rawOutput;
-  if (node?.kind === "approval" && port === "approved") return Boolean(record.approved);
-  if (port === "result" || port === "items" || port === "input") return rawOutput;
-  return undefined;
-}
-
-/** Deterministic planner translating the canonical workflow prompt and follow-up edits into validated graphs. */
-export function planWorkflowFromChat(
-  prompt: string,
-  latest?: WorkflowSnapshot,
-):
-  | { kind: "create"; draft: Omit<WorkflowVersion, "version" | "createdAt">; reply: string }
-  | { kind: "update"; workflowId: string; expectedVersion: number; draft: Omit<WorkflowVersion, "version" | "createdAt">; reply: string }
-  | undefined {
-  const text = prompt.trim();
-
-  // Follow-up edit 1: "move this to 10 AM" / "change time to 10:30 AM"
-  if (latest && /\b(?:move|change|reschedule)\b.*\bto\b/i.test(text) && timeRe.test(text)) {
-    const t = parseTime(text);
-    if (!t) return undefined;
-    const prevCron = (latest.version.cron ?? "0 9 * * 1-5").split(/\s+/);
-    const nextCron = `${t.minute} ${t.hour} ${prevCron[2] ?? "*"} ${prevCron[3] ?? "*"} ${prevCron[4] ?? "1-5"}`;
-    const tz = latest.version.timezone ?? "Asia/Kolkata";
-    const friendly = `${describeSchedule(nextCron)} (${describeTimeZone(tz)})`;
-    const nodes = latest.version.nodes.map((node) =>
-      node.kind === "trigger"
-        ? { ...node, label: friendly, config: { ...node.config, cron: nextCron, timezone: tz } }
-        : node,
-    );
-    return {
-      kind: "update",
-      workflowId: latest.workflow.id,
-      expectedVersion: latest.workflow.currentVersion,
-      draft: { name: latest.version.name, cron: nextCron, timezone: tz, nodes, edges: latest.version.edges },
-      reply: `Updated workflow **${latest.version.name}** (v${latest.workflow.currentVersion + 1}) to run ${friendly}.`,
-    };
-  }
-
-  // Follow-up edit 2: "replace Slack with a Notion page"
-  if (latest && /\breplace\s+slack\s+with\b.*\bnotion\b/i.test(text)) {
-    const pageId = extractNotionPage(text);
-    const nodes = latest.version.nodes.map((node) =>
-      node.app === "slack"
-        ? {
-            ...node,
-            label: "Notion page append",
-            app: "notion" as const,
-            capability: "notion.blocks.append" as const,
-            config: pageId ? { pageId } : {},
-          }
-        : node,
-    );
-    const notionId = nodes.find((n) => n.app === "notion")?.id;
-    const edges = latest.version.edges.map((edge) =>
-      edge.to === notionId
-        ? { ...edge, toInput: "content" }
-        : edge,
-    );
-    const missingText = pageId ? "" : " Provide the target Notion page ID before activating or running.";
-    return {
-      kind: "update",
-      workflowId: latest.workflow.id,
-      expectedVersion: latest.workflow.currentVersion,
-      draft: { name: latest.version.name, cron: latest.version.cron, timezone: latest.version.timezone, nodes, edges },
-      reply: `Replaced Slack with **Notion page append**${pageId ? ` (${pageId})` : ""} in **${latest.version.name}** (v${latest.workflow.currentVersion + 1}).${missingText}`,
-    };
-  }
-
-  // Creation: multi-app connected workflow (Calendar + Drive -> Summary -> Approval -> Slack/Notion)
-  const hasCalendar = /\bcalendar\b|\bmeeting/i.test(text);
-  const hasDrive = /\bdrive\b|\bfiles?\b/i.test(text);
-  const hasOutput = /\bslack\b|\bnotion\b/i.test(text);
-  if (hasCalendar && hasDrive && hasOutput) {
-    const t = parseTime(text) ?? { hour: 9, minute: 0 };
-    const weekdays = /weekday/i.test(text) ? "1-5" : "*";
-    const cron = `${t.minute} ${t.hour} * * ${weekdays}`;
-    const timezone = parseZone(text);
-    const friendly = `${describeSchedule(cron)} (${describeTimeZone(timezone)})`;
-    const query = extractDriveQuery(text);
-    const useNotion = /\bnotion\b/i.test(text) && !/\bslack\b/i.test(text);
-    const channel = extractSlackChannel(text);
-    const pageId = extractNotionPage(text);
-
-    const nodes: WorkflowNode[] = [
-      { id: "trigger", kind: "trigger", label: friendly, config: { cron, timezone }, position: { x: 12, y: 100 } },
-      { id: "calendar", kind: "action", label: "Calendar events", app: "google-calendar", capability: "calendar.list", config: {}, position: { x: 162, y: 24 } },
-      { id: "drive", kind: "action", label: "Drive search", app: "google-drive", capability: "drive.search", config: query ? { query } : {}, position: { x: 162, y: 176 } },
-      { id: "summary", kind: "summarize", label: "Summary", config: {}, position: { x: 316, y: 100 } },
-      { id: "approval", kind: "approval", label: "Approval", config: {}, position: { x: 468, y: 100 } },
-      useNotion
-        ? { id: "output", kind: "action", label: "Notion page append", app: "notion", capability: "notion.blocks.append", config: pageId ? { pageId } : {}, position: { x: 620, y: 100 } }
-        : { id: "output", kind: "action", label: "Slack post", app: "slack", capability: "slack.message.post", config: channel ? { channel } : {}, position: { x: 620, y: 100 } },
-    ];
-    const edges: WorkflowEdge[] = [
-      { id: "e1", from: "trigger", fromOutput: "tick", to: "calendar", toInput: "trigger", dataType: "schedule" },
-      { id: "e2", from: "trigger", fromOutput: "tick", to: "drive", toInput: "trigger", dataType: "schedule" },
-      { id: "e3", from: "calendar", fromOutput: "events", to: "summary", toInput: "meetings", dataType: "events" },
-      { id: "e4", from: "drive", fromOutput: "files", to: "summary", toInput: "files", dataType: "files" },
-      { id: "e5", from: "summary", fromOutput: "text", to: "approval", toInput: "preview", dataType: "text" },
-      { id: "e6", from: "approval", fromOutput: "approved", to: "output", toInput: "content", dataType: "approval" },
-    ];
-    const missing = validateWorkflowGraph({ nodes, edges, cron, timezone });
-    const missingText = missing.ok && missing.missingInputs.length
-      ? ` Before activation, provide: ${missing.missingInputs.join("; ")}.`
-      : "";
-    return {
-      kind: "create",
-      draft: { name: "Weekday meeting brief", cron, timezone, nodes, edges },
-      reply: `Created workflow draft **Weekday meeting brief** (v1) scheduled for ${friendly}. Calendar events and Drive search both feed Summary, gated by Approval before ${useNotion ? "Notion" : "Slack"}.${missingText}`,
-    };
-  }
-  return undefined;
-}
-
 /** Single draft/save/hydrate/emit path shared by fixture chat turns and model workflow tools. */
 export async function draftAndEmitWorkflow(params: {
   state: OwnerState;
@@ -403,94 +233,6 @@ export async function draftAndEmitWorkflow(params: {
   emit(state, runId, { type: "workflow", workflow: hydrated });
   await save();
   return { workflow: hydrated, reply: plan.reply };
-}
-
-function summarizeUpstream(upstream: Record<string, unknown>): string {
-  const parts: string[] = [];
-  for (const [key, value] of Object.entries(upstream)) {
-    const events = Array.isArray(value) && (key === "meetings" || key === "events")
-      ? value
-      : value && typeof value === "object" && "events" in value && Array.isArray((value as { events: unknown[] }).events)
-        ? (value as { events: unknown[] }).events
-        : undefined;
-    const files = Array.isArray(value) && key === "files"
-      ? value
-      : value && typeof value === "object" && "files" in value && Array.isArray((value as { files: unknown[] }).files)
-        ? (value as { files: unknown[] }).files
-        : undefined;
-    if (events) {
-      const titles = events.map((e) => (e && typeof e === "object" && "summary" in e ? String((e as { summary?: string }).summary ?? "Untitled") : "Untitled")).join(", ");
-      parts.push(`Meetings (${key}): ${titles || "None"}`);
-    } else if (files) {
-      const names = files.map((f) => (f && typeof f === "object" && "name" in f ? String((f as { name?: string }).name ?? "File") : "File")).join(", ");
-      parts.push(`Files (${key}): ${names || "None"}`);
-    } else if (value !== undefined) {
-      parts.push(`${key}: ${(JSON.stringify(value) ?? "").slice(0, 300)}`);
-    }
-  }
-  return parts.join("\n") || "No upstream items returned.";
-}
-
-function resolveWriteRequest(node: WorkflowNode, summaryText: string): { destination: string; payload: Record<string, unknown> } {
-  const cap = node.capability!;
-  const app = node.app!;
-  switch (cap) {
-    case "slack.message.post": {
-      const channel = validateDestination(app, String(node.config.channel ?? ""));
-      return { destination: channel, payload: { ...node.config, channel, text: String(node.config.text ?? summaryText) } };
-    }
-    case "notion.blocks.append": {
-      const pageId = validateDestination(app, String(node.config.pageId ?? ""));
-      return { destination: pageId, payload: { ...node.config, pageId, text: String(node.config.text ?? summaryText) } };
-    }
-    case "gmail.draft.create":
-      return { destination: "drafts", payload: { subject: String(node.config.subject ?? node.label), body: String(node.config.body ?? summaryText) } };
-    case "github.issue.create": {
-      const repo = validateDestination(app, String(node.config.repo ?? ""));
-      return { destination: repo, payload: { ...node.config, repo, title: String(node.config.title ?? node.label), body: String(node.config.body ?? summaryText) } };
-    }
-    case "chat.message.create": {
-      const spaceName = validateDestination(app, String(node.config.spaceName ?? ""));
-      return { destination: spaceName, payload: { ...node.config, spaceName, text: String(node.config.text ?? summaryText) } };
-    }
-    case "docs.create":
-      return { destination: "new", payload: { ...node.config, title: String(node.config.title ?? node.label) } };
-    case "slides.create":
-      return { destination: "new", payload: { ...node.config, title: String(node.config.title ?? node.label) } };
-    case "meet.create":
-      return { destination: "new", payload: { ...node.config } };
-    case "sheets.append": {
-      const spreadsheetId = validateDestination(app, String(node.config.spreadsheetId ?? ""));
-      return { destination: spreadsheetId, payload: { ...node.config, spreadsheetId } };
-    }
-    case "tasks.create": {
-      const taskListId = validateDestination(app, String(node.config.taskListId ?? "@default"));
-      return { destination: taskListId, payload: { ...node.config, taskListId, title: String(node.config.title ?? node.label) } };
-    }
-    case "calendar.create": {
-      const calendarId = validateDestination(app, String(node.config.calendarId ?? "primary"));
-      return { destination: calendarId, payload: { ...node.config, calendarId, summary: String(node.config.summary ?? node.label) } };
-    }
-    default: {
-      const rawDest = String(node.config.spreadsheetId ?? node.config.taskListId ?? node.config.calendarId ?? node.app ?? "default");
-      const destination = validateDestination(app, rawDest === "google-calendar" ? "primary" : rawDest);
-      return { destination, payload: { ...node.config } };
-    }
-  }
-}
-
-function formatApprovalPreview(app: AppId, destination: string, connectionId: string, payload: Record<string, unknown>) {
-  const label = APP_BY_ID.get(app)?.displayName ?? app;
-  const headerLines = [
-    ...(typeof payload.subject === "string" && payload.subject ? [`Subject: ${payload.subject}`] : []),
-    ...(typeof payload.title === "string" && payload.title ? [`Title: ${payload.title}`] : []),
-  ];
-  const content = typeof payload.text === "string"
-    ? payload.text
-    : typeof payload.body === "string"
-      ? payload.body
-      : JSON.stringify(payload);
-  return [`App: ${label}`, `Account: ${connectionId}`, `Destination: ${destination}`, ...headerLines, "", content].join("\n");
 }
 
 function markDependentsSkipped(steps: StepRun[], edges: WorkflowEdge[], startNodeId: string) {

@@ -14,7 +14,7 @@ import { limitMessage, noPlanMessage, planUsage, resolveAllowance } from "./usag
 import { terminal } from "./state.js";
 import { scheduleInput } from "./schedules.js";
 import { WorkflowConflictError } from "./workflows.js";
-import { isAppId, isCapabilityId } from "@loomy/contracts/apps";
+import { parseWorkflowDraftInput, parseWorkflowUpdateInput } from "@loomy/contracts/workflow";
 
 const avatarInput = z.object({ shape: z.string(), color: z.string(), material: z.string().optional() }).strict().transform((input, ctx) => {
   const avatar = parseAvatar(input.shape, input.color, input.material);
@@ -26,33 +26,6 @@ const avatarInput = z.object({ shape: z.string(), color: z.string(), material: z
 });
 const botFields = z.object({ avatar: avatarInput.optional(), name: z.string().trim().min(1).max(120), instructions: z.string().max(20_000) }).strict();
 const botInput = botFields.extend({instructions:botFields.shape.instructions.default("")});
-const workflowDraftInput = z.object({
-  name: z.string().trim().min(1).max(120),
-  cron: z.string().trim().min(1).max(120).optional(),
-  timezone: z.string().trim().min(1).max(100).optional(),
-  status: z.enum(["draft", "active"]).optional(),
-  nodes: z.array(z.object({
-    id: z.string().min(1).max(64),
-    kind: z.enum(["trigger", "action", "summarize", "approval"]),
-    label: z.string().trim().min(1).max(120),
-    app: z.string().refine(isAppId, "Unknown app").optional(),
-    capability: z.string().refine(isCapabilityId, "Unknown capability").optional(),
-    config: z.record(z.string(), z.unknown()).default({}),
-    position: z.object({ x: z.number(), y: z.number() }).optional(),
-  })).min(1).max(25),
-  edges: z.array(z.object({
-    id: z.string().min(1).max(64),
-    from: z.string().min(1).max(64),
-    fromOutput: z.string().min(1).max(64),
-    to: z.string().min(1).max(64),
-    toInput: z.string().min(1).max(64),
-    dataType: z.enum(["schedule", "events", "files", "items", "text", "approval", "any"]).optional(),
-  })).max(40),
-}).strict();
-
-const workflowUpdateInput = workflowDraftInput.omit({ status: true }).extend({
-  expectedVersion: z.number().int().min(1),
-}).strict();
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "private, no-store" } });
 const notFound = () => json({ error: "Not found" }, 404);
@@ -285,7 +258,11 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
           };
           if (path.length === 3) {
             if (method === "GET") return respond(await owner.workflows(botId));
-            if (method === "POST") return unwrap(await owner.createWorkflow(botId, await body(request, workflowDraftInput) as never), 201);
+            if (method === "POST") {
+              const parsed = parseWorkflowDraftInput(await request.json());
+              if (!parsed.ok) return json({ error: parsed.error }, 400);
+              return unwrap(await owner.createWorkflow(botId, parsed.value as never), 201);
+            }
           }
           if (path.length === 4) {
             if (method === "GET") {
@@ -295,8 +272,9 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
               return respond(await owner.getWorkflow(botId, id, ver));
             }
             if (method === "PATCH") {
-              const input = await body(request, workflowUpdateInput);
-              const { expectedVersion, ...draft } = input;
+              const parsed = parseWorkflowUpdateInput(await request.json());
+              if (!parsed.ok) return json({ error: parsed.error }, 400);
+              const { expectedVersion, ...draft } = parsed.value;
               return unwrap(await owner.updateWorkflow(botId, id, expectedVersion, draft as never));
             }
           }
