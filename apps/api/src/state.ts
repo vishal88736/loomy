@@ -33,6 +33,9 @@ export type OwnerState = {
   }>;
   schedules: Schedule[];
   receipts: ScheduleReceipt[];
+  workflows?: import("@loomy/contracts").Workflow[];
+  workflowVersions?: Record<string, import("@loomy/contracts").WorkflowVersion[]>;
+  workflowRuns?: import("@loomy/contracts").WorkflowRun[];
   nextEventId: number;
   /** Fixed harness per bot; bases make streamed replay relative to the admitted turn. */
   botEngines: Record<string,"fixture" | "sarvam" | "bedrock">;

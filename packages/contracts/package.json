@@ -7,10 +7,11 @@
     "./apps": "./src/apps.ts",
     "./auth": "./src/auth.ts",
     "./avatar": "./src/avatar.ts",
-    "./schedule": "./src/schedule.ts"
+    "./schedule": "./src/schedule.ts",
+    "./workflow": "./src/workflow.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit --strict --skipLibCheck --target ES2022 --module ESNext --moduleResolution bundler --resolveJsonModule src/index.ts src/apps.ts src/auth.ts src/avatar.ts src/schedule.ts"
+    "typecheck": "tsc --noEmit --strict --skipLibCheck --target ES2022 --module ESNext --moduleResolution bundler --resolveJsonModule src/index.ts src/apps.ts src/auth.ts src/avatar.ts src/schedule.ts src/workflow.ts"
   },
   "dependencies": {
     "open-bot-avatar": "0.5.2",

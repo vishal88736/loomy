@@ -1,0 +1,209 @@
+/** Shared visual workflow graph types and pure DAG validation logic. */
+import type { AppId, CapabilityId } from "./apps.js";
+import { CAPABILITY_BY_ID } from "./apps.js";
+
+export type WorkflowNodeKind = "trigger" | "action" | "summarize" | "approval";
+export type WorkflowStatus = "draft" | "active" | "paused" | "archived";
+export type StepStatus =
+  | "pending"
+  | "running"
+  | "waiting_approval"
+  | "completed"
+  | "failed"
+  | "denied"
+  | "stale"
+  | "uncertain"
+  | "skipped";
+
+export type WorkflowNode = {
+  id: string;
+  kind: WorkflowNodeKind;
+  label: string;
+  app?: AppId;
+  capability?: CapabilityId;
+  config: Record<string, unknown>;
+  position?: { x: number; y: number };
+};
+
+export type WorkflowEdge = {
+  id: string;
+  from: string;
+  fromOutput: string;
+  to: string;
+  toInput: string;
+  dataType?: "schedule" | "events" | "files" | "items" | "text" | "approval" | "any";
+};
+
+export type WorkflowVersion = {
+  version: number;
+  name: string;
+  cron?: string;
+  timezone?: string;
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+  createdAt: string;
+};
+
+export type Workflow = {
+  id: string;
+  botId: string;
+  status: WorkflowStatus;
+  currentVersion: number;
+  createdAt: string;
+  updatedAt: string;
+  lastRunId?: string;
+};
+
+export type StepRun = {
+  nodeId: string;
+  label: string;
+  status: StepStatus;
+  attempt: number;
+  idempotencyKey: string;
+  startedAt?: string;
+  finishedAt?: string;
+  input?: unknown;
+  output?: unknown;
+  error?: string;
+  approvalId?: string;
+};
+
+export type WorkflowRun = {
+  id: string;
+  workflowId: string;
+  version: number;
+  botId: string;
+  runId: string;
+  occurrenceId: string;
+  status: "running" | "waiting" | "completed" | "failed" | "cancelled" | "interrupted";
+  steps: StepRun[];
+  createdAt: string;
+  finishedAt?: string;
+};
+
+export type WorkflowSnapshot = {
+  workflow: Workflow;
+  version: WorkflowVersion;
+  latestRun?: WorkflowRun;
+  missingConnections?: AppId[];
+  missingInputs?: string[];
+};
+
+export const WORKFLOW_LIMITS = { maxNodes: 25, maxEdges: 40 } as const;
+
+export type GraphValidation =
+  | { ok: true; order: string[]; missingInputs: string[] }
+  | { ok: false; errors: string[] };
+
+/** Validate DAG structure, trigger uniqueness, reachability, limits, capabilities, and required inputs. */
+export function validateWorkflowGraph(
+  graph: Pick<WorkflowVersion, "nodes" | "edges" | "cron" | "timezone">,
+  options: { requireInputs?: boolean } = {},
+): GraphValidation {
+  const errors: string[] = [];
+  const missingInputs: string[] = [];
+  const { nodes, edges } = graph;
+
+  if (!nodes.length) errors.push("Workflow must have at least one node.");
+  if (nodes.length > WORKFLOW_LIMITS.maxNodes) errors.push(`Workflow exceeds ${WORKFLOW_LIMITS.maxNodes} nodes.`);
+  if (edges.length > WORKFLOW_LIMITS.maxEdges) errors.push(`Workflow exceeds ${WORKFLOW_LIMITS.maxEdges} edges.`);
+
+  const nodeById = new Map<string, WorkflowNode>();
+  for (const node of nodes) {
+    if (!node.id || typeof node.id !== "string") errors.push("Every node must have a valid id.");
+    else if (nodeById.has(node.id)) errors.push(`Duplicate node id: ${node.id}`);
+    else nodeById.set(node.id, node);
+
+    if (!node.label?.trim()) errors.push(`Node ${node.id} must have a label.`);
+    if (node.kind === "action") {
+      if (!node.capability || !CAPABILITY_BY_ID.has(node.capability)) {
+        errors.push(`Action node ${node.id} has an unknown capability.`);
+      } else {
+        const cap = CAPABILITY_BY_ID.get(node.capability)!;
+        if (node.app && node.app !== cap.app) {
+          errors.push(`Node ${node.id} capability ${node.capability} does not match app ${node.app}.`);
+        }
+        // Check explicit parameters before activating scheduled/live runs.
+        if (node.capability === "drive.search" && !String(node.config.query ?? "").trim()) {
+          missingInputs.push(`Drive search query for "${node.label}"`);
+        }
+        if (node.capability === "slack.message.post" && !String(node.config.channel ?? "").trim()) {
+          missingInputs.push(`Slack channel ID for "${node.label}"`);
+        }
+        if (node.capability === "notion.blocks.append" && !String(node.config.pageId ?? "").trim()) {
+          missingInputs.push(`Notion page ID for "${node.label}"`);
+        }
+      }
+    }
+  }
+
+  const triggers = nodes.filter((node) => node.kind === "trigger");
+  if (triggers.length !== 1) errors.push(`Workflow must have exactly one trigger node (found ${triggers.length}).`);
+
+  const edgeIds = new Set<string>();
+  const adjacency = new Map<string, string[]>();
+  const inDegree = new Map<string, number>();
+  for (const node of nodes) {
+    adjacency.set(node.id, []);
+    inDegree.set(node.id, 0);
+  }
+
+  for (const edge of edges) {
+    if (!edge.id || edgeIds.has(edge.id)) errors.push(`Duplicate or missing edge id: ${edge.id}`);
+    edgeIds.add(edge.id);
+    if (!nodeById.has(edge.from) || !nodeById.has(edge.to)) {
+      errors.push(`Edge ${edge.id} references a missing node.`);
+      continue;
+    }
+    if (edge.from === edge.to) {
+      errors.push(`Edge ${edge.id} cannot connect node ${edge.from} to itself.`);
+      continue;
+    }
+    if (!edge.fromOutput?.trim() || !edge.toInput?.trim()) {
+      errors.push(`Edge ${edge.id} must name both output and input ports.`);
+    }
+    adjacency.get(edge.from)!.push(edge.to);
+    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
+  }
+
+  if (options.requireInputs && missingInputs.length) {
+    for (const item of missingInputs) errors.push(`Missing required input: ${item}`);
+  }
+
+  if (errors.length) return { ok: false, errors };
+
+  // Topological sort (Kahn's algorithm) detects cycles cleanly.
+  const queue = [...inDegree.entries()].filter(([, deg]) => deg === 0).map(([id]) => id);
+  const order: string[] = [];
+  while (queue.length) {
+    const current = queue.shift()!;
+    order.push(current);
+    for (const next of adjacency.get(current) ?? []) {
+      const deg = (inDegree.get(next) ?? 0) - 1;
+      inDegree.set(next, deg);
+      if (deg === 0) queue.push(next);
+    }
+  }
+  if (order.length !== nodes.length) {
+    return { ok: false, errors: ["Workflow contains a cycle. Dependencies must form a directed acyclic graph."] };
+  }
+
+  // Ensure every node is reachable from the single trigger.
+  const reachable = new Set<string>([triggers[0].id]);
+  const bfs = [triggers[0].id];
+  while (bfs.length) {
+    const current = bfs.shift()!;
+    for (const next of adjacency.get(current) ?? []) {
+      if (!reachable.has(next)) {
+        reachable.add(next);
+        bfs.push(next);
+      }
+    }
+  }
+  const unreachable = nodes.filter((node) => !reachable.has(node.id)).map((node) => node.id);
+  if (unreachable.length) {
+    return { ok: false, errors: [`Unreachable node(s) from trigger: ${unreachable.join(", ")}`] };
+  }
+
+  return { ok: true, order, missingInputs };
+}

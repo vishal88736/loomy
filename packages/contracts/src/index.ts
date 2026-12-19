@@ -1,6 +1,7 @@
 /** Shared web/API payloads for the Loomy pilot. */
 import type { BotAvatar } from "./avatar.js";
 import type { ApprovalDecisionStatus } from "./apps.js";
+import type { WorkflowSnapshot } from "./workflow.js";
 export type {
   AppId,
   CapabilityId,
@@ -13,6 +14,19 @@ export type {
   ActionApproval,
   CatalogEntry,
 } from "./apps.js";
+export type {
+  WorkflowNodeKind,
+  WorkflowStatus,
+  StepStatus,
+  WorkflowNode,
+  WorkflowEdge,
+  WorkflowVersion,
+  Workflow,
+  StepRun,
+  WorkflowRun,
+  WorkflowSnapshot,
+  GraphValidation,
+} from "./workflow.js";
 
 export type Bot = { id: string; name: string; instructions: string; createdAt: string; avatar?: BotAvatar };
 export type RunStatus = "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled" | "interrupted";
@@ -43,7 +57,18 @@ export type Approval = {
   status: ApprovalDecisionStatus;
   preview?: string;
 };
-export type Schedule = { id: string; botId: string; prompt: string; cron: string; timezone: string; enabled: boolean; lastRunId?: string; nextRunAt?: string };
+export type Schedule = {
+  id: string;
+  botId: string;
+  prompt: string;
+  cron: string;
+  timezone: string;
+  enabled: boolean;
+  lastRunId?: string;
+  nextRunAt?: string;
+  workflowId?: string;
+  workflowVersion?: number;
+};
 export type ScheduleReceipt = { scheduleId: string; occurrenceId: string; runId: string };
 export type BrowserSession = { id: string; runId: string; provider?: "agentcore"; status: "automating" | "taken-over" | "closed" | "expired" };
 export type Artifact = { id: string; runId: string; kind: "screenshot" | "replay"; contentType: string };
@@ -57,6 +82,7 @@ export type RunEvent = { id: number; runId: string; at: string } & (
   | { type: "browser"; session: BrowserSession }
   | { type: "artifact"; artifact: Artifact }
   | { type: "error"; message: string; code?: RunErrorCode }
+  | { type: "workflow"; workflow: WorkflowSnapshot }
 );
 
 /** Use the same bubble boundaries for streaming, history and resolving a reply. */
