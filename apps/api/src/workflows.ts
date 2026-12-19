@@ -945,6 +945,7 @@ export async function decideWorkflowGate(params: {
     targetStep.attempt += 1;
     targetStep.status = "uncertain";
     wfRun.status = "running";
+    if (hostRun) setStatus(state, hostRun, "running");
     await save();
 
     let adapterResult: unknown;

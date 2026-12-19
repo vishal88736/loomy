@@ -8,7 +8,7 @@
     "test": "vitest run --exclude src/runtime.test.ts",
     "start": "tsx src/server.ts",
     "smoke:harness": "tsx scripts/harness-gate.ts",
-    "test:integration": "vitest run src/runtime.test.ts"
+    "test:integration": "vitest run src/runtime.test.ts src/workflow-restart.test.ts"
   },
   "dependencies": {
     "cron-parser": "5.10.7",

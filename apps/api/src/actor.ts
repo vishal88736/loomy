@@ -70,24 +70,58 @@ export const owner = actor({
       bot.avatar.material ??= "flat";
       c.state.botEngines[bot.id] ??= c.state.runs.some(run=>run.botId===bot.id) ? "fixture" : configuredEngine();
     }
+    let reconciled = false;
     for (const run of c.state.runs) {
-      if (run.status !== "running") continue;
+      if (run.status !== "running" && run.status !== "waiting") continue;
       const wfTrigger = c.state.workflowTriggers?.[run.id];
       if (wfTrigger) {
         const wfRun = c.state.workflowRuns?.find(item => item.runId === run.id);
-        const uncertain = wfRun?.steps.some(step => step.status === "uncertain");
-        const status = uncertain ? "interrupted" : "queued";
-        if (uncertain && wfRun) wfRun.status = "interrupted";
-        setStatus(c.state, run, status);
-        c.log.info({msg:"Workflow run recovered after Actor wake",runId:run.id,status});
+        const uncertain = wfRun?.steps.some(step => step.status === "uncertain") ?? false;
+        // Preserve genuine unanswered approvals; only reconcile waiting runs whose write became uncertain or mid-dispatch.
+        if (run.status === "waiting" && !uncertain && wfRun?.status !== "running") continue;
+        reconciled = true;
+        if (uncertain || wfRun?.status === "interrupted") {
+          const message = "Workflow paused for reconciliation because a write outcome is uncertain. Verify the destination before retrying.";
+          if (wfRun) {
+            wfRun.status = "interrupted";
+            wfRun.finishedAt ??= new Date().toISOString();
+            for (const step of wfRun.steps) {
+              if (step.status === "waiting_approval") {
+                step.status = "uncertain";
+                step.error ??= message;
+              }
+            }
+          }
+          for (const approval of c.state.approvals) {
+            if (approval.runId === run.id && approval.status === "pending") {
+              approval.status = "uncertain";
+              emit(c.state, run.id, { type: "approval", approval: { ...approval } });
+            }
+          }
+          emit(c.state, run.id, { type: "error", code: "interrupted", message });
+          setStatus(c.state, run, "interrupted");
+          if (wfRun) {
+            const snap = getWorkflow(c.state, run.botId, wfRun.workflowId, wfRun.version);
+            if (snap) {
+              emit(c.state, run.id, { type: "workflow", workflow: await hydrateConnections(snap, configuredConnections(), c.key[0]) });
+            }
+          }
+          c.log.info({msg:"Workflow run recovered after Actor wake",runId:run.id,status:"interrupted"});
+          continue;
+        }
+        setStatus(c.state, run, "queued");
+        c.log.info({msg:"Workflow run recovered after Actor wake",runId:run.id,status:"queued"});
         continue;
       }
+      if (run.status !== "running") continue;
+      reconciled = true;
       const replayable = (c.state.botEngines[run.botId] === "sarvam" || c.state.botEngines[run.botId] === "bedrock") &&
         c.state.botEngines[run.botId] === configuredEngine() && !run.prompt.startsWith("/schedule ");
       const status = replayable ? "queued" : "interrupted";
       setStatus(c.state, run, status);
       c.log.info({msg:"Run recovered after Actor wake",runId:run.id,status});
     }
+    // Rivet automatically commits mutations made in onWake; avoid calling saveState({ immediate: true }) inside wake.
     for (const [id, pending] of Object.entries(c.state.usagePending)) {
       if (c.state.runs.some(run => run.id === id && run.status === "queued")) continue;
       const delay = Math.max(100, (pending.retryAt ?? 0) - Date.now());
