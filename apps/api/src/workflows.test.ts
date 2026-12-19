@@ -132,6 +132,16 @@ describe("D1 workflow graph validation", () => {
         expect(notionNoPage.reply).toContain("Notion page ID");
       }
     }
+
+    // Apostrophes like "today's" must not pair with quoted Drive queries.
+    const quoted = planWorkflowFromChat(
+      'Every weekday at 9 AM Asia/Kolkata, get today\'s Calendar meetings, find "meeting notes" files in Drive, summarize them, and ask me before posting to Slack.',
+    );
+    expect(quoted?.kind).toBe("create");
+    if (quoted?.kind === "create") {
+      const driveNode = quoted.draft.nodes.find((n) => n.capability === "drive.search");
+      expect(driveNode?.config.query).toBe("meeting notes");
+    }
   });
 
   test("F07: Calendar timezone window and Calendar-dependent Drive search pass typed port values", async () => {

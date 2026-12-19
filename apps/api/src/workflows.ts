@@ -192,9 +192,9 @@ function extractNotionPage(text: string): string | undefined {
 }
 
 function extractDriveQuery(text: string): string {
-  const quoted = /["']([^"']{2,100})["']/.exec(text);
-  if (quoted) return quoted[1];
-  return "";
+  // Match paired double quotes or whitespace-delimited single quotes so apostrophes (e.g. "today's") are ignored.
+  const quoted = /"([^"]{2,100})"|(?:^|\s)'([^']{2,100})'(?=\s|[.,;!?]|$)/.exec(text);
+  return (quoted?.[1] ?? quoted?.[2] ?? "").trim();
 }
 
 /** Compute ISO UTC bounds for "today" in the given IANA timezone. */
