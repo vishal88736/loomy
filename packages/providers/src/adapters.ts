@@ -1,5 +1,6 @@
 /** Real REST adapters for all 15 connected apps via Composio proxy, with deterministic local fixture fallbacks. */
 import type { AppId, CapabilityId } from "@loomy/contracts";
+import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import type { ConnectionService, StoredAccount } from "./connections.js";
 import { ProviderError } from "./store.js";
 
@@ -68,6 +69,10 @@ export async function invokeAdapter(
   args: Record<string, unknown>,
 ): Promise<unknown> {
   const broker = connections.broker;
+  const expectedApp = CAPABILITY_BY_ID.get(capability)?.app;
+  if (!expectedApp || (account.connection.app !== expectedApp && !(account.connection.app === "fixture-inbox" && expectedApp === "gmail"))) {
+    throw new ProviderError(400, "Capability does not match the selected account");
+  }
   const isLive = Boolean(broker?.proxy && account.providerAccountId);
   const proxy = <T>(app: AppId, url: string, method: "GET" | "POST" | "PATCH", body?: unknown, headers?: Record<string, string>) =>
     broker!.proxy!<T>(ownerId, account.providerAccountId!, app, url, method, body, headers);
@@ -201,15 +206,18 @@ export async function invokeAdapter(
       const summary = asText(args.summary, "event summary", 200);
       const start = asText(args.start, "event start", 64);
       const end = asText(args.end, "event end", 64);
-      if (!isLive) return { id: "demo-evt-created", summary, start, end, demo: true };
+      const calendarId = typeof args.calendarId === "string" && args.calendarId.trim()
+        ? (args.calendarId.trim() === "primary" ? "primary" : assertMatch(args.calendarId, /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/, "calendarId"))
+        : "primary";
+      if (!isLive) return { id: "demo-evt-created", calendarId, summary, start, end, demo: true };
       const res = await proxy<{ id?: string; htmlLink?: string }>(
         "google-calendar",
-        "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+        `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,
         "POST",
         { summary, start: { dateTime: start }, end: { dateTime: end } },
       );
       if (!res.id) throw new ProviderError(503, "Google Calendar did not confirm event creation");
-      return { id: res.id, summary, htmlLink: res.htmlLink ?? "" };
+      return { id: res.id, calendarId, summary, htmlLink: res.htmlLink ?? "" };
     }
 
     case "meet.create": {

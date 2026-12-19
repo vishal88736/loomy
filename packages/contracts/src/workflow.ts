@@ -198,6 +198,14 @@ export function validateWorkflowGraph(
         if (node.capability === "github.issue.create" && !String(node.config.repo ?? "").trim()) {
           missingInputs.push(`GitHub repo (owner/repo) for "${node.label}"`);
         }
+        if (node.capability === "sheets.append") {
+          if (!String(node.config.spreadsheetId ?? "").trim()) missingInputs.push(`Sheets spreadsheet ID for "${node.label}"`);
+          if (!String(node.config.range ?? "").trim()) missingInputs.push(`Sheets range for "${node.label}"`);
+          if (!Array.isArray(node.config.values) || node.config.values.length === 0) missingInputs.push(`Sheets row values for "${node.label}"`);
+        }
+        if (node.capability === "calendar.create" && (!String(node.config.start ?? "").trim() || !String(node.config.end ?? "").trim())) {
+          missingInputs.push(`Calendar start/end times for "${node.label}"`);
+        }
         if (node.capability === "chat.message.create" && !String(node.config.spaceName ?? "").trim()) {
           missingInputs.push(`Google Chat space ID for "${node.label}"`);
         }

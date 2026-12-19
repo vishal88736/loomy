@@ -230,6 +230,12 @@ export const owner = actor({
             approved ? "approve" : "deny",
             runId,
             (stored, account) => invokeAdapter(broker, c.key[0], account, stored.capability, meta.payload),
+            {
+              connectionId: meta.connectionId,
+              payloadHash: meta.payloadHash,
+              destination: meta.destination,
+              capability: meta.capability,
+            },
           );
           pending.status = result.status;
           emit(c.state, run.id, { type: "approval", approval: { ...pending } });
@@ -380,7 +386,13 @@ export const owner = actor({
         throw error;
       }
     },
+    /** Pause active workflows using `app` only when the owner has no remaining connected account for `app`. */
     pauseWorkflowsForApp: async (c, app: AppId) => {
+      const broker = configuredConnections();
+      if (broker) {
+        const remaining = await broker.listCached(c.key[0], app);
+        if (remaining.some((item) => item.status === "connected")) return 0;
+      }
       let paused = 0;
       for (const wf of c.state.workflows ?? []) {
         if (wf.status !== "active") continue;
@@ -477,6 +489,8 @@ export const owner = actor({
           if (wfRun.status === "completed") {
             emit(c.state, run.id, { type: "text", text: `Workflow completed (v${wfRun.version}).` });
             setStatus(c.state, run, "completed");
+          } else if (wfRun.status === "cancelled") {
+            setStatus(c.state, run, "cancelled");
           } else {
             const firstErr = wfRun.steps.find(step => step.error)?.error ?? "Workflow failed.";
             emit(c.state, run.id, { type: "error", code: "provider_error", message: firstErr });
@@ -500,6 +514,8 @@ export const owner = actor({
             })
           : null;
         if (drafted) {
+          await syncWorkflowSchedule(c, drafted.workflow);
+          await c.saveState({ immediate: true });
           emit(c.state, run.id, { type: "text", text: drafted.reply });
           setStatus(c.state, run, "completed");
           return;
@@ -587,6 +603,10 @@ export const owner = actor({
                   prompt: requestText,
                   save: () => c.saveState({ immediate: true }),
                 });
+                if (drafted) {
+                  await syncWorkflowSchedule(c, drafted.workflow);
+                  await c.saveState({ immediate: true });
+                }
                 return drafted?.reply ?? "Could not parse a workflow graph from that request. Include trigger time, timezone, reads, and destination.";
               },
             },

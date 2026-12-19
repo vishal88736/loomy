@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import type { ActionApproval, AppId, CapabilityId, Connection, ConnectionState, DraftApproval } from "@loomy/contracts";
+import type { ActionApproval, AppId, ApprovalBinding, CapabilityId, Connection, ConnectionState, DraftApproval, ExpectedApprovalBinding } from "@loomy/contracts";
 import { APP_BY_ID, isAppId } from "@loomy/contracts/apps";
 import { ComposioGmail } from "./composio.js";
 import { FixtureStore, ProviderError } from "./store.js";
@@ -15,13 +15,7 @@ type LegacyAccount = {
   drafts: Draft[];
 };
 
-export type ApprovalBinding = {
-  botId?: string;
-  occurrenceId?: string;
-  workflowId?: string;
-  workflowVersion?: number;
-  nodeId?: string;
-};
+export type { ApprovalBinding, ExpectedApprovalBinding };
 
 export type StoredPending = {
   approval: DraftApproval;
@@ -174,8 +168,13 @@ export class ConnectionService {
     const observed = await this.observeStatus(ownerId, account.providerAccountId, account.connection.app);
     if (observed === "connected") {
       if (account.connection.status === "connected") return false;
-      account.connection.status = "connected";
-      delete account.connection.connectLink;
+      // Re-check pending expiry after network round-trip so slow polls cannot promote expired attempts.
+      if (account.connection.status === "pending" && Date.now() >= (account.attemptExpiresAt ?? 0)) {
+        this.markRevoked(account);
+      } else {
+        account.connection.status = "connected";
+        delete account.connection.connectLink;
+      }
     } else if (observed === "revoked" || account.connection.status === "connected") {
       this.markRevoked(account);
     } else {
@@ -280,8 +279,9 @@ export class ConnectionService {
 
   async read(ownerId: string, connectionId: string): Promise<{ messages: { subject: string; body: string }[]; drafts: Draft[] }> {
     return this.transaction(ownerId, async (record) => {
+      const target = this.owned(record, connectionId);
+      this.requireMailAccount(target);
       const current = await this.requireInTx(ownerId, record, connectionId);
-      this.requireMailAccount(current);
       const messages = this.broker && current.providerAccountId
         ? await this.broker.read(ownerId, current.providerAccountId)
         : [{ subject: "Welcome to the demo inbox", body: "This test message is not from an external account." }];
@@ -293,8 +293,9 @@ export class ConnectionService {
   async requestDraft(ownerId: string, connectionId: string, draft: Draft, runId?: string): Promise<DraftApproval> {
     draftInput(draft);
     return this.transaction(ownerId, async (record) => {
+      const target = this.owned(record, connectionId);
+      this.requireMailAccount(target);
       const current = await this.requireInTx(ownerId, record, connectionId);
-      this.requireMailAccount(current);
       const destination = `${current.connection.app}:drafts`;
       const digest = hashPayload({ destination, payload: draft });
       const existing = current.pending.find((item) => item.approval.operationId === draft.operationId);
@@ -411,7 +412,7 @@ export class ConnectionService {
     decision: "approve" | "deny",
     runId?: string,
     executor?: (pending: StoredPending, account: StoredAccount) => Promise<unknown>,
-    expected?: { connectionId?: string; payloadHash?: string; destination?: string; capability?: CapabilityId },
+    expected?: ExpectedApprovalBinding,
   ): Promise<DraftApproval> {
     return this.transaction(ownerId, async (record) => {
       let account: StoredAccount | undefined;
@@ -427,10 +428,18 @@ export class ConnectionService {
       if (!account || !pending) throw new ProviderError(404, "Approval not found");
       const approval = pending.approval;
       if (expected) {
+        const bindingMismatch = expected.binding && (
+          pending.binding?.botId !== expected.binding.botId ||
+          pending.binding?.occurrenceId !== expected.binding.occurrenceId ||
+          pending.binding?.workflowId !== expected.binding.workflowId ||
+          pending.binding?.workflowVersion !== expected.binding.workflowVersion ||
+          pending.binding?.nodeId !== expected.binding.nodeId
+        );
         if ((expected.connectionId && approval.connectionId !== expected.connectionId) ||
             (expected.payloadHash && pending.payloadHash !== expected.payloadHash) ||
             (expected.destination && pending.destination !== expected.destination) ||
-            (expected.capability && pending.capability !== expected.capability)) {
+            (expected.capability && pending.capability !== expected.capability) ||
+            bindingMismatch) {
           throw new ProviderError(409, "Approval binding no longer matches the requested action");
         }
       }

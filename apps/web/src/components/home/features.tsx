@@ -140,7 +140,7 @@ function AppStories() {
   return <section className="app-stories" id="apps" aria-label="App examples">
     <div className="app-intro">
       <h2>Put your apps<br/>to work</h2>
-      <p>Pick an app to try a sample task. Live integrations cover Gmail, Google Drive/Docs/Sheets/Slides/Calendar/Meet/Photos/Tasks/Contacts/Forms/Chat, Slack, GitHub, and Notion when configured on the server; Linear and Figma examples below are sample previews.</p>
+      <p>Pick an app to try a sample task. Server-configured connectors support Gmail, Google Drive/Docs/Sheets/Slides/Calendar/Meet/Photos/Tasks/Contacts/Forms/Chat, Slack, GitHub, and Notion (fixture/mocked locally; live OAuth verification pending); Linear and Figma examples below are sample previews.</p>
       <div className="app-shelf" role="group" aria-label="Pick an app">
         {appIds.map(id => <button key={id} aria-pressed={active === id} aria-label={apps[id]} title={apps[id]}
           onClick={() => { setActive(id); finish(false); }}>

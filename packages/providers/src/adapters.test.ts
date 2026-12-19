@@ -215,6 +215,38 @@ test("C5: Google Photos selection uses Picker API only and fixture adapters work
   }
 });
 
+test("review fixes: calendar.create honors calendarId and invokeAdapter rejects mismatched app", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-cal-id-"));
+  const seenEndpoints: string[] = [];
+  try {
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/v3.1/tool_router/session") return Response.json({ session_id: "trs_c" });
+      if (url.pathname.endsWith("/link")) return Response.json({ connected_account_id: "ca_c", redirect_url: "https://connect.composio.dev/link/c" });
+      if (url.pathname === "/api/v3.1/connected_accounts") {
+        return Response.json({ items: [{ id: "ca_c", status: "ACTIVE", toolkit: { slug: "googlecalendar" }, is_disabled: false, auth_config: { is_disabled: false } }] });
+      }
+      const body = JSON.parse(String(init?.body)) as { endpoint: string };
+      seenEndpoints.push(body.endpoint);
+      return Response.json({ status: 200, data: { id: "evt_custom", htmlLink: "https://calendar.google.com/event?eid=c" } });
+    };
+    const svc = new ConnectionService(new FixtureStore(dir), new ComposioClient("fake-key", fetcher));
+    await svc.connect("alice", "google-calendar");
+    await svc.list("alice", "google-calendar");
+    const created = await executeCapability(svc, "alice", "google-calendar", "calendar.create", {
+      calendarId: "team@example.com",
+      summary: "Standup",
+      start: "2026-12-20T09:00:00Z",
+      end: "2026-12-20T09:30:00Z",
+    }) as { calendarId: string };
+    assert.equal(created.calendarId, "team@example.com");
+    assert.ok(seenEndpoints[0]?.includes("/calendars/team%40example.com/events"));
+    await assert.rejects(executeCapability(svc, "alice", "google-calendar", "slack.message.post", { channel: "C01234ABC", text: "Hi" }), status(400));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("F09: forms.summarize aggregates actual response answers instead of returning only a count", async () => {
   const dir = await mkdtemp(join(tmpdir(), "loomy-forms-sum-"));
   try {

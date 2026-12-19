@@ -256,6 +256,29 @@ test("F06: pending attempts expire before promotion, connected accounts survive 
     // Cross-owner lookup remains isolated.
     await assert.rejects(service.read("bob", reconnected.id), status(404));
     assert.deepEqual(await service.list("bob", "gmail"), []);
+
+    // Mail check fails fast on non-mail connection without polling network status.
+    const callsBeforeSlackMail = statusCalls;
+    await assert.rejects(service.read("alice", slack.id), status(400));
+    assert.equal(statusCalls, callsBeforeSlackMail);
+
+    // Binding mismatch on respondApproval rejects with 409 and executes zero writes.
+    const staged = await service.requestAction("alice", slack.id, {
+      operationId: "op-bind-check",
+      capability: "slack.message.post",
+      destination: "C01234ABC",
+      payload: { channel: "C01234ABC", text: "Hi" },
+      summary: "Post Hi",
+      binding: { botId: "b1", workflowId: "wf1", workflowVersion: 1, nodeId: "s1", occurrenceId: "occ1" },
+    }, "run-bind");
+    let called = 0;
+    await assert.rejects(
+      service.respondApproval("alice", staged.id, "approve", "run-bind", async () => { called += 1; }, {
+        binding: { botId: "b1", workflowId: "wf1", workflowVersion: 2, nodeId: "s1", occurrenceId: "occ1" },
+      }),
+      status(409),
+    );
+    assert.equal(called, 0);
   } finally {
     Date.now = realNow;
     await rm(dir, { recursive: true, force: true });

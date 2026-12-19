@@ -108,8 +108,8 @@ export function dispatchOccurrence(state: OwnerState, scheduleId: string, schedu
   let pinnedWorkflowVersion: number | undefined;
   if (schedule.workflowId) {
     const workflow = state.workflows?.find((item) => item.id === schedule.workflowId && item.botId === schedule.botId);
-    if (!workflow || workflow.status !== "active") return null;
-    pinnedWorkflowVersion = schedule.workflowVersion ?? workflow.currentVersion;
+    if (!workflow || workflow.status !== "active" || schedule.workflowVersion === undefined) return null;
+    pinnedWorkflowVersion = schedule.workflowVersion;
     const exists = state.workflowVersions?.[workflow.id]?.some((v) => v.version === pinnedWorkflowVersion);
     if (!exists) return null;
   }

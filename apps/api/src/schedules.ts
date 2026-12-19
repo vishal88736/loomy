@@ -40,13 +40,20 @@ async function register(c: Scheduler, schedule: Schedule) {
 
 /** Recover a crash between native cron registration and persisted schedule state. */
 export async function reconcileSchedules(c: Scheduler) {
+  const seenActiveWorkflows = new Set<string>();
   for (const schedule of c.state.schedules) {
     if (!schedule.workflowId || !schedule.enabled) continue;
     const wf = c.state.workflows?.find((item) => item.id === schedule.workflowId && item.botId === schedule.botId);
-    if (!wf || wf.status !== "active") {
+    const verExists = wf && schedule.workflowVersion !== undefined
+      ? Boolean(c.state.workflowVersions?.[wf.id]?.some((v) => v.version === schedule.workflowVersion))
+      : false;
+    const duplicate = seenActiveWorkflows.has(`${schedule.botId}:${schedule.workflowId}`);
+    if (!wf || wf.status !== "active" || !verExists || duplicate) {
       schedule.enabled = false;
       await c.cron.delete(schedule.id);
+      continue;
     }
+    seenActiveWorkflows.add(`${schedule.botId}:${schedule.workflowId}`);
   }
   const expected = new Map(c.state.schedules.filter(schedule=>schedule.enabled).map(schedule=>[schedule.id,schedule]));
   const native = await c.cron.list();
@@ -95,6 +102,12 @@ export async function updateSchedule(c: Scheduler, botId: string, id: string, in
   const schedule = c.state.schedules.find((item) => item.botId === botId && item.id === id);
   if (!schedule) return null;
   const updated = { ...schedule, ...scheduleInput.partial().parse(input) };
+  if (schedule.workflowId && updated.enabled) {
+    const wf = c.state.workflows?.find((item) => item.id === schedule.workflowId && item.botId === botId);
+    if (!wf || wf.status !== "active") {
+      throw new Error("Activate the workflow before enabling its schedule.");
+    }
+  }
   if (updated.enabled) {
     if (!schedule.enabled || updated.cron !== schedule.cron || updated.timezone !== schedule.timezone) await register(c, updated);
   } else if (schedule.enabled) await c.cron.delete(schedule.id);
