@@ -1,5 +1,6 @@
 /** Product assertions for the durable Loomy chat API. */
 import { expect, test, type CDPSession, type Locator, type Page } from "@playwright/test";
+import type { RunEvent } from "@loomy/contracts";
 import type { WorkflowSnapshot } from "@loomy/contracts/workflow";
 import { avatarColors } from "@loomy/contracts/avatar";
 import { mkdir } from "node:fs/promises";
@@ -1240,13 +1241,14 @@ test("F08: a stale tab pins the first of two workflows and cannot overwrite a ne
   const editor = await page.context().newPage();
   await editor.goto(page.url());
   const draft = editor.getByTestId("workflow-card").first();
-  await draft.getByRole("button", { name: /Drive search/ }).click();
+  await draft.getByRole("button", { name: /Drive search/ }).press("Enter");
   const query = draft.getByLabel("Drive query");
   await expect(query).toHaveValue("meeting notes");
-  await query.fill("revised notes");
+  await query.press("ControlOrMeta+a");
+  await query.pressSequentially("revised notes");
   await expect(draft.getByRole("button", { name: "Run", exact: true })).toBeDisabled();
   const saved = editor.waitForResponse(r => r.request().method() === "PATCH" && r.url().includes("/workflows/"));
-  await draft.getByRole("button", { name: "Save" }).click();
+  await draft.getByRole("button", { name: "Save" }).press("Space");
   const workflowUrl = (await saved).url();
   await expect(draft).toHaveAttribute("data-workflow-version", "2");
   await expect(editor.getByTestId("workflow-card").nth(1)).toHaveAttribute("data-workflow-version", "1");
@@ -1302,12 +1304,23 @@ test("F08: a stale tab pins the first of two workflows and cannot overwrite a ne
   await editor.close();
 });
 
-test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion output, reloads, runs and approves", async ({ page }) => {
+test("D3/D6: desktop graph editing and approved Notion brief", async ({ page }) => {
+  await verifyMeetingBrief(page, false);
+});
+
+test("D3/D6: mobile chat edits, reload, run and approval at 390x844", async ({ page }) => {
+  await verifyMeetingBrief(page, true);
+});
+
+/** Use the same chat, approval and persisted result checks at both viewport sizes. */
+async function verifyMeetingBrief(page: Page, mobile: boolean) {
   await page.setViewportSize({ width: 1280, height: 820 });
   await signIn(page);
-  await createBot(page, "Workflow studio");
+  await createBot(page, mobile ? "Mobile workflow studio" : "Workflow studio");
 
   await connectMeetingApps(page);
+
+  if (mobile) await page.setViewportSize({ width: 390, height: 844 });
 
   // Create the exact example graph from chat without manual seeding (explicit search criteria supplied).
   await send(page, 'Every weekday at 9 AM Asia/Kolkata, get today\'s Calendar meetings, find "meeting notes" files in Drive, summarize them, and ask me before posting to Slack.');
@@ -1320,23 +1333,27 @@ test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion o
   await expect(firstCard.getByRole("button", { name: /Slack post/ })).toBeVisible();
   await expect(firstCard.getByText(/Missing app connection/)).toContainText("slack");
 
-  // Verify zoom, incompatible-edge rejection, and type-compatible cycle rejection separately.
-  await firstCard.getByRole("button", { name: "Zoom in workflow" }).click();
-  await expect(firstCard.getByText("110%")).toBeVisible();
-  await firstCard.getByRole("button", { name: /Slack post/ }).click();
-  await firstCard.getByLabel("Connect to node").selectOption("calendar");
-  await firstCard.getByRole("button", { name: "Connect", exact: true }).click();
-  await expect(firstCard.getByRole("alert")).toContainText(/No compatible free input port/i);
-
-  // Type-compatible back-edge Slack post -> Summary must fail specifically with a cycle error.
-  await firstCard.getByLabel("Connect to node").selectOption("summary");
-  await firstCard.getByRole("button", { name: "Connect", exact: true }).click();
-  await expect(firstCard.getByRole("alert")).toContainText(/cycle/i);
-  await expect(firstCard.getByRole("alert")).not.toContainText(/compatible/i);
-
   const reviewDir = process.env.LOOMY_SCREENSHOT_DIR ?? join(process.cwd(), "test-results", "workflow-review");
   await mkdir(reviewDir, { recursive: true });
-  await firstCard.screenshot({ path: join(reviewDir, "workflow-desktop-v1.png"), animations: "disabled" });
+  if (mobile) {
+    await expect(firstCard.getByRole("list", { name: "Workflow steps" })).toBeVisible();
+  } else {
+    // Verify zoom, incompatible-edge rejection, and type-compatible cycle rejection separately.
+    await firstCard.getByRole("button", { name: "Zoom in workflow" }).click();
+    await expect(firstCard.getByText("110%")).toBeVisible();
+    await firstCard.getByRole("button", { name: /Slack post/ }).click();
+    await firstCard.getByLabel("Connect to node").selectOption("calendar");
+    await firstCard.getByRole("button", { name: "Connect", exact: true }).click();
+    await expect(firstCard.getByRole("alert")).toContainText(/No compatible free input port/i);
+
+    // Type-compatible back-edge Slack post -> Summary must fail specifically with a cycle error.
+    await firstCard.getByLabel("Connect to node").selectOption("summary");
+    await firstCard.getByRole("button", { name: "Connect", exact: true }).click();
+    await expect(firstCard.getByRole("alert")).toContainText(/cycle/i);
+    await expect(firstCard.getByRole("alert")).not.toContainText(/compatible/i);
+
+    await firstCard.screenshot({ path: join(reviewDir, "workflow-desktop-v1.png"), animations: "disabled" });
+  }
 
   // Follow-up edits via chat: move to 10 AM, then replace Slack with Notion page.
   await send(page, "move this to 10 AM");
@@ -1352,12 +1369,11 @@ test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion o
   await page.reload();
   const reloadedCard = page.getByTestId("workflow-card").last();
   await expect(reloadedCard).toHaveAttribute("data-workflow-version", "3");
-  await page.setViewportSize({ width: 390, height: 844 });
-  await expect(reloadedCard.getByRole("list", { name: "Workflow steps" })).toBeVisible();
-  await reloadedCard.screenshot({ path: join(reviewDir, "workflow-mobile-v3.png"), animations: "disabled" });
+  if (mobile) {
+    await expect(reloadedCard.getByRole("list", { name: "Workflow steps" })).toBeVisible();
+    await reloadedCard.screenshot({ path: join(reviewDir, "workflow-mobile-v3.png"), animations: "disabled" });
+  }
 
-  // Run v3, verify request pins version 3 and Approval preview shows destination + upstream Calendar/Drive data.
-  await page.setViewportSize({ width: 1280, height: 820 });
   const runRequestPromise = page.waitForRequest((req) => req.method() === "POST" && /\/workflows\/[^/]+\/run$/.test(req.url()));
   await reloadedCard.getByRole("button", { name: "Run", exact: true }).click();
   const runRequest = await runRequestPromise;
@@ -1387,8 +1403,29 @@ test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion o
     input: gate?.input,
     output: { pageId: "demo-page-9", appended: 1, demo: true },
   });
-  await page.screenshot({ path: join(reviewDir, "workflow-completed.png"), animations: "disabled" });
-});
+  await page.screenshot({ path: join(reviewDir, mobile ? "workflow-mobile-completed.png" : "workflow-completed.png"), animations: "disabled" });
+
+  // Replay a stale result in history while keeping the displayed v3 graph intact.
+  const result = page.getByTestId("workflow-card").last();
+  await expect(result.getByRole("button", { name: /Calendar events/ })).toContainText("done");
+  await page.route("**/bots/*/history*", async route => {
+    const response = await route.fetch();
+    const history = await response.json() as { runs: { events: RunEvent[] }[] };
+    for (const run of history.runs) {
+      for (const event of run.events) {
+        if (event.type === "workflow" && event.workflow.latestRun?.version === 3) {
+          event.workflow.latestRun.version = 2;
+        }
+      }
+    }
+    await route.fulfill({ response, json: history });
+  });
+  await page.reload();
+  await expect(result).toContainText("last run v2");
+  await expect(result).toHaveAttribute("data-workflow-version", "3");
+  await expect(result.getByRole("button", { name: /Calendar events/ })).not.toContainText("done");
+  await expect(result.getByText("done", { exact: true })).toHaveCount(0);
+}
 
 test("F09: Google Photos Picker handoff, cancel, expiry retry, and selection return on desktop and mobile", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 820 });
