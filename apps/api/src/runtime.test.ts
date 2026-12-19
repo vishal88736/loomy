@@ -87,6 +87,12 @@ test("native actor persists streamed events after HTTP acknowledgment and isolat
   expect(await parsed(await request(path))).toEqual([{ ...run, status:"completed" }]);
   expect((await request(history,"GET",undefined,"fixture-bob")).status).toBe(404);
   expect(await events(await request(`${path}/${run.id}/events`,"GET",undefined,"fixture-alice",all[1].id))).toEqual(all.slice(2));
+  const snapshotRes = await request(`${path}/${run.id}/events?cursor=${all[1].id}&format=json`, "GET", undefined, "fixture-alice");
+  expect(snapshotRes.status).toBe(200);
+  expect(snapshotRes.headers.get("content-type")).toContain("application/json");
+  expect(await snapshotRes.json()).toEqual({ run: { ...run, status: "completed" }, events: all.slice(2) });
+  expect((await request(`${path}/${run.id}/events?format=json`,"GET",undefined,"fixture-bob")).status).toBe(404);
+  expect((await request(`${path}/${run.id}/events?cursor=-1&format=json`)).status).toBe(400);
   expect((await request(`${path}/${run.id}/events`,"GET",undefined,"fixture-bob")).status).toBe(404);
   expect((await request(`${path}/${run.id}/cancel`,"POST",undefined,"fixture-bob")).status).toBe(404);
 });

@@ -1,7 +1,7 @@
 /** Authenticated same-origin API, with bearer refresh from the browser session. */
 import { createBrowserClient } from "@supabase/ssr";
 import type { ClientAuth } from "./supabase/gate";
-import type { RunEvent } from "./contracts";
+import type { Run, RunEvent, RunStatus } from "./contracts";
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
@@ -71,6 +71,164 @@ export function mergeEvents(previous: RunEvent[], incoming: RunEvent[]): RunEven
   const byId = new Map(previous.map((event) => [event.id, event]));
   for (const event of incoming) if (!byId.has(event.id)) byId.set(event.id, event);
   return [...byId.values()].sort((a, b) => a.id - b.id);
+}
+
+const terminalRunStatuses = new Set<RunStatus>(["completed", "failed", "cancelled", "interrupted"]);
+
+export type StreamConnection = "connecting" | "connected" | "reconnecting" | "unavailable";
+
+export type FollowOptions = {
+  request(path: string, options?: RequestInit): Promise<Response>;
+  botId: string;
+  runId: string;
+  cursor: number;
+  signal: AbortSignal;
+  stallTimeoutMs?: number;
+  maxSnapshotRetries?: number;
+  retryBaseMs?: number;
+  onEvents(events: RunEvent[]): void;
+  onConnection(state: StreamConnection): void;
+  onFailure(message?: string): void;
+};
+
+/** Stream SSE events and fall back to bounded JSON journal snapshots when a stream stalls or drops. */
+export async function followRunEvents(options: FollowOptions): Promise<void> {
+  const {
+    request, botId, runId, signal,
+    stallTimeoutMs = 15_000,
+    maxSnapshotRetries = 5,
+    retryBaseMs = 500,
+    onEvents, onConnection, onFailure,
+  } = options;
+  let cursor = options.cursor;
+  let failures = 0;
+  let snapshotRetries = 0;
+  let terminal = false;
+
+  const sleep = (ms: number) => new Promise<void>((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (timer) clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    if (signal.aborted) { resolve(); return; }
+    timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+
+  const acceptBatch = (incoming: RunEvent[]) => {
+    const fresh: RunEvent[] = [];
+    for (const event of incoming) {
+      if (event.runId !== runId) throw new Error("Event belongs to another run.");
+      if (event.id <= cursor) continue;
+      cursor = event.id;
+      fresh.push(event);
+      if (event.type === "status" && terminalRunStatuses.has(event.status)) terminal = true;
+    }
+    if (fresh.length) {
+      failures = 0;
+      snapshotRetries = 0;
+      onEvents(mergeEvents([], fresh));
+    }
+    return fresh.length;
+  };
+
+  async function recoverSnapshot(): Promise<"done" | "continue" | "unavailable"> {
+    try {
+      const response = await request(`${runPath(botId, runId)}/events?cursor=${cursor}&format=json`, {
+        signal,
+        headers: { Accept: "application/json", "Last-Event-ID": String(cursor) },
+      });
+      if (signal.aborted) return "done";
+      const data = await response.json() as { run?: Run; events?: RunEvent[] };
+      if (data.run && data.run.id !== runId) throw new Error("Snapshot belongs to another run.");
+      const progressed = Array.isArray(data.events) ? acceptBatch(data.events) : 0;
+      if (terminal || (data.run && terminalRunStatuses.has(data.run.status))) {
+        if (!terminal && data.run) {
+          // Ensure the UI sees the terminal status even if the journal snapshot omitted it.
+          onEvents([{ id: cursor + 1, runId, at: new Date().toISOString(), type: "status", status: data.run.status }]);
+        }
+        onConnection("connected");
+        onFailure(undefined);
+        return "done";
+      }
+      if (!progressed) snapshotRetries += 1;
+      if (snapshotRetries > maxSnapshotRetries) {
+        onConnection("unavailable");
+        onFailure("Updates stalled while waiting for this reply. Refresh to check the latest status.");
+        return "unavailable";
+      }
+      return "continue";
+    } catch (error) {
+      if (signal.aborted) return "done";
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        onConnection("unavailable");
+        onFailure(error.message);
+        return "unavailable";
+      }
+      snapshotRetries += 1;
+      if (snapshotRetries > maxSnapshotRetries) {
+        onConnection("unavailable");
+        onFailure("Unable to reconnect to this reply. Refresh to check the latest status.");
+        return "unavailable";
+      }
+      return "continue";
+    }
+  }
+
+  while (!signal.aborted) {
+    let stalled = false;
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let activeBody: ReadableStream<Uint8Array> | null = null;
+    const attempt = new AbortController();
+    const combined = AbortSignal.any([signal, attempt.signal]);
+    const stopAttempt = () => {
+      attempt.abort();
+      void activeBody?.cancel().catch(() => undefined);
+    };
+    const resetStall = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        stalled = true;
+        stopAttempt();
+      }, stallTimeoutMs);
+    };
+    try {
+      resetStall();
+      const response = await request(`${runPath(botId, runId)}/events?cursor=${cursor}`, {
+        signal: combined,
+        headers: { Accept: "text/event-stream", "Last-Event-ID": String(cursor) },
+      });
+      if (signal.aborted) return;
+      if (!response.body) throw new Error("Missing event stream.");
+      activeBody = response.body;
+      onConnection("connected");
+      onFailure(undefined);
+      for await (const event of readEvents(response.body)) {
+        if (signal.aborted || attempt.signal.aborted) break;
+        if (acceptBatch([event]) > 0) resetStall();
+      }
+      if (terminal) return;
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        onConnection("unavailable");
+        onFailure(error.message);
+        return;
+      }
+    } finally {
+      if (stallTimer) clearTimeout(stallTimer);
+      stopAttempt();
+    }
+    if (signal.aborted) return;
+    onConnection("reconnecting");
+    if (stalled || failures >= 0) {
+      const recovery = await recoverSnapshot();
+      if (recovery !== "continue") return;
+    }
+    await sleep(Math.min(retryBaseMs * 2 ** failures++, 6000));
+  }
 }
 
 export function message(cause: unknown) { return cause instanceof Error ? cause.message : "Something went wrong."; }

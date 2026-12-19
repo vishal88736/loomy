@@ -2,7 +2,7 @@
 /** Keep a bot's contiguous history, reading position and live updates in the signed-in shell. */
 import { useCallback, useEffect, useRef, type RefObject } from "react";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { botPath, type ApiClient } from "./api";
+import { botPath, mergeEvents, type ApiClient } from "./api";
 import type { ChatPage, ChatRun, RunEvent } from "./contracts";
 
 type History = ChatPage & { after?: string; scrollTop?: number };
@@ -37,7 +37,7 @@ export function saveRunEvents(client: QueryClient, botId: string, runId: string,
   client.setQueryData<History>(historyKey(botId), history => {
     if (!history) return;
     const runs = history.runs.map(row => row.id === runId
-      ? { ...row, status: status?.status ?? row.status, events: [...(row.events ?? []), ...events] }
+      ? { ...row, status: status?.status ?? row.status, events: mergeEvents(row.events ?? [], events) }
       : row);
     return { ...history, runs };
   });

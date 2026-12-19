@@ -207,6 +207,10 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
             if (action === "events" && method === "GET") {
               const cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("cursor") ?? "0");
               if (!Number.isSafeInteger(cursor) || cursor < 0) return json({error: "Invalid event cursor"}, 400);
+              const accept = request.headers.get("accept") ?? "";
+              if (url.searchParams.get("format") === "json" || (accept.includes("application/json") && !accept.includes("text/event-stream"))) {
+                return respond(await owner.events(botId, id, cursor));
+              }
               return await eventStream(owner, request, botId, id, cursor);
             }
             if (action === "cancel" && method === "POST") return respond(await owner.cancel(botId, id));
