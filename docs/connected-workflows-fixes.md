@@ -1,0 +1,145 @@
+# Loomy connected workflows repair plan
+
+**Release blocked.** The review of `5943eee..66af2ed` on `feat/connected-workflows` reproduced a fixture write without consent. Start with F01. Use [the implementation prompt](connected-workflows-prompt.md) to resume in a new session.
+
+## How to use this ledger
+
+Read [AGENTS.md](../AGENTS.md), [PLAN.md](../PLAN.md) and the [original acceptance criteria](production-handoff.md). Keep the original evidence as history. Its checked boxes describe the implementation handoff. Use the independent review below to decide what remains open.
+
+| Review status at 66af2ed | Original tasks |
+| --- | --- |
+| Passed locally, preserve with regression tests | A1, A2, B4, C1, C3, D2, R3 |
+| Failed acceptance | B2, B3, C2, C4, C5, C7, D1, D3, D4, D5, R1 |
+| Unverified or incomplete evidence | B1, C6, D6, R2 |
+
+Work in order, continuing independent items when blocked. For each code change, first add a failing regression test and confirm the failure matches the reported behavior. If already fixed, record the passing regression and the commit responsible. Implement the smallest complete correction and run the focused checks. Commit each verified piece separately. Tick a box only when every criterion in that item passes. Record partial progress and blockers below it, including the next runnable step. Keep local and live results separate.
+
+Use this evidence format for each item.
+
+> Date (UTC) · fixture, mock, local Rivet, browser or live · test name and command · observed failure before · observed result after · redacted evidence path · remaining blockers
+
+## Protect writes and recover runs
+
+### F01 · Require consent for every mutation · C4, D1, D4
+
+- [ ] Enforce approval policy in graph validation and immediately before provider dispatch.
+
+**Reproduce.** With a local fixture Slack account, submit a trigger connected directly to a configured Slack post. The reviewed executor called the adapter once and stored zero approvals. A normal gated denial made zero calls.
+
+**Change.** Start in [workflow validation](../packages/contracts/src/workflow.ts), [executor](../apps/api/src/workflows.ts), [chat tools](../apps/api/src/tools.ts) and [connection approvals](../packages/providers/src/connections.ts). Derive write policy from the capability catalog. Reject invalid graphs before saving or running. Revalidate persisted versions at dispatch. Route workflow writes through the same durable approval checks as chat. Show the exact destination, account and resolved payload before consent. Bind the decision to owner, bot, run, occurrence, graph version, node, capability, connection identity, destination and payload. Require fresh consent after relevant edits or reconnection. One gate must never grant blanket permission to later steps.
+
+**Pass when** tests count actual mock provider calls through both HTTP and executor paths. Missing, unrelated, denied, cancelled, stale, edited, revoked, reconnected and cross-owner decisions each make zero calls. Two simultaneous approvals and replay after success produce exactly one call in total. Test multiple writes and a legacy graph. Preserve legacy Gmail draft decisions.
+
+### F02 · Recover persisted work safely · D4
+
+- [ ] Restore execution at the last durable step and make ambiguous outcomes visible.
+
+**Reproduce.** Stop after saving a completed trigger. Load the checkpoint in a fresh process and deliver the same occurrence. The existing-run shortcut returned a running record with five pending steps. This probe covered executor state only.
+
+**Change.** Coordinate [actor wake and queue processing](../apps/api/src/actor.ts), [owner state](../apps/api/src/state.ts) and the executor. Distinguish terminal duplicates, waiting decisions, resumable reads and uncertain writes. Persist intent before sending a write, then persist the result before unlocking dependents. Use a stable operation identity across restarts. Pause for reconciliation when acceptance is unknown. Bound calls and retries, honor rate limits, propagate cancellation and check the deadline after approval too.
+
+**Pass when** a real local Rivet runner restart resumes a safe checkpoint, preserves a pending approval and surfaces an accepted write with a lost response without posting twice. Verify failed prerequisites, cancellation during a slow action, timeout, 429, duplicate delivery, queue release and a consistent final status in chat and step history.
+
+### F03 · Make workflow schedules real · D5
+
+- [ ] Connect activation, edits, pause, resume, archive and revocation to native Rivet cron.
+
+**Reproduce.** Activate the weekday draft with valid inputs and inspect schedules. The review found zero. With a linked schedule, pausing still allowed dispatch and revocation left the schedule enabled.
+
+**Change.** Integrate [schedule registration](../apps/api/src/schedules.ts), workflow status changes and `dispatchOccurrence`. Validate the bot, workflow, version, cron, timezone and required accounts together. A draft must stay unscheduled. Keep one enabled registration per active schedule, pin the intended immutable version and reconcile after wake. Guard dispatch against stale deliveries. Preserve ordinary text schedules and historical runs.
+
+**Pass when** a chat-created workflow fires offline in its original bot, survives restart, and reopens with step results and any pending decision. Test changing 9 AM to 10 AM Asia/Kolkata, timezone changes, duplicate delivery, missed wake, pause/resume, archive and revocation. Verify no future runs while disabled and no duplicate after resuming. Inspect actual scheduler state without manually inserting schedule records.
+
+## Restore reliable chat and account selection
+
+### F04 · Isolate chat from provider outages · B1, B2
+
+- [ ] Make an ordinary turn independent of unrelated account refreshes.
+
+**Reproduce.** Configure a mock account whose status call times out or returns 503. Send an ordinary prompt. The [actor](../apps/api/src/actor.ts) awaits a serial account refresh before entering the model timeout. The original signed-in failure remains unconfirmed.
+
+**Pass when** a slow or failed connector leaves unrelated chat usable, while its own tool reports an actionable error. Include discovery in a bounded turn budget, preserve quota, cancellation and legitimate waits, reject silent completion, and release the next turn after failure or restart. Trace fresh and existing bots through HTTP, persisted history, event stream and rendered reply. Record timing, cursor and text length only. Check in a repeatable test for the trace referenced in B1.
+
+### F05 · Keep valid waits subscribed · B3, B4
+
+- [ ] Recover stalled streams without abandoning healthy queued or waiting runs.
+
+**Reproduce.** Send only SSE heartbeats and six valid unchanged waiting snapshots, then approve. The subscriber stopped before the decision. A separate hanging JSON request required external cancellation.
+
+**Pass when** [event recovery](../apps/web/src/lib/api.ts) bounds each snapshot request, retries actual transport failures with backoff and continues observing healthy quiet runs. Use fake timers for long waits. Cover approval and denial after two minutes, a queued second turn, stalled snapshots, socket loss, duplicate replay, late artifacts, refresh, unmount and bot switch. Assert one prompt POST, one ordered reply, no leaked subscriptions and no cross-owner events. Preserve history pagination. Share terminal-status logic with [the hook](../apps/web/src/lib/use-run-events.ts).
+
+### F06 · Enforce account identity and authorization expiry · C1, C2, C3, C4
+
+- [ ] Resolve the correct active app and account on every path.
+
+**Reproduce.** Connect Slack before Gmail. The Gmail tool selects row zero. Advance a pending authorization by 16 minutes and return active from the mock broker. The service promotes the expired attempt.
+
+**Pass when** Gmail read and draft work after another app connects first and after revoke/reconnect. Filter by app and validate the selected account again before use. Enforce expiry before promoting pending attempts through polling or callback. Exercise the actual [connection service](../packages/providers/src/connections.ts) and [Composio client](../packages/providers/src/composio.ts) together for mismatched owner, toolkit, account, denied consent, duplicate callback, refresh, expired link and reconnect. Existing connected accounts must survive the original attempt deadline. Preserve migration, bodyless Gmail connect and actionable missing-key behavior across mobile and desktop.
+
+## Make graph behavior match what users see
+
+### F07 · Validate and execute typed edges · D1, D2, D4, D6
+
+- [ ] Resolve named outputs into validated downstream inputs.
+
+**Reproduce.** Change an edge to a nonexistent output. Validation accepts nonempty port names, the executor copies the entire source result and actions use static config.
+
+**Pass when** unknown ports, incompatible types, ambiguous mappings, missing app identities and missing required inputs fail before execution. Assert actual adapter arguments for independent Calendar and Drive reads, a Calendar-dependent Drive search, a join, summary, approval and destination. Use the workflow timezone for today's meetings. Ask for missing search criteria, channel or page instead of inventing a destination. Test the same data mapping after an approval and after restart.
+
+### F08 · Pin the version displayed in chat · D2, D3, D6
+
+- [ ] Keep the rendered graph, saved version, approval and executed version consistent.
+
+**Reproduce.** Keep v1 visible, edit to v2 and click Run on v1. The [card](../apps/web/src/components/workflow-card.tsx) posts without a version and the [route](../apps/api/src/http.ts) uses the latest version.
+
+**Pass when** the UI sends its displayed version and the server executes that exact authorized version or explicitly rejects a stale request. Reject nonexistent versions. Show run results only on the matching version. Test stale tabs, unsaved edits, two workflows on one bot, missing authorization, invalid cycles, keyboard editing, zoom and reload. Repeat D6 from chat through the Notion edit on desktop and mobile. Inspect the persisted destination payload and synthetic artifact, beyond the completion text. Save redacted screenshots without dirtying tracked files during routine tests.
+
+## Complete and verify the product
+
+### F09 · Finish connector coverage and correct claims · C4, C5, C6, C7
+
+- [ ] Reconcile every operation in the [C5 table](production-handoff.md) with Apps, typed chat tools, workflow execution and tests.
+
+At review, the tool registry covered Calendar list, Drive search, Slack, GitHub and Notion. Gmail had a separate path. Audit Calendar creation and the nine missing app tool paths for Docs, Sheets, Slides, Meet, Photos, Tasks, Contacts, Forms and Google Chat. Exercise Photos Picker selection through the UI and verify Forms summaries use response data. Keep retrieved content untrusted and bound arguments, returned data and destinations.
+
+**Pass when** each of the 15 rows has operation-level evidence for scopes, toolkit, owner isolation, success, revoke, and approval or denial for writes. Verify through the registered tool and workflow, including read-back where supported. Record fixture, mocked REST and live results separately. Document blocked services and reasons in [Google coverage](google-service-coverage.md), verify current official API and toolkit requirements, and complete the C6 inventory. Align the catalog, [homepage](../apps/web/src/components/home/features.tsx) and [README](../README.md) with demonstrated support. Keep missing capabilities open even if documentation is corrected.
+
+### F10 · Consolidate shared logic and stabilize tests · R1
+
+- [ ] Address the standards findings alongside the relevant fixes and finish the local suite.
+
+Use one draft/save/event path for fixture and model tools. Put shared workflow inputs and approval types in contracts. Centralize capability input rules and terminal statuses. Separate planner parsing from execution where it improves reuse. Document lifecycle decisions. Preserve existing actor data and public routes.
+
+Update the obsolete sign-in assertion in [chat.spec.ts](../apps/web/e2e/chat.spec.ts) to check the current mascot while retaining meaningful hover coverage for actual avatars. Isolate the background push retry test by owner and run. Verify repeated clean runs without weakening assertions, suppressing failures or increasing global timeouts.
+
+**Pass when** the full local commands below pass on the same code revision. Report all skipped tests and reproduce any intermittent failure separately. Confirm secret rotation and rollback restore matching environment and images.
+
+### F11 · Verify live acceptance and hand off · B1, C5, C6, D6, R2, R3
+
+- [ ] Complete authorized staging checks and publish a redacted review handoff locally.
+
+Use the original R2 conditions. Production changes, external writes, sending messages and interactive production OAuth require separate user involvement or authorization. Use dedicated accounts and scoped credentials. Keep secrets, prompts, cookies and personal data out of evidence. If access is missing, mark each affected operation blocked and finish independent work.
+
+**Pass when** the handoff records deployment SHA, UTC time, runtime mode, signed-in chat and reconnect, two-owner isolation, per-operation provider results, destination read-back, cleanup and rollback evidence. Include branch, base, HEAD, commit list, exact commands, test totals, skipped cases, remaining risks and a fresh status for every original task. Keep release blocked while required evidence is missing.
+
+## Verification commands
+
+Run from the repository root with the pinned tools. Run each line independently so one failure does not hide the remaining results.
+
+```bash
+mise exec node@24.24.0 pnpm@11.25.0 -- pnpm install --frozen-lockfile
+mise exec node@24.24.0 pnpm@11.25.0 -- pnpm typecheck
+mise exec node@24.24.0 pnpm@11.25.0 -- pnpm lint
+mise exec node@24.24.0 pnpm@11.25.0 -- pnpm test
+mise exec node@24.24.0 pnpm@11.25.0 -- pnpm test:integration
+LOOMY_TEST_NATIVE_CRON=1 LOOMY_TEST_LONG_RUN=1 mise exec node@24.24.0 pnpm@11.25.0 -- pnpm test:integration
+mise exec node@24.24.0 pnpm@11.25.0 -- pnpm build
+mise exec node@24.24.0 pnpm@11.25.0 -- pnpm test:browser
+bash deploy/rollout.test.sh
+python3 -B deploy/prepare-env.test.py
+mise exec node@24.24.0 -- node --test deploy/validate-env.test.mjs
+git diff --check 66af2ed
+git status --short --branch
+```
+
+The reviewed baseline passed typecheck, lint, build, unit and deployment checks. Integration passed 13 with 7 gated skips. Playwright passed 37 of 38, failing at the original sign-in avatar assertion on line 568. Keep live model and usage smoke tests separate from local fixture runs.
