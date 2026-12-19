@@ -1,129 +1,135 @@
 "use client";
 /** Google Photos Picker handoff, bounded polling, cancellation, expiry, and selection display. */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type ApiClient, message, post } from "@/lib/api";
+import { type PhotoPickerSessionView, validatePhotoPickerUri } from "@loomy/contracts/apps";
+import { type ApiClient, message, pollPhotoPickerSession, post } from "@/lib/api";
 import { Button } from "./ui/button";
 
-type PickerItem = { id: string; type: string; filename: string; mimeType?: string };
-type PickerSession = {
-  sessionId: string;
-  pickerUri: string;
-  expiresAt: string;
-  status: "pending" | "ready" | "cancelled" | "expired";
-  items?: PickerItem[];
-  demo?: boolean;
-};
-
-function safeHttpsUri(link?: string) {
-  if (!link) return undefined;
-  try {
-    const parsed = new URL(link);
-    return parsed.protocol === "https:" && !parsed.username && !parsed.password ? parsed.href : undefined;
-  } catch { return undefined; }
-}
-
 export function PhotosPickerPanel({ api, connectionId, fixture }: { api: ApiClient; connectionId: string; fixture: boolean }) {
-  const [session, setSession] = useState<PickerSession>();
+  const [session, setSession] = useState<PhotoPickerSessionView>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const [pollTrigger, setPollTrigger] = useState<{ count: number; immediate: boolean }>({ count: 0, immediate: false });
   const pollAbortRef = useRef<AbortController | undefined>(undefined);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const mountedRef = useRef(true);
+  const actionGenRef = useRef(0);
 
   const stopPolling = useCallback(() => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = undefined;
-    }
     pollAbortRef.current?.abort();
     pollAbortRef.current = undefined;
   }, []);
 
-  useEffect(() => stopPolling, [stopPolling]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      actionGenRef.current += 1;
+      stopPolling();
+    };
+  }, [stopPolling]);
 
   const sessionId = session?.sessionId;
   const sessionStatus = session?.status;
   const expiresAt = session?.expiresAt;
+  const pollIntervalMs = session?.pollIntervalMs;
   const basePath = `/connections/${encodeURIComponent(connectionId)}/photos/sessions`;
 
   useEffect(() => {
-    if (!sessionId || sessionStatus !== "pending") {
+    if (!sessionId || sessionStatus !== "pending" || !expiresAt) {
       stopPolling();
       return;
     }
-    const deadline = expiresAt ? Date.parse(expiresAt) : Number.POSITIVE_INFINITY;
-    let active = true;
-    let attempts = 0;
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
 
-    async function poll() {
-      if (!active) return;
-      if (Date.now() > deadline || attempts >= 120) {
-        setSession((prev) => prev && prev.sessionId === sessionId ? { ...prev, status: "expired" } : prev);
-        return;
-      }
-      attempts += 1;
-      const controller = new AbortController();
-      pollAbortRef.current = controller;
-      try {
-        const next = await api.json<PickerSession>(`${basePath}/${encodeURIComponent(sessionId!)}`, { signal: controller.signal });
-        if (!active || controller.signal.aborted) return;
+    void pollPhotoPickerSession({
+      request: api.request,
+      connectionId,
+      sessionId,
+      expiresAt,
+      pollIntervalMs,
+      immediate: pollTrigger.immediate,
+      signal: controller.signal,
+      onSession: (next) => {
+        if (!mountedRef.current || controller.signal.aborted) return;
         setSession(next);
-        setError(undefined);
-        if (next.status === "pending") {
-          timerRef.current = setTimeout(() => void poll(), 1500);
-        }
-      } catch (cause) {
-        if (!active || controller.signal.aborted) return;
-        setError(message(cause));
-      }
-    }
+      },
+      onError: (msg) => {
+        if (!mountedRef.current || controller.signal.aborted) return;
+        setError(msg);
+      },
+      onExpired: () => {
+        if (!mountedRef.current || controller.signal.aborted) return;
+        setSession((prev) => prev && prev.sessionId === sessionId ? { ...prev, status: "expired" } : prev);
+      },
+    });
 
-    timerRef.current = setTimeout(() => void poll(), 1500);
     const onFocus = () => {
-      if (document.visibilityState === "visible" && active) {
-        stopPolling();
-        void poll();
+      if (document.visibilityState === "visible" && mountedRef.current) {
+        setPollTrigger((prev) => ({ count: prev.count + 1, immediate: true }));
       }
     };
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onFocus);
     return () => {
-      active = false;
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onFocus);
-      stopPolling();
+      controller.abort();
+      if (pollAbortRef.current === controller) pollAbortRef.current = undefined;
     };
-  }, [api, basePath, expiresAt, sessionId, sessionStatus, stopPolling]);
+  }, [api, connectionId, expiresAt, pollIntervalMs, pollTrigger, sessionId, sessionStatus, stopPolling]);
 
   async function start() {
     stopPolling();
+    const gen = ++actionGenRef.current;
     setBusy(true);
     setError(undefined);
     try {
-      const created = await api.json<PickerSession>(basePath, post());
+      const created = await api.json<PhotoPickerSessionView>(basePath, post());
+      if (!mountedRef.current || actionGenRef.current !== gen) return;
+      setPollTrigger({ count: 0, immediate: false });
       setSession(created);
-    } catch (cause) { setError(message(cause)); }
-    finally { setBusy(false); }
+    } catch (cause) {
+      if (mountedRef.current && actionGenRef.current === gen) setError(message(cause));
+    } finally {
+      if (mountedRef.current && actionGenRef.current === gen) setBusy(false);
+    }
+  }
+
+  function retryPendingOrStart() {
+    if (session?.status === "pending" && Date.parse(session.expiresAt) > Date.now()) {
+      setError(undefined);
+      setPollTrigger((prev) => ({ count: prev.count + 1, immediate: true }));
+      return;
+    }
+    void start();
   }
 
   async function runSessionAction(action: "cancel" | "fixture-complete" | "fixture-expire") {
     if (!session) return;
     stopPolling();
+    const gen = ++actionGenRef.current;
     setBusy(true);
     setError(undefined);
     try {
       const url = `${basePath}/${encodeURIComponent(session.sessionId)}/${action}`;
       if (action === "cancel") {
-        setSession(await api.json<PickerSession>(url, post()));
+        const cancelled = await api.json<PhotoPickerSessionView>(url, post());
+        if (mountedRef.current && actionGenRef.current === gen) setSession(cancelled);
       } else {
-        await api.json<PickerSession>(url, post());
+        await api.json<PhotoPickerSessionView>(url, post());
         // Read the authoritative session state back so photos.get_selection runs on completion.
-        setSession(await api.json<PickerSession>(`${basePath}/${encodeURIComponent(session.sessionId)}`));
+        const updated = await api.json<PhotoPickerSessionView>(`${basePath}/${encodeURIComponent(session.sessionId)}`);
+        if (mountedRef.current && actionGenRef.current === gen) setSession(updated);
       }
-    } catch (cause) { setError(message(cause)); }
-    finally { setBusy(false); }
+    } catch (cause) {
+      if (mountedRef.current && actionGenRef.current === gen) setError(message(cause));
+    } finally {
+      if (mountedRef.current && actionGenRef.current === gen) setBusy(false);
+    }
   }
 
-  const pickerUri = safeHttpsUri(session?.pickerUri);
+  const pickerUri = validatePhotoPickerUri(session?.pickerUri);
 
   return <div className="mt-3 rounded-xl border bg-muted/40 p-3 text-xs">
     {!session && <div className="flex flex-wrap items-center justify-between gap-2">
@@ -181,7 +187,7 @@ export function PhotosPickerPanel({ api, connectionId, fixture }: { api: ApiClie
 
     {error && <div className="mt-2 flex flex-wrap items-center gap-2">
       <p role="alert" className="text-destructive">{error}</p>
-      <Button size="sm" variant="outline" className="h-7 rounded-full px-3" disabled={busy} onClick={() => void start()}>
+      <Button size="sm" variant="outline" className="h-7 rounded-full px-3" disabled={busy} onClick={retryPendingOrStart}>
         Retry
       </Button>
     </div>}

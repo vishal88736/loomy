@@ -36,7 +36,15 @@ function makeMockBroker(state: { revoked: Set<AppId>; calls: ProxyCall[]; drafts
         } as T;
       }
       if (app === "google-photos") {
-        return { id: "picker-sess-1", pickerUri: "https://photospicker.google.com/s1" } as T;
+        if (method === "POST" && url === "https://photospicker.googleapis.com/v1/sessions") {
+          return { id: "picker-sess-1", pickerUri: "https://photospicker.google.com/s1" } as T;
+        }
+        if (method === "GET" && url === "https://photospicker.googleapis.com/v1/sessions/picker-sess-1") {
+          return { id: "picker-sess-1", mediaItemsSet: true } as T;
+        }
+        if (method === "GET" && url.startsWith("https://photospicker.googleapis.com/v1/mediaItems?sessionId=picker-sess-1")) {
+          return { mediaItems: [{ id: "photo-wf-1", type: "PHOTO", mediaFile: { filename: "roadmap.png", mimeType: "image/png" } }] } as T;
+        }
       }
       if (app === "google-docs") return { documentId: "doc-123", title: "Launch Note" } as T;
       if (app === "google-sheets") return { updates: { updatedRange: "Sheet1!A2:B2", updatedRows: 1 } } as T;
@@ -302,4 +310,42 @@ describe("F09: all 15 real app workflows execute against mocked AccountBroker RE
       }
     });
   }
+
+  test("google-photos workflow opens a Picker session and retrieves the same selection items", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loomy-wf-photos-chain-"));
+    try {
+      const mock = { revoked: new Set<AppId>(), calls: [] as ProxyCall[], drafts: [] as { subject: string; body: string }[] };
+      const connections = new ConnectionService(new FixtureStore(dir), makeMockBroker(mock));
+      const conn = await connections.connect("alice", "google-photos");
+      await connections.get("alice", conn.id);
+
+      const state = newOwnerState();
+      state.bots.push({ id: "bot-1", name: "Photos", instructions: "", createdAt: new Date().toISOString() });
+      const snap = createWorkflow(state, "bot-1", {
+        name: "Photos pick and retrieve",
+        nodes: [
+          { id: "trigger", kind: "trigger", label: "Manual", config: {} },
+          { id: "pick", kind: "action", label: "Open picker", app: "google-photos", capability: "photos.pick", config: {} },
+          { id: "select", kind: "action", label: "Get selection", app: "google-photos", capability: "photos.get_selection", config: {} },
+        ],
+        edges: [
+          { id: "e1", from: "trigger", fromOutput: "tick", to: "pick", toInput: "trigger", dataType: "schedule" },
+          { id: "e2", from: "pick", fromOutput: "sessionId", to: "select", toInput: "sessionId", dataType: "text" },
+        ],
+      })!;
+      state.runs.push({ id: "run-photos", botId: "bot-1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+      const wfRun = await executeWorkflowRun({
+        state, botId: "bot-1", workflowId: snap.workflow.id, runId: "run-photos", occurrenceId: "occ-photos",
+        connections, ownerId: "alice", save: async () => {},
+      });
+      expect(wfRun.status).toBe("completed");
+      const picked = wfRun.steps.find((s) => s.nodeId === "pick")?.output as { sessionId: string };
+      const selected = wfRun.steps.find((s) => s.nodeId === "select")?.output as { sessionId: string; items: unknown[] };
+      expect(picked.sessionId).not.toBe("picker-sess-1");
+      expect(selected.sessionId).toBe(picked.sessionId);
+      expect(selected.items).toEqual([{ id: "photo-wf-1", type: "PHOTO", filename: "roadmap.png", mimeType: "image/png" }]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

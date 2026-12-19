@@ -2,6 +2,7 @@
 import { createBrowserClient } from "@supabase/ssr";
 import type { ClientAuth } from "./supabase/gate";
 import { TERMINAL_RUN_STATUSES } from "@loomy/contracts";
+import type { PhotoPickerSessionView } from "@loomy/contracts/apps";
 import type { Run, RunEvent, RunStatus } from "./contracts";
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -233,6 +234,121 @@ export async function followRunEvents(options: FollowOptions): Promise<void> {
       if (recovery !== "continue") return;
     }
     await sleep(Math.min(retryBaseMs * 2 ** failures++, 6000));
+  }
+}
+
+export type PhotoPollOptions = {
+  request(path: string, options?: RequestInit): Promise<Response>;
+  connectionId: string;
+  sessionId: string;
+  expiresAt: string;
+  pollIntervalMs?: number;
+  pollTimeoutMs?: number;
+  maxAttempts?: number;
+  maxErrorRetries?: number;
+  retryBaseMs?: number;
+  immediate?: boolean;
+  signal: AbortSignal;
+  onSession(next: PhotoPickerSessionView): void;
+  onError(message?: string): void;
+  onExpired(): void;
+};
+
+const RETRYABLE_POLL_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+/** Poll one pending Google Photos Picker session with bounded timeouts, provider pacing, and transient retries. */
+export async function pollPhotoPickerSession(options: PhotoPollOptions): Promise<void> {
+  const {
+    request, connectionId, sessionId, signal,
+    pollTimeoutMs = 10_000,
+    maxAttempts = 120,
+    maxErrorRetries = 5,
+    retryBaseMs = options.pollIntervalMs ?? 1_500,
+    immediate = false,
+    onSession, onError, onExpired,
+  } = options;
+  let deadline = Date.parse(options.expiresAt);
+  if (!Number.isFinite(deadline)) deadline = Number.POSITIVE_INFINITY;
+  let intervalMs = options.pollIntervalMs ?? 1_500;
+  let attempts = 0;
+  let errorRetries = 0;
+  const path = `/connections/${encodeURIComponent(connectionId)}/photos/sessions/${encodeURIComponent(sessionId)}`;
+
+  const sleep = (ms: number) => new Promise<void>((resolve) => {
+    if (signal.aborted || ms <= 0) { resolve(); return; }
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+
+  if (Date.now() >= deadline) {
+    if (!signal.aborted) onExpired();
+    return;
+  }
+
+  let delayNext = !immediate;
+  while (!signal.aborted) {
+    if (delayNext) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) { onExpired(); return; }
+      await sleep(Math.min(intervalMs, remaining));
+      if (signal.aborted) return;
+    }
+    delayNext = true;
+    if (Date.now() >= deadline || attempts >= maxAttempts) {
+      onExpired();
+      return;
+    }
+    attempts += 1;
+
+    const pollAbort = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      pollAbort.abort();
+    }, pollTimeoutMs);
+    timer.unref?.();
+    try {
+      const response = await request(path, { signal: AbortSignal.any([signal, pollAbort.signal]) });
+      if (signal.aborted) return;
+      if (timedOut) throw new DOMException("Google Photos Picker status check timed out.", "AbortError");
+      const next = await response.json() as PhotoPickerSessionView;
+      if (signal.aborted) return;
+      if (timedOut) throw new DOMException("Google Photos Picker status check timed out.", "AbortError");
+      errorRetries = 0;
+      onError(undefined);
+      if (next.pollIntervalMs && Number.isFinite(next.pollIntervalMs) && next.pollIntervalMs > 0) {
+        intervalMs = next.pollIntervalMs;
+      }
+      if (next.expiresAt && Number.isFinite(Date.parse(next.expiresAt))) {
+        deadline = Date.parse(next.expiresAt);
+      }
+      onSession(next);
+      if (next.status !== "pending") return;
+      if (Date.now() >= deadline) { onExpired(); return; }
+    } catch (cause) {
+      if (signal.aborted) return;
+      const permanent = cause instanceof ApiError && !RETRYABLE_POLL_STATUSES.has(cause.status);
+      const errText = timedOut ? "Google Photos Picker status check timed out." : message(cause);
+      if (permanent) {
+        onError(errText);
+        return;
+      }
+      errorRetries += 1;
+      onError(errText);
+      if (errorRetries > maxErrorRetries) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) { onExpired(); return; }
+      const backoffMs = Math.min(30_000, retryBaseMs * 2 ** (errorRetries - 1));
+      await sleep(Math.min(backoffMs, remaining));
+      delayNext = false;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 

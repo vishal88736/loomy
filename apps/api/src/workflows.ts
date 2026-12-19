@@ -456,6 +456,9 @@ async function advanceWorkflowSteps(params: {
             }
           }
         }
+        if (node.capability === "photos.get_selection" && !String(actionArgs.sessionId ?? "").trim() && typeof inputObj.sessionId === "string" && inputObj.sessionId.trim()) {
+          actionArgs.sessionId = inputObj.sessionId.trim();
+        }
         step.input = actionArgs;
         // Bounded retry for safe read-only steps on transient 429/503 responses.
         let result: unknown;

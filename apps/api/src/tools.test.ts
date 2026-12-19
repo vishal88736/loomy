@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { ConnectionService, FixtureStore, ProviderError } from "@loomy/providers";
+import { ConnectionService, executeCapability, FixtureStore, ProviderError } from "@loomy/providers";
 import { createRegistry } from "@earendil-works/pi-durable";
 import { ALL_APPS, REAL_APPS } from "@loomy/contracts/apps";
 import { bindApprovalDigest, frameUntrusted, installCapabilityTools, resolveOwnerConnection, stageBoundWrite, validateDestination } from "./tools.js";
@@ -135,4 +135,47 @@ test("F09: installCapabilityTools registers typed tools for all 14 non-Gmail app
     { kind: "read", app: "google-forms", capability: "forms.summarize" },
     { kind: "write", app: "google-meet", capability: "meet.create" },
   ]);
+});
+
+test("F09: registered Photos tools open and retrieve the exact same session selection", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-photos-tools-"));
+  const connections = new ConnectionService(new FixtureStore(dir));
+  try {
+    const conn = await connections.connect("alice", "google-photos");
+    const registry = createRegistry();
+    const tools = installCapabilityTools(registry, {
+      enabledApps: ["google-photos"],
+      executeRead: (app, capability, args) => executeCapability(connections, "alice", app, capability, args),
+      requestWrite: async () => "unexpected",
+    });
+    const openTool = tools.find((t) => t.name === "photos_open_picker")!;
+    const selectTool = tools.find((t) => t.name === "photos_get_selection")!;
+
+    const opened = await openTool.execute({} as never, {} as never, {} as never) as { output: { text: string }[] };
+    const openedPayload = JSON.parse(opened.output[0].text) as {
+      untrustedExternalData: boolean;
+      source: string;
+      data: { sessionId: string; status: string; pickerUri: string };
+    };
+    expect(openedPayload.untrustedExternalData).toBe(true);
+    expect(openedPayload.source).toBe("google-photos");
+    expect(openedPayload.data.status).toBe("pending");
+    expect(openedPayload.data.sessionId).not.toBe("demo-picker-session");
+
+    // Pending selection cannot return items through the registered tool.
+    await expect(selectTool.execute({ sessionId: openedPayload.data.sessionId } as never, {} as never, {} as never)).rejects.toThrow(ProviderError);
+
+    // Complete through the shared lifecycle and retrieve the actual returned items via the tool.
+    await connections.photos.fixtureComplete("alice", conn.id, openedPayload.data.sessionId);
+    const selected = await selectTool.execute({ sessionId: openedPayload.data.sessionId } as never, {} as never, {} as never) as { output: { text: string }[] };
+    const selectedPayload = JSON.parse(selected.output[0].text) as {
+      untrustedExternalData: boolean;
+      data: { sessionId: string; items: { id: string; type: string; filename: string }[] };
+    };
+    expect(selectedPayload.untrustedExternalData).toBe(true);
+    expect(selectedPayload.data.sessionId).toBe(openedPayload.data.sessionId);
+    expect(selectedPayload.data.items).toEqual([{ id: "demo-photo-1", type: "PHOTO", filename: "sample.jpg" }]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

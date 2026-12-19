@@ -1330,3 +1330,105 @@ test("F09: Google Photos Picker handoff, cancel, expiry retry, and selection ret
   await expect(picker.getByText("sample.jpg")).toBeVisible();
   await expect(picker.getByText("PHOTO", { exact: true })).toBeVisible();
 });
+
+test("F09: Google Photos Picker automatically completes after transient failure and hung poll, and stops on expiry and cancel", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await signIn(page);
+  await createBot(page, "Photos polling bot");
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "Connect apps" });
+  await panel.getByRole("searchbox", { name: "Search apps" }).fill("Google Photos");
+  const card = panel.locator('[data-app-id="google-photos"]');
+  await card.getByRole("button", { name: "Connect Google Photos" }).click();
+  await expect(card.getByText("Google Photos · connected", { exact: true })).toBeVisible();
+
+  // Case 1: delayed automatic completion after one pending poll, one transient 503, and one hung request.
+  let activeSession = "sess-auto-1";
+  let createCount = 0;
+  const pollHits: string[] = [];
+  await page.route("**/api/loomy/connections/*/photos/sessions", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    createCount += 1;
+    const id = createCount === 1 ? "sess-auto-1" : createCount === 2 ? "sess-exp-1" : "sess-cancel-1";
+    activeSession = id;
+    const expiresAt = id === "sess-exp-1"
+      ? new Date(Date.now() + 900).toISOString()
+      : new Date(Date.now() + 60_000).toISOString();
+    return route.fulfill({
+      status: 201,
+      json: {
+        sessionId: id,
+        pickerUri: `https://photospicker.google.com/${id}`,
+        expiresAt,
+        status: "pending",
+        pollIntervalMs: 120,
+      },
+    });
+  });
+  await page.route("**/api/loomy/connections/*/photos/sessions/*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/cancel")) {
+      return route.fulfill({
+        status: 200,
+        json: { sessionId: activeSession, pickerUri: `https://photospicker.google.com/${activeSession}`, expiresAt: new Date(Date.now() + 60_000).toISOString(), status: "cancelled" },
+      });
+    }
+    const id = url.pathname.split("/").at(-1)!;
+    pollHits.push(id);
+    if (id === "sess-auto-1") {
+      if (pollHits.length === 1) {
+        return route.fulfill({
+          status: 200,
+          json: { sessionId: id, pickerUri: `https://photospicker.google.com/${id}`, expiresAt: new Date(Date.now() + 60_000).toISOString(), status: "pending", pollIntervalMs: 120 },
+        });
+      }
+      if (pollHits.length === 2) {
+        return route.fulfill({ status: 503, json: { error: "Temporary picker outage" } });
+      }
+      if (pollHits.length === 3) {
+        // Hold open beyond pollTimeoutMs so client aborts the hung poll and retries the same session.
+        await page.waitForTimeout(12_000).catch(() => {});
+        return route.abort().catch(() => {});
+      }
+      return route.fulfill({
+        status: 200,
+        json: {
+          sessionId: id,
+          pickerUri: `https://photospicker.google.com/${id}`,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          status: "ready",
+          items: [{ id: "auto-1", type: "PHOTO", filename: "delayed.jpg" }],
+        },
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      json: { sessionId: id, pickerUri: `https://photospicker.google.com/${id}`, expiresAt: new Date(Date.now() + 60_000).toISOString(), status: "pending", pollIntervalMs: 120 },
+    });
+  });
+
+  await card.getByRole("button", { name: "Select photos" }).click();
+  const picker = card.getByTestId("photos-picker-status");
+  await expect(picker).toHaveAttribute("data-status", "pending");
+  await expect(card.getByText("Temporary picker outage")).toBeVisible({ timeout: 5_000 });
+  await expect(picker).toHaveAttribute("data-status", "ready", { timeout: 15_000 });
+  await expect(picker.getByText("delayed.jpg")).toBeVisible();
+  expect(createCount).toBe(1);
+  expect(pollHits.filter((id) => id === "sess-auto-1").length).toBe(4);
+
+  // Case 2: expiry stops polling without additional requests.
+  await picker.getByRole("button", { name: "Select more" }).click();
+  await expect(picker).toHaveAttribute("data-status", "expired", { timeout: 5_000 });
+  const pollsAtExpiry = pollHits.filter((id) => id === "sess-exp-1").length;
+  await page.waitForTimeout(500);
+  expect(pollHits.filter((id) => id === "sess-exp-1").length).toBe(pollsAtExpiry);
+
+  // Case 3: cancel stops polling without additional requests.
+  await picker.getByRole("button", { name: "Try again" }).click();
+  await expect(picker).toHaveAttribute("data-status", "pending");
+  await picker.getByRole("button", { name: "Cancel selection" }).click();
+  await expect(picker).toHaveAttribute("data-status", "cancelled");
+  const pollsAtCancel = pollHits.filter((id) => id === "sess-cancel-1").length;
+  await page.waitForTimeout(500);
+  expect(pollHits.filter((id) => id === "sess-cancel-1").length).toBe(pollsAtCancel);
+});

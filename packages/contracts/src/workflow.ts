@@ -65,6 +65,10 @@ export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): N
     case "forms.read":
     case "forms.summarize":
       return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { items: "items", text: "text", result: "any" } };
+    case "photos.pick":
+      return { inputs: { trigger: "schedule" }, outputs: { sessionId: "text", pickerUri: "text", result: "any" } };
+    case "photos.get_selection":
+      return { inputs: { trigger: "schedule", sessionId: "text", input: "any" }, outputs: { items: "items", result: "any" } };
     default:
       return { inputs: { trigger: "schedule", query: "text", input: "any" }, outputs: { items: "items", result: "any" } };
   }

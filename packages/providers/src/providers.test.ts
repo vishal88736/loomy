@@ -437,3 +437,73 @@ test("F09: PhotoPickerService polls mediaItemsSet on live broker, rejects unsafe
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("F09: PhotoPickerService honors pollingConfig, bounds hanging polls, and releases settled session locks", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-photos-poll-"));
+  try {
+    const baseMs = Date.parse("2026-12-19T10:00:00.000Z");
+    let nowMs = baseMs;
+    let pollBehavior: "pending" | "hang" | "fail" = "pending";
+    const broker = {
+      startConnection: async () => ({ providerAccountId: "ca_p2", connectLink: "https://connect.composio.dev/link/p2" }),
+      status: async () => "connected" as const,
+      revoke: async () => {},
+      read: async () => [],
+      createDraft: async () => {},
+      proxy: async <T>(_owner: string, _acct: string, _app: string, url: string, method: string): Promise<T> => {
+        if (method === "POST" && url === "https://photospicker.googleapis.com/v1/sessions") {
+          return {
+            id: "live-session-poll",
+            pickerUri: "https://photospicker.google.com/session-poll",
+            expireTime: new Date(baseMs + 30_000).toISOString(),
+            pollingConfig: { pollInterval: "3.5s", timeoutIn: "20s" },
+          } as T;
+        }
+        if (method === "GET" && url === "https://photospicker.googleapis.com/v1/sessions/live-session-poll") {
+          if (pollBehavior === "hang") return new Promise<T>(() => {});
+          if (pollBehavior === "fail") throw new ProviderError(503, "Temporary upstream error");
+          return {
+            id: "live-session-poll",
+            mediaItemsSet: false,
+            pollingConfig: { pollInterval: "4s" },
+          } as T;
+        }
+        throw new Error(`Unexpected proxy call: ${method} ${url}`);
+      },
+    };
+    const store = new FixtureStore(dir);
+    const connections = new ConnectionService(store, broker);
+    const photos = new PhotoPickerService(store, connections, { now: () => nowMs, ttlMs: 120_000, pollTimeoutMs: 40 });
+    const conn = await connections.connect("alice", "google-photos");
+    await connections.get("alice", conn.id);
+
+    const created = await photos.create("alice", conn.id);
+    assert.equal(created.pollIntervalMs, 3500);
+    // timeoutIn (20s) tightens expireTime (30s) and ttlMs (120s).
+    assert.equal(created.expiresAt, new Date(baseMs + 20_000).toISOString());
+
+    const polled = await photos.get("alice", conn.id, created.sessionId);
+    assert.equal(polled.status, "pending");
+    assert.equal(polled.pollIntervalMs, 4000);
+    assert.equal((photos as unknown as { queues: Map<string, unknown> }).queues.size, 0);
+
+    // Transient poll failure rejects and releases the lock.
+    pollBehavior = "fail";
+    await assert.rejects(photos.get("alice", conn.id, created.sessionId), status(503));
+    assert.equal((photos as unknown as { queues: Map<string, unknown> }).queues.size, 0);
+
+    // Hung upstream poll times out with 504 and releases the lock so subsequent calls proceed.
+    pollBehavior = "hang";
+    await assert.rejects(photos.get("alice", conn.id, created.sessionId), status(504));
+    assert.equal((photos as unknown as { queues: Map<string, unknown> }).queues.size, 0);
+
+    // Advancing past timeoutIn expires the session immediately.
+    pollBehavior = "pending";
+    nowMs += 20_000;
+    const expired = await photos.get("alice", conn.id, created.sessionId);
+    assert.equal(expired.status, "expired");
+    assert.equal((photos as unknown as { queues: Map<string, unknown> }).queues.size, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -17,6 +17,42 @@ type StoredPhotoSession = PhotoPickerSessionView & {
 
 const NAMESPACE = "photos-sessions";
 const DEFAULT_TTL_MS = 10 * 60_000;
+const DEFAULT_POLL_TIMEOUT_MS = 10_000;
+const MIN_POLL_INTERVAL_MS = 1_000;
+const MAX_POLL_INTERVAL_MS = 30_000;
+
+function parseDurationMs(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = /^(\d+(?:\.\d+)?)s$/.exec(value.trim());
+  if (!match) return undefined;
+  const ms = Math.round(Number(match[1]) * 1000);
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+}
+
+function clampPollIntervalMs(ms: number | undefined): number | undefined {
+  if (ms === undefined) return undefined;
+  return Math.min(MAX_POLL_INTERVAL_MS, Math.max(MIN_POLL_INTERVAL_MS, ms));
+}
+
+function applyPollingGuidance(
+  session: StoredPhotoSession,
+  nowMs: number,
+  expireTime?: string,
+  pollingConfig?: PhotoPickerPollingConfig,
+) {
+  const intervalMs = clampPollIntervalMs(parseDurationMs(pollingConfig?.pollInterval));
+  if (intervalMs !== undefined) session.pollIntervalMs = intervalMs;
+  const timeoutMs = parseDurationMs(pollingConfig?.timeoutIn);
+  const currentExp = Date.parse(session.expiresAt);
+  let nextExp = currentExp;
+  if (expireTime && Number.isFinite(Date.parse(expireTime))) {
+    nextExp = Math.min(nextExp, Date.parse(expireTime));
+  }
+  if (timeoutMs !== undefined) {
+    nextExp = Math.min(nextExp, nowMs + timeoutMs);
+  }
+  if (nextExp < currentExp) session.expiresAt = new Date(nextExp).toISOString();
+}
 
 function requirePickerUri(link: unknown): string {
   const valid = validatePhotoPickerUri(link);
@@ -47,22 +83,52 @@ export class PhotoPickerService {
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly now: () => number;
   private readonly ttlMs: number;
+  private readonly pollTimeoutMs: number;
 
   constructor(
     private readonly store: FixtureStore,
     private readonly connections: ConnectionService,
-    options?: { now?: () => number; ttlMs?: number },
+    options?: { now?: () => number; ttlMs?: number; pollTimeoutMs?: number },
   ) {
     this.now = options?.now ?? (() => Date.now());
     this.ttlMs = options?.ttlMs ?? DEFAULT_TTL_MS;
+    this.pollTimeoutMs = options?.pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS;
   }
 
   private withLock<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
     const next = (this.queues.get(sessionId) ?? Promise.resolve()).then(task, task);
-    this.queues.set(sessionId, next.catch(() => {}));
+    const settled = next.catch(() => {});
+    this.queues.set(sessionId, settled);
     return next.finally(() => {
-      if (this.queues.get(sessionId) === next) this.queues.delete(sessionId);
+      if (this.queues.get(sessionId) === settled) this.queues.delete(sessionId);
     });
+  }
+
+  private async pollUpstreamSession(
+    ownerId: string,
+    providerAccountId: string,
+    providerSessionId: string,
+  ): Promise<{ mediaItemsSet?: boolean; expireTime?: string; pollingConfig?: PhotoPickerPollingConfig }> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.connections.broker!.proxy!<{ mediaItemsSet?: boolean; expireTime?: string; pollingConfig?: PhotoPickerPollingConfig }>(
+          ownerId,
+          providerAccountId,
+          "google-photos",
+          `https://photospicker.googleapis.com/v1/sessions/${encodeURIComponent(providerSessionId)}`,
+          "GET",
+        ),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new ProviderError(504, "Google Photos Picker status check timed out. Try again shortly."));
+          }, this.pollTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async loadOwned(ownerId: string, connectionId: string | undefined, sessionId: string): Promise<StoredPhotoSession> {
@@ -90,21 +156,25 @@ export class PhotoPickerService {
       const raw = await invokeAdapter(this.connections, ownerId, account, "photos.pick", {}) as {
         sessionId?: string;
         pickerUri?: string;
+        expireTime?: string;
+        pollingConfig?: PhotoPickerPollingConfig;
         demo?: boolean;
       };
       if (!raw.sessionId) throw new ProviderError(503, "Google Photos Picker did not return a session");
       const pickerUri = requirePickerUri(raw.pickerUri);
       const sessionId = randomUUID();
+      const nowMs = this.now();
       const record: StoredPhotoSession = {
         sessionId,
         providerSessionId: raw.sessionId,
         ownerId,
         connectionId,
         pickerUri,
-        expiresAt: new Date(this.now() + this.ttlMs).toISOString(),
+        expiresAt: new Date(nowMs + this.ttlMs).toISOString(),
         status: "pending",
         ...(raw.demo ? { demo: true } : {}),
       };
+      applyPollingGuidance(record, nowMs, raw.expireTime, raw.pollingConfig);
       await this.store.write(NAMESPACE, sessionId, record);
       return toView(record);
     });
@@ -120,18 +190,9 @@ export class PhotoPickerService {
       const isLive = Boolean(broker?.proxy && account.providerAccountId);
       let readyToFetch = Boolean(session.fixtureReady);
       if (isLive) {
-        const polled = await broker!.proxy!<{ mediaItemsSet?: boolean; expireTime?: string; pollingConfig?: PhotoPickerPollingConfig }>(
-          ownerId,
-          account.providerAccountId!,
-          "google-photos",
-          `https://photospicker.googleapis.com/v1/sessions/${encodeURIComponent(session.providerSessionId)}`,
-          "GET",
-        );
-        if (polled.expireTime && Number.isFinite(Date.parse(polled.expireTime))) {
-          const upstreamExp = Date.parse(polled.expireTime);
-          if (upstreamExp < Date.parse(session.expiresAt)) session.expiresAt = new Date(upstreamExp).toISOString();
-          if (await this.expireIfPast(session)) return toView(session);
-        }
+        const polled = await this.pollUpstreamSession(ownerId, account.providerAccountId!, session.providerSessionId);
+        applyPollingGuidance(session, this.now(), polled.expireTime, polled.pollingConfig);
+        if (await this.expireIfPast(session)) return toView(session);
         readyToFetch = Boolean(polled.mediaItemsSet);
       }
       if (!readyToFetch) {
