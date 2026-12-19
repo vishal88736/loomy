@@ -521,6 +521,117 @@ describe("F01 write consent enforcement", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("F01: editing workflow destination or payload invalidates pending v1 approval across editor, chat, and delayed account refresh", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loomy-f01-edit-"));
+    try {
+      const sent: { channel?: string; text?: string }[] = [];
+      let listHook: (() => void) | undefined;
+      const connections = new ConnectionService(new FixtureStore(dir), {
+        startConnection: async () => ({ providerAccountId: "acct-s", connectLink: "https://connect.composio.dev/link/s" }),
+        status: async () => {
+          listHook?.();
+          return "connected";
+        },
+        revoke: async () => {},
+        read: async () => [],
+        createDraft: async () => {},
+        proxy: async (_ownerId, _acct, _app, _url, _method, body) => {
+          sent.push(body as { channel?: string; text?: string });
+          return { ok: true, ts: "1797690000.000100", channel: (body as { channel?: string }).channel } as never;
+        },
+      });
+      await connections.connect("alice", "slack");
+      await connections.list("alice", "slack");
+
+      const mkGraph = (channel: string, text: string): Omit<WorkflowVersion, "version" | "createdAt"> => ({
+        name: "Channel brief",
+        cron: "0 9 * * 1-5",
+        timezone: "Asia/Kolkata",
+        nodes: [
+          { id: "t", kind: "trigger", label: "Start", config: { cron: "0 9 * * 1-5", timezone: "Asia/Kolkata" } },
+          { id: "g", kind: "approval", label: "Approve Slack", config: {} },
+          { id: "s", kind: "action", label: "Slack post", app: "slack", capability: "slack.message.post", config: { channel, text } },
+        ],
+        edges: [
+          { id: "e1", from: "t", fromOutput: "tick", to: "g", toInput: "trigger" },
+          { id: "e2", from: "g", fromOutput: "approved", to: "s", toInput: "content" },
+        ],
+      });
+
+      // 1. Editor update invalidates pending v1 approval (channel A -> B).
+      const state = newOwnerState();
+      state.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const v1 = createWorkflow(state, "b1", mkGraph("C01234AAA", "Hello A"))!;
+      state.runs.push({ id: "r1", botId: "b1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+      const wfRun1 = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "r1",
+        workflowId: v1.workflow.id, occurrenceId: "occ-v1", save: async () => {},
+      });
+      const g1 = wfRun1.steps.find((s) => s.nodeId === "g")!;
+      const v2 = updateWorkflow(state, "b1", v1.workflow.id, 1, mkGraph("C01234BBB", "Hello B"))!;
+      expect(v2.workflow.currentVersion).toBe(2);
+      // Immutable v1 history stays intact.
+      expect(getWorkflow(state, "b1", v1.workflow.id, 1)?.version.nodes.find((n) => n.id === "s")?.config.channel).toBe("C01234AAA");
+      const oldDecision = await decideWorkflowGate({
+        state, connections, ownerId: "alice", botId: "b1",
+        workflowId: v1.workflow.id, workflowRunId: wfRun1.id, approvalId: g1.approvalId!,
+        approved: true, save: async () => {},
+      });
+      expect(sent).toHaveLength(0);
+      expect(oldDecision === null || oldDecision.status === "stale").toBe(true);
+      expect(wfRun1.status).toBe("interrupted");
+      expect(state.runs[0].status).toBe("interrupted");
+      expect(state.approvals.find((a) => a.id === g1.approvalId)?.status).toBe("stale");
+      // Retrying old card makes zero calls.
+      expect(await decideWorkflowGate({
+        state, connections, ownerId: "alice", botId: "b1",
+        workflowId: v1.workflow.id, workflowRunId: wfRun1.id, approvalId: g1.approvalId!,
+        approved: true, save: async () => {},
+      })).toBeNull();
+      expect(sent).toHaveLength(0);
+
+      // 2. Edit committed WHILE decideWorkflowGate awaits account refresh invalidates v2 approval before dispatch.
+      state.runs.push({ id: "r2", botId: "b1", prompt: "run2", status: "running", createdAt: new Date().toISOString() });
+      const wfRun2 = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "r2",
+        workflowId: v1.workflow.id, occurrenceId: "occ-v2-race", save: async () => {},
+      });
+      const g2 = wfRun2.steps.find((s) => s.nodeId === "g")!;
+      let editedDuringRefresh = false;
+      listHook = () => {
+        if (!editedDuringRefresh) {
+          editedDuringRefresh = true;
+          updateWorkflow(state, "b1", v1.workflow.id, 2, mkGraph("C01234CCC", "Hello C"));
+        }
+      };
+      const raced = await decideWorkflowGate({
+        state, connections, ownerId: "alice", botId: "b1",
+        workflowId: v1.workflow.id, workflowRunId: wfRun2.id, approvalId: g2.approvalId!,
+        approved: true, save: async () => {},
+      });
+      listHook = undefined;
+      expect(sent).toHaveLength(0);
+      expect(raced?.status).toBe("stale");
+      expect(wfRun2.status).toBe("interrupted");
+
+      // 3. Fresh v3 preview approved twice concurrently -> exactly 1 call to C01234CCC with "Hello C".
+      state.runs.push({ id: "r3", botId: "b1", prompt: "run3", status: "running", createdAt: new Date().toISOString() });
+      const wfRun3 = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "r3",
+        workflowId: v1.workflow.id, occurrenceId: "occ-v3", save: async () => {},
+      });
+      const g3 = wfRun3.steps.find((s) => s.nodeId === "g")!;
+      expect(state.approvals.find((a) => a.id === g3.approvalId)?.preview).toContain("C01234CCC");
+      await Promise.all([
+        decideWorkflowGate({ state, connections, ownerId: "alice", botId: "b1", workflowId: v1.workflow.id, workflowRunId: wfRun3.id, approvalId: g3.approvalId!, approved: true, save: async () => {} }),
+        decideWorkflowGate({ state, connections, ownerId: "alice", botId: "b1", workflowId: v1.workflow.id, workflowRunId: wfRun3.id, approvalId: g3.approvalId!, approved: true, save: async () => {} }),
+      ]);
+      expect(sent).toEqual([{ channel: "C01234CCC", text: "Hello C" }]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("F02 persisted checkpoint recovery and reconciliation", () => {

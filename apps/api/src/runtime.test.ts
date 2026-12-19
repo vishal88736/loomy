@@ -718,3 +718,45 @@ test("F08: run endpoint pins the requested version and rejects nonexistent versi
     expect(wfEvent.workflow.latestRun?.version).toBe(1);
   }
 });
+
+test("F01: chat edit invalidates pending approval across both chat and workflow approval routes", async () => {
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "F01 Chat Edit", instructions: "" }));
+  const path = `bots/${bot.id}`;
+  for (const app of ["google-calendar", "google-drive", "slack", "notion"]) {
+    await parsed(await request("connections/connect", "POST", { app }));
+  }
+  const createRun = await parsed<Run>(await request(`${path}/runs`, "POST", {
+    prompt: 'Every weekday at 9 AM Asia/Kolkata, get today\'s Calendar meetings, find "meeting notes" files in Drive, summarize them, and ask me before posting to Slack C01234AAA.',
+  }));
+  const createEv = await events(await request(`${path}/runs/${createRun.id}/events`));
+  const wfEv = createEv.find((e) => e.type === "workflow");
+  if (wfEv?.type !== "workflow") throw new Error("Missing workflow event");
+  const wfId = wfEv.workflow.workflow.id;
+
+  const wfRun1Host = await parsed<Run>(await request(`${path}/workflows/${wfId}/run`, "POST", { version: 1 }));
+  const alice = client.owner.getOrCreate(["fixture-alice"]);
+  await expect.poll(async () => (await alice.events(bot.id, wfRun1Host.id, 0))?.run.status, { timeout: 5000 }).toBe("waiting");
+  const snap1 = await alice.getWorkflow(bot.id, wfId, 1);
+  const approvalEv = (await alice.events(bot.id, wfRun1Host.id, 0))?.events.find((e) => e.type === "approval");
+  if (approvalEv?.type !== "approval" || !snap1?.latestRun) throw new Error("Missing approval or workflow run");
+
+  // Edit via PATCH (chat edit would wait behind the active waiting run on the same bot).
+  await parsed(await request(`${path}/workflows/${wfId}`, "PATCH", {
+    expectedVersion: 1,
+    name: snap1.version.name,
+    cron: snap1.version.cron,
+    timezone: snap1.version.timezone,
+    nodes: snap1.version.nodes.map((n) => n.id === "output" ? { ...n, config: { channel: "C01234BBB" } } : n),
+    edges: snap1.version.edges,
+  }));
+
+  // Old approval is already durably stale and rejected on BOTH decision routes.
+  expect((await request(`${path}/runs/${wfRun1Host.id}/approvals/${approvalEv.approval.id}`, "POST", { approved: true })).status).toBe(404);
+  expect((await request(`${path}/workflows/${wfId}/runs/${snap1.latestRun.id}/approvals/${approvalEv.approval.id}`, "POST", { approved: true })).status).toBe(404);
+  expect((await alice.events(bot.id, wfRun1Host.id, 0))?.run.status).toBe("interrupted");
+
+  // Bot queue is released so a chat follow-up edit succeeds immediately.
+  const chatEdit = await parsed<Run>(await request(`${path}/runs`, "POST", { prompt: "replace Slack with a Notion page demo-page-9" }));
+  const chatEv = await events(await request(`${path}/runs/${chatEdit.id}/events`));
+  expect(chatEv.at(-1)).toMatchObject({ type: "status", status: "completed" });
+});

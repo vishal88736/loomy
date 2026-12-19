@@ -413,6 +413,7 @@ export class ConnectionService {
     runId?: string,
     executor?: (pending: StoredPending, account: StoredAccount) => Promise<unknown>,
     expected?: ExpectedApprovalBinding,
+    beforeDispatch?: () => "stale" | "expired" | undefined,
   ): Promise<DraftApproval> {
     return this.transaction(ownerId, async (record) => {
       let account: StoredAccount | undefined;
@@ -455,6 +456,13 @@ export class ConnectionService {
         catch (error) {
           if (runId && pending.approval.status === "stale") return { ...approval };
           throw error;
+        }
+        // Recheck caller-owned invariants (e.g., superseded workflow version or expired deadline) immediately before dispatch.
+        const blocked = beforeDispatch?.();
+        if (blocked === "stale" || blocked === "expired") {
+          approval.status = "stale";
+          await this.write(ownerId, record);
+          return { ...approval };
         }
         if (executor) {
           approval.status = "uncertain";
