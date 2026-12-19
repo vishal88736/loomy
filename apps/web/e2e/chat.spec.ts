@@ -1214,7 +1214,6 @@ test("multi-app catalog search, two simultaneous accounts, revoke and disabled r
 
 /** Connect the fixture accounts used by meeting briefs through the Apps dialog. */
 async function connectMeetingApps(page: Page) {
-  // Connect Calendar, Drive, and Notion through the normal Apps UI.
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   const apps = page.getByRole("dialog", { name: "Connect apps" });
   for (const label of ["Google Calendar", "Google Drive", "Notion"]) {
@@ -1255,12 +1254,12 @@ test("F08: a stale tab pins the first of two workflows and cannot overwrite a ne
   const stale = cards.first();
   await expect(stale).toHaveAttribute("data-workflow-version", "1");
   await stale.getByRole("button", { name: /Drive search/ }).click();
-  const original = stale.getByLabel("Drive query");
-  await original.fill("concurrent notes");
+  const staleQuery = stale.getByLabel("Drive query");
+  await staleQuery.fill("concurrent notes");
   await stale.getByRole("button", { name: "Save" }).click();
   await expect(stale).toContainText(/version mismatch/i);
-  await original.fill("meeting notes");
-  const started = page.waitForResponse(r => r.url() === workflowUrl + "/run");
+  await staleQuery.fill("meeting notes");
+  const started = page.waitForResponse((r) => r.request().method() === "POST" && r.url() === workflowUrl + "/run");
   await stale.getByRole("button", { name: "Run", exact: true }).click();
   const response = await started;
   expect(response.request().postDataJSON()).toEqual({ version: 1 });
@@ -1268,7 +1267,8 @@ test("F08: a stale tab pins the first of two workflows and cannot overwrite a ne
   await expect(page.getByText(/Workflow was updated to v2/).first()).toBeVisible();
   await expect(page.getByRole("region", { name: "Approval required" })).toHaveCount(0);
   await expect(cards.nth(1)).toHaveAttribute("data-workflow-version", "1");
-  // The run result contains the historical graph alongside the current workflow metadata.
+  // Wait for the third workflow event card to render after the error event before asserting historical edits.
+  await expect(cards).toHaveCount(3);
   const result = cards.last();
   await expect(result).toHaveAttribute("data-workflow-version", "1");
   await result.getByRole("button", { name: /Drive search/ }).click();
@@ -1276,16 +1276,29 @@ test("F08: a stale tab pins the first of two workflows and cannot overwrite a ne
   await result.getByLabel("Drive query").fill("historical edit");
   await result.getByRole("button", { name: "Save" }).click();
   await expect(result).toContainText(/version mismatch/i);
-  const paused = page.waitForResponse(r => r.url() === workflowUrl + "/pause");
+  const paused = page.waitForResponse((r) => r.request().method() === "POST" && r.url() === workflowUrl + "/pause");
   await result.getByRole("button", { name: "Pause", exact: true }).click();
   await expect(result.getByRole("button", { name: "Resume", exact: true })).toBeEnabled();
+  await expect(result).toContainText(/applies to v2/i);
   await expect(result).toHaveAttribute("data-workflow-version", "1");
   await expect(result.getByLabel("Drive query")).toHaveValue("historical edit");
-  const current = await paused;
-  expect((await current.json()).version).toMatchObject({
+  const pauseResponse = await paused;
+  expect((await pauseResponse.json()).version).toMatchObject({
     version: 2,
     nodes: expect.arrayContaining([expect.objectContaining({ id: "drive", config: { query: "revised notes" } })]),
   });
+  // Saving AFTER pause must still send expectedVersion: 1 and be rejected instead of overwriting v2 as v3.
+  const postPauseSave = page.waitForResponse((r) => r.request().method() === "PATCH" && r.url() === workflowUrl);
+  await result.getByRole("button", { name: "Save" }).click();
+  const postPauseResponse = await postPauseSave;
+  expect(postPauseResponse.request().postDataJSON()).toMatchObject({ expectedVersion: 1 });
+  expect(postPauseResponse.status()).toBe(409);
+  await expect(result).toContainText(/version mismatch/i);
+  const resumed = page.waitForResponse((r) => r.request().method() === "POST" && r.url() === workflowUrl + "/resume");
+  await result.getByRole("button", { name: "Resume", exact: true }).click();
+  expect((await resumed).ok()).toBe(true);
+  await expect(result.getByRole("button", { name: "Pause", exact: true })).toBeEnabled();
+  await expect(result).toHaveAttribute("data-workflow-version", "1");
   await editor.close();
 });
 
@@ -1370,6 +1383,7 @@ test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion o
   expect(gate?.input).toMatchObject({ text: expect.stringContaining("meeting notes") });
   expect(output).toMatchObject({
     status: "completed",
+    attempt: 1,
     input: gate?.input,
     output: { pageId: "demo-page-9", appended: 1, demo: true },
   });

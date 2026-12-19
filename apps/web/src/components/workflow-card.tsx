@@ -141,18 +141,26 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   }
 
   async function togglePause() {
-    setBusy(true); setError(undefined);
+    setBusy(true); setError(undefined); setNotice(undefined);
     try {
       const next = await api.json<WorkflowSnapshot>(`${basePath}/${snap.workflow.status === "paused" ? "resume" : "pause"}`, post());
-      // Pause and resume return the latest graph. Keep the displayed draft and its base together.
-      setSnap(prev => ({ ...prev, workflow: next.workflow }));
-      setNotice(next.workflow.status === "paused" ? "Workflow paused." : "Workflow active.");
+      // Pause and resume return the latest graph. Keep the displayed draft and its base together,
+      // while refreshing hydrated alerts when the displayed version matches the returned version.
+      setSnap((prev) => ({
+        ...prev,
+        workflow: next.workflow,
+        ...(prev.version.version === next.version.version
+          ? { missingConnections: next.missingConnections, missingInputs: next.missingInputs }
+          : {}),
+      }));
+      const versionNote = snap.version.version !== next.workflow.currentVersion ? ` (applies to v${next.workflow.currentVersion})` : "";
+      setNotice(`${next.workflow.status === "paused" ? "Workflow paused" : "Workflow active"}${versionNote}.`);
     } catch (cause) { setError(message(cause)); }
     finally { setBusy(false); }
   }
 
   async function runNow() {
-    setBusy(true); setError(undefined);
+    setBusy(true); setError(undefined); setNotice(undefined);
     try {
       const run = await api.json<Run>(`${basePath}/run`, post({ version: snap.version.version }));
       setNotice(`Workflow run queued (v${snap.version.version}).`);
