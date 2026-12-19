@@ -15,6 +15,10 @@ export type {
   ExpectedApprovalBinding,
   ActionApproval,
   CatalogEntry,
+  PhotoPickerStatus,
+  PhotoPickerItem,
+  PhotoPickerPollingConfig,
+  PhotoPickerSessionView,
 } from "./apps.js";
 export type {
   WorkflowNodeKind,

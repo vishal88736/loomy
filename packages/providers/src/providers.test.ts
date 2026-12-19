@@ -388,10 +388,27 @@ test("F09: PhotoPickerService polls mediaItemsSet on live broker, rejects unsafe
     pickerUri = "http://insecure.example.com/pick";
     await assert.rejects(photos.create("alice", conn.id), status(503));
 
+    pickerUri = "https://example.com/fake-google-picker";
+    await assert.rejects(photos.create("alice", conn.id), status(503));
+    pickerUri = "https://photospicker.google.com.evil.example/session";
+    await assert.rejects(photos.create("alice", conn.id), status(503));
+    pickerUri = "https://evil.photospicker.google.com/session";
+    await assert.rejects(photos.create("alice", conn.id), status(503));
+    pickerUri = "https://photospicker.google.com:8443/session";
+    await assert.rejects(photos.create("alice", conn.id), status(503));
+    pickerUri = "https://user:pass@photospicker.google.com/session";
+    await assert.rejects(photos.create("alice", conn.id), status(503));
+
+    // Verified photos.google.com origin is accepted.
+    pickerUri = "https://photos.google.com/picker/session-alt";
+    const alt = await photos.create("alice", conn.id);
+    assert.equal(alt.pickerUri, "https://photos.google.com/picker/session-alt");
+
     // Safe HTTPS pickerUri polls pending -> ready -> caches result without double fetching.
     pickerUri = "https://photospicker.google.com/session-live-1";
     const s1 = await photos.create("alice", conn.id);
     assert.equal(s1.status, "pending");
+    assert.notEqual(s1.sessionId, "live-session-1");
     await assert.rejects(photos.fixtureComplete("alice", conn.id, s1.sessionId), status(404));
     await assert.rejects(photos.fixtureExpire("alice", conn.id, s1.sessionId), status(404));
     assert.equal((await photos.get("alice", conn.id, s1.sessionId)).status, "pending");
@@ -406,11 +423,15 @@ test("F09: PhotoPickerService polls mediaItemsSet on live broker, rejects unsafe
     assert.equal(cached.status, "ready");
     assert.equal(selectionCalls, 1);
 
-    // Controlled clock past TTL expires session without calling get_selection.
+    // Controlled clock past TTL expires session (including previously cached ready sessions) without calling get_selection.
     const s2 = await photos.create("alice", conn.id);
     nowMs += 61_000;
     const expired = await photos.get("alice", conn.id, s2.sessionId);
     assert.equal(expired.status, "expired");
+    const expiredCached = await photos.get("alice", conn.id, s1.sessionId);
+    assert.equal(expiredCached.status, "expired");
+    assert.equal(expiredCached.items, undefined);
+    await assert.rejects(photos.getSelection("alice", s1.sessionId), status(409));
     assert.equal(selectionCalls, 1);
   } finally {
     await rm(dir, { recursive: true, force: true });

@@ -1,26 +1,12 @@
 /** Owner-scoped Google Photos Picker session management (handoff, polling, cancellation, and expiry). */
 import { randomUUID } from "node:crypto";
+import type { PhotoPickerItem, PhotoPickerPollingConfig, PhotoPickerSessionView, PhotoPickerStatus } from "@loomy/contracts";
+import { validatePhotoPickerUri } from "@loomy/contracts/apps";
 import { invokeAdapter } from "./adapters.js";
 import type { ConnectionService, StoredAccount } from "./connections.js";
 import { FixtureStore, ProviderError } from "./store.js";
 
-export type PhotoPickerStatus = "pending" | "ready" | "cancelled" | "expired";
-
-export type PhotoPickerItem = {
-  id: string;
-  type: string;
-  filename: string;
-  mimeType?: string;
-};
-
-export type PhotoPickerSessionView = {
-  sessionId: string;
-  pickerUri: string;
-  expiresAt: string;
-  status: PhotoPickerStatus;
-  items?: PhotoPickerItem[];
-  demo?: boolean;
-};
+export type { PhotoPickerItem, PhotoPickerPollingConfig, PhotoPickerSessionView, PhotoPickerStatus };
 
 type StoredPhotoSession = PhotoPickerSessionView & {
   ownerId: string;
@@ -32,25 +18,20 @@ type StoredPhotoSession = PhotoPickerSessionView & {
 const NAMESPACE = "photos-sessions";
 const DEFAULT_TTL_MS = 10 * 60_000;
 
-function safeHttpsUri(link: unknown): string {
-  if (typeof link !== "string") throw new ProviderError(503, "Google Photos Picker did not return a valid URL");
-  try {
-    const parsed = new URL(link);
-    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
-      throw new Error("Unsafe URI");
-    }
-    return parsed.href;
-  } catch {
-    throw new ProviderError(503, "Google Photos Picker returned an unsafe URL");
-  }
+function requirePickerUri(link: unknown): string {
+  const valid = validatePhotoPickerUri(link);
+  if (!valid) throw new ProviderError(503, "Google Photos Picker returned an unsafe URL");
+  return valid;
 }
 
 function toView(session: StoredPhotoSession): PhotoPickerSessionView {
+  const pickerUri = requirePickerUri(session.pickerUri);
   return {
     sessionId: session.sessionId,
-    pickerUri: session.pickerUri,
+    pickerUri,
     expiresAt: session.expiresAt,
     status: session.status,
+    ...(session.pollIntervalMs !== undefined ? { pollIntervalMs: session.pollIntervalMs } : {}),
     ...(session.items ? { items: session.items } : {}),
     ...(session.demo ? { demo: true } : {}),
   };
@@ -84,17 +65,18 @@ export class PhotoPickerService {
     });
   }
 
-  private async loadOwned(ownerId: string, connectionId: string, sessionId: string): Promise<StoredPhotoSession> {
+  private async loadOwned(ownerId: string, connectionId: string | undefined, sessionId: string): Promise<StoredPhotoSession> {
     const session = await this.store.read<StoredPhotoSession>(NAMESPACE, sessionId);
-    if (!session || session.ownerId !== ownerId || session.connectionId !== connectionId) {
+    if (!session || session.ownerId !== ownerId || (connectionId !== undefined && session.connectionId !== connectionId)) {
       throw new ProviderError(404, "Picker session not found");
     }
     return session;
   }
 
   private async expireIfPast(session: StoredPhotoSession): Promise<boolean> {
-    if (session.status !== "pending") return session.status === "expired";
-    if (this.now() <= Date.parse(session.expiresAt)) return false;
+    if (session.status === "cancelled") return false;
+    if (session.status === "expired") return true;
+    if (this.now() < Date.parse(session.expiresAt)) return false;
     session.status = "expired";
     session.fixtureReady = false;
     delete session.items;
@@ -111,7 +93,7 @@ export class PhotoPickerService {
         demo?: boolean;
       };
       if (!raw.sessionId) throw new ProviderError(503, "Google Photos Picker did not return a session");
-      const pickerUri = safeHttpsUri(raw.pickerUri);
+      const pickerUri = requirePickerUri(raw.pickerUri);
       const sessionId = randomUUID();
       const record: StoredPhotoSession = {
         sessionId,
@@ -128,52 +110,76 @@ export class PhotoPickerService {
     });
   }
 
+  private async refreshSession(ownerId: string, session: StoredPhotoSession): Promise<PhotoPickerSessionView> {
+    if (session.status === "cancelled" || session.status === "expired") return toView(session);
+    return this.connections.runWithConnection(ownerId, session.connectionId, async (account) => {
+      requirePhotosApp(account);
+      if (await this.expireIfPast(session)) return toView(session);
+      if (session.status === "ready") return toView(session);
+      const broker = this.connections.broker;
+      const isLive = Boolean(broker?.proxy && account.providerAccountId);
+      let readyToFetch = Boolean(session.fixtureReady);
+      if (isLive) {
+        const polled = await broker!.proxy!<{ mediaItemsSet?: boolean; expireTime?: string; pollingConfig?: PhotoPickerPollingConfig }>(
+          ownerId,
+          account.providerAccountId!,
+          "google-photos",
+          `https://photospicker.googleapis.com/v1/sessions/${encodeURIComponent(session.providerSessionId)}`,
+          "GET",
+        );
+        if (polled.expireTime && Number.isFinite(Date.parse(polled.expireTime))) {
+          const upstreamExp = Date.parse(polled.expireTime);
+          if (upstreamExp < Date.parse(session.expiresAt)) session.expiresAt = new Date(upstreamExp).toISOString();
+          if (await this.expireIfPast(session)) return toView(session);
+        }
+        readyToFetch = Boolean(polled.mediaItemsSet);
+      }
+      if (!readyToFetch) {
+        await this.store.write(NAMESPACE, session.sessionId, session);
+        return toView(session);
+      }
+      const selection = await invokeAdapter(
+        this.connections,
+        ownerId,
+        account,
+        "photos.get_selection",
+        { sessionId: session.providerSessionId },
+      ) as { items?: PhotoPickerItem[] };
+      if (await this.expireIfPast(session)) return toView(session);
+      session.status = "ready";
+      session.fixtureReady = false;
+      session.items = (selection.items ?? []).slice(0, 25);
+      await this.store.write(NAMESPACE, session.sessionId, session);
+      return toView(session);
+    });
+  }
+
   async get(ownerId: string, connectionId: string, sessionId: string): Promise<PhotoPickerSessionView> {
     return this.withLock(sessionId, async () => {
       const session = await this.loadOwned(ownerId, connectionId, sessionId);
-      if (session.status === "cancelled" || session.status === "expired") return toView(session);
-      if (await this.expireIfPast(session)) return toView(session);
-      if (session.status === "ready") return toView(session);
+      return this.refreshSession(ownerId, session);
+    });
+  }
 
-      return this.connections.runWithConnection(ownerId, connectionId, async (account) => {
-        requirePhotosApp(account);
-        if (await this.expireIfPast(session)) return toView(session);
-        const broker = this.connections.broker;
-        const isLive = Boolean(broker?.proxy && account.providerAccountId);
-        let readyToFetch = Boolean(session.fixtureReady);
-        if (isLive) {
-          const polled = await broker!.proxy!<{ mediaItemsSet?: boolean; expireTime?: string }>(
-            ownerId,
-            account.providerAccountId!,
-            "google-photos",
-            `https://photospicker.googleapis.com/v1/sessions/${encodeURIComponent(session.providerSessionId)}`,
-            "GET",
-          );
-          if (polled.expireTime && Number.isFinite(Date.parse(polled.expireTime))) {
-            const upstreamExp = Date.parse(polled.expireTime);
-            if (upstreamExp < Date.parse(session.expiresAt)) session.expiresAt = new Date(upstreamExp).toISOString();
-            if (await this.expireIfPast(session)) return toView(session);
-          }
-          readyToFetch = Boolean(polled.mediaItemsSet);
-        }
-        if (!readyToFetch) {
-          await this.store.write(NAMESPACE, session.sessionId, session);
-          return toView(session);
-        }
-        const selection = await invokeAdapter(
-          this.connections,
-          ownerId,
-          account,
-          "photos.get_selection",
-          { sessionId: session.providerSessionId },
-        ) as { items?: PhotoPickerItem[] };
-        if (await this.expireIfPast(session)) return toView(session);
-        session.status = "ready";
-        session.fixtureReady = false;
-        session.items = (selection.items ?? []).slice(0, 25);
-        await this.store.write(NAMESPACE, session.sessionId, session);
-        return toView(session);
-      });
+  /** Retrieve selected media items through the same owner- and connection-scoped session lifecycle. */
+  async getSelection(ownerId: string, sessionId: string): Promise<{ sessionId: string; items: PhotoPickerItem[]; demo?: boolean }> {
+    return this.withLock(sessionId, async () => {
+      const session = await this.loadOwned(ownerId, undefined, sessionId);
+      if (session.status === "cancelled") {
+        throw new ProviderError(409, "Picker session was cancelled");
+      }
+      if (await this.expireIfPast(session)) {
+        throw new ProviderError(409, "Picker session expired");
+      }
+      const view = await this.refreshSession(ownerId, session);
+      if (view.status === "cancelled") throw new ProviderError(409, "Picker session was cancelled");
+      if (view.status === "expired") throw new ProviderError(409, "Picker session expired");
+      if (view.status !== "ready") throw new ProviderError(409, "Photo selection is not complete yet");
+      return {
+        sessionId: view.sessionId,
+        items: view.items ?? [],
+        ...(view.demo ? { demo: true } : {}),
+      };
     });
   }
 

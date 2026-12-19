@@ -50,6 +50,49 @@ export type CapabilityId =
 export type ConnectionState = "pending" | "connected" | "revoked";
 export type ApprovalDecisionStatus = "pending" | "approved" | "denied" | "stale" | "uncertain";
 
+export type PhotoPickerStatus = "pending" | "ready" | "cancelled" | "expired";
+
+export type PhotoPickerItem = {
+  id: string;
+  type: string;
+  filename: string;
+  mimeType?: string;
+};
+
+export type PhotoPickerPollingConfig = {
+  pollInterval?: string;
+  timeoutIn?: string;
+};
+
+export type PhotoPickerSessionView = {
+  sessionId: string;
+  pickerUri: string;
+  expiresAt: string;
+  status: PhotoPickerStatus;
+  pollIntervalMs?: number;
+  items?: PhotoPickerItem[];
+  demo?: boolean;
+};
+
+/** Official Google-hosted origins allowed for Google Photos Picker handoff links. */
+export const ALLOWED_PHOTO_PICKER_ORIGINS: readonly string[] = [
+  "https://photospicker.google.com",
+  "https://photos.google.com",
+];
+
+/** Return a normalized URL when `link` uses HTTPS on a verified Google Photos Picker origin. */
+export function validatePhotoPickerUri(link: unknown): string | undefined {
+  if (typeof link !== "string") return undefined;
+  try {
+    const parsed = new URL(link);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return undefined;
+    if (!ALLOWED_PHOTO_PICKER_ORIGINS.includes(parsed.origin)) return undefined;
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
 export type CapabilityDefinition = {
   id: CapabilityId;
   app: AppId;

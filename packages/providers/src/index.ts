@@ -62,7 +62,7 @@ export function createProviderRouter(options: {dataDir?: string; browserProvider
   const browser = browserProvider === "agentcore" ? createAgentCoreBrowser(store) : new BrowserService(store);
   const connections = toolProvider === "fixture" ? new ConnectionService(store) :
     toolProvider === "composio" ? configuredGmailConnections() : undefined;
-  const photos = connections ? new PhotoPickerService(store, connections) : undefined;
+  const photos = connections?.photos;
 
   async function catalog(ownerId: string): Promise<CatalogEntry[]> {
     const list = connections ? await connections.list(ownerId) : [];

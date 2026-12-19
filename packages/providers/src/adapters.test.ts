@@ -205,11 +205,24 @@ test("C5: Google Photos selection uses Picker API only and fixture adapters work
   const dir = await mkdtemp(join(tmpdir(), "loomy-c5-fix-"));
   try {
     const service = new ConnectionService(new FixtureStore(dir));
-    await service.connect("alice", "google-photos");
-    const picked = await executeCapability(service, "alice", "google-photos", "photos.pick", {}) as { sessionId: string; pickerUri: string };
+    const connection = await service.connect("alice", "google-photos");
+    const picked = await executeCapability(service, "alice", "google-photos", "photos.pick", {}) as { sessionId: string; pickerUri: string; status: string };
+    assert.equal(picked.status, "pending");
+    assert.notEqual(picked.sessionId, "demo-picker-session");
     assert.ok(picked.pickerUri.includes("photospicker"));
-    const items = await executeCapability(service, "alice", "google-photos", "photos.get_selection", { sessionId: picked.sessionId }) as { items: unknown[] };
+    const select = (ownerId: string, sessionId: string) =>
+      executeCapability(service, ownerId, "google-photos", "photos.get_selection", { sessionId });
+    await assert.rejects(select("alice", picked.sessionId), status(409));
+    await assert.rejects(select("bob", picked.sessionId), status(404));
+    await service.photos.fixtureComplete("alice", connection.id, picked.sessionId);
+    const items = await select("alice", picked.sessionId) as { items: unknown[] };
     assert.equal(items.items.length, 1);
+    const cancelled = await service.photos.create("alice", connection.id);
+    await service.photos.cancel("alice", connection.id, cancelled.sessionId);
+    await assert.rejects(select("alice", cancelled.sessionId), status(409));
+    await service.revoke("alice", connection.id);
+    await assert.rejects(select("alice", picked.sessionId), status(409));
+    await assert.rejects(service.photos.get("alice", connection.id, picked.sessionId), status(409));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

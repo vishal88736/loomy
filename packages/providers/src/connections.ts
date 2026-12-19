@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { ActionApproval, AppId, ApprovalBinding, CapabilityId, Connection, ConnectionState, DraftApproval, ExpectedApprovalBinding } from "@loomy/contracts";
 import { APP_BY_ID, isAppId } from "@loomy/contracts/apps";
 import { ComposioGmail } from "./composio.js";
+import { PhotoPickerService } from "./photos.js";
 import { FixtureStore, ProviderError } from "./store.js";
 
 type Draft = { operationId: string; subject: string; body: string };
@@ -79,11 +80,13 @@ export class ConnectionService {
   private readonly legacyNamespace: string;
 
   private readonly statusTimeoutMs: number;
+  readonly photos: PhotoPickerService;
 
   constructor(private readonly store: FixtureStore, readonly broker?: AccountBroker, options?: { statusTimeoutMs?: number }) {
     this.namespace = broker ? "gmail-connections-v2" : "connections-v2";
     this.legacyNamespace = broker ? "gmail-accounts" : "accounts";
     this.statusTimeoutMs = options?.statusTimeoutMs ?? 5_000;
+    this.photos = new PhotoPickerService(this.store, this);
   }
 
   /** A per-owner serialized transaction avoids racing migration, connect, approval, and revoke. */

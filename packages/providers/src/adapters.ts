@@ -1,6 +1,6 @@
 /** Real REST adapters for all 15 connected apps via Composio proxy, with deterministic local fixture fallbacks. */
-import type { AppId, CapabilityId } from "@loomy/contracts";
-import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
+import type { AppId, CapabilityId, PhotoPickerPollingConfig } from "@loomy/contracts";
+import { CAPABILITY_BY_ID, validatePhotoPickerUri } from "@loomy/contracts/apps";
 import type { ConnectionService, StoredAccount } from "./connections.js";
 import { ProviderError } from "./store.js";
 
@@ -239,11 +239,18 @@ export async function invokeAdapter(
       if (!isLive) {
         return { sessionId: "demo-picker-session", pickerUri: "https://photospicker.google.com/demo", demo: true };
       }
-      const session = await proxy<{ id?: string; pickerUri?: string }>(
+      const session = await proxy<{ id?: string; pickerUri?: string; expireTime?: string; pollingConfig?: PhotoPickerPollingConfig }>(
         "google-photos", "https://photospicker.googleapis.com/v1/sessions", "POST", {},
       );
       if (!session.id || !session.pickerUri) throw new ProviderError(503, "Google Photos Picker did not return a session");
-      return { sessionId: session.id, pickerUri: session.pickerUri };
+      const pickerUri = validatePhotoPickerUri(session.pickerUri);
+      if (!pickerUri) throw new ProviderError(503, "Google Photos Picker returned an unsafe URL");
+      return {
+        sessionId: session.id,
+        pickerUri,
+        ...(session.expireTime ? { expireTime: session.expireTime } : {}),
+        ...(session.pollingConfig ? { pollingConfig: session.pollingConfig } : {}),
+      };
     }
 
     case "photos.get_selection": {
@@ -470,9 +477,16 @@ export async function executeCapability(
   capability: CapabilityId,
   args: Record<string, unknown>,
 ): Promise<unknown> {
+  if (app === "google-photos" && capability === "photos.get_selection") {
+    const sessionId = assertMatch(args.sessionId, ID_RE, "sessionId");
+    return connections.photos.getSelection(ownerId, sessionId);
+  }
   const list = await connections.list(ownerId, app);
   const active = list.find((item) => item.status === "connected");
   if (!active) throw new ProviderError(409, `Connect ${app} in Connections first`);
+  if (app === "google-photos" && capability === "photos.pick") {
+    return connections.photos.create(ownerId, active.id);
+  }
   return connections.runWithConnection(ownerId, active.id, (account) =>
     invokeAdapter(connections, ownerId, account, capability, args));
 }
