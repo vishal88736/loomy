@@ -10,7 +10,7 @@ import { answerQuestion, botScreen, decideApproval, dispatchOccurrence, emit, en
 import { createSchedule, updateSchedule, deleteSchedule, listSchedules, reconcileSchedules, scheduleCommand, demoSchedule, scheduleInput } from "./schedules.js";
 import type { z } from "zod";
 import { hasAllowance, usageMeter, usageSnapshot, limitMessage, noPlanMessage, settleUsage, type UsageBuffer } from "./usage.js";
-import { runPiTurn, recoverUsage } from "./pi.js";
+import { classifyTurnError, runPiTurn, recoverUsage } from "./pi.js";
 import { configuredGmailConnections, ProviderError } from "@loomy/providers";
 
 const configuredEngine = (): "fixture" | "sarvam" | "bedrock" =>
@@ -245,13 +245,16 @@ export const owner = actor({
         !c.state.runs.some((other) => other.botId === candidate.botId && ["running", "waiting"].includes(other.status)));
       if (!run) return;
       let meter: ReturnType<typeof usageMeter> | undefined;
+      const startedAt = Date.now();
+      const queueDelayMs = Math.max(0, startedAt - Date.parse(run.createdAt || "") || 0);
       c.vars.activeBots[run.botId]=true;
       setStatus(c.state, run, "running");
+      c.log.info({msg:"Run started",runId:run.id,botId:run.botId,queueDelayMs});
       try {
         await c.saveState({ immediate: true });
         const engine = c.state.botEngines[run.botId];
         if (engine !== configuredEngine()) {
-          emit(c.state, run.id, {type:"error",message:"This bot belongs to a different configured harness; create a new bot or restore its harness."});
+          emit(c.state, run.id, {type:"error",code:"provider_error",message:"This bot belongs to a different configured harness; create a new bot or restore its harness."});
           setStatus(c.state, run, "failed");
           return;
         }
@@ -282,7 +285,7 @@ export const owner = actor({
           }
           // Keep rejected prompts out of Pi history. Recovery may only need to replay a saved answer.
           if (c.state.baseByRun[run.id] === undefined && !meter.available()) {
-            emit(c.state, run.id, {type:"error", message:meter.limit === 0 ? noPlanMessage : limitMessage});
+            emit(c.state, run.id, {type:"error", code:"quota", message:meter.limit === 0 ? noPlanMessage : limitMessage});
             setStatus(c.state, run, "failed");
             return;
           }
@@ -290,6 +293,7 @@ export const owner = actor({
             engine, meter, answers, ownerId, db:c.db, bot:{...bot}, run:{...run},
             base:c.state.baseByRun[run.id],
             emitted:c.state.events.filter(event=>event.runId===run.id&&event.type==="text").map(event=>event.type==="text"?event.text:"").join(""),
+            hasPendingApproval: () => findDraft()?.status === "pending",
             storeBase:async base=>{
               c.state.baseByRun[run.id]=base;
               c.state.usagePending[run.id] = {botId:bot.id, base, attempt:0};
@@ -338,7 +342,7 @@ export const owner = actor({
             },
           });
           if(run.status!=="running")return;
-          if (typeof outcome === "object") {
+          if (typeof outcome === "object" && "question" in outcome) {
             emit(c.state, run.id, { type: "question", question: outcome });
             setStatus(c.state, run, "waiting");
             return;
@@ -349,7 +353,25 @@ export const owner = actor({
             setStatus(c.state, run, "waiting");
             return;
           }
-          if(outcome!=="completed")emit(c.state, run.id, {type:"error",message:meter.blocked ? (meter.limit === 0 ? noPlanMessage : limitMessage) : outcome==="interrupted"?"Run interrupted during durable provider recovery":"Model turn did not complete"});
+          if (typeof outcome === "object") {
+            const quota = meter.blocked;
+            emit(c.state, run.id, {
+              type: "error",
+              code: quota ? "quota" : outcome.code,
+              message: quota ? (meter.limit === 0 ? noPlanMessage : limitMessage) : outcome.message,
+            });
+            c.log.warn({msg:"Run failed",runId:run.id,botId:run.botId,code:quota?"quota":outcome.code,durationMs:Date.now()-startedAt});
+            setStatus(c.state, run, outcome.outcome);
+            return;
+          }
+          if(outcome!=="completed") {
+            const code = meter.blocked ? "quota" : outcome === "interrupted" ? "interrupted" : "provider_error";
+            emit(c.state, run.id, {
+              type:"error",
+              code,
+              message:meter.blocked ? (meter.limit === 0 ? noPlanMessage : limitMessage) : outcome==="interrupted"?"Run interrupted during durable provider recovery":"Model turn did not complete",
+            });
+          }
           setStatus(c.state,run,outcome);
         } else if (run.prompt.startsWith("/ask ")) {
           const answer = answers.get("fixture");
@@ -381,14 +403,16 @@ export const owner = actor({
           }
           setStatus(c.state, run, "completed");
         }
-      } catch {
+      } catch (error) {
         if (run.status !== "running") return;
-        emit(c.state, run.id, { type: "error", message: "Turn could not complete" });
+        const classified = classifyTurnError(error, meter);
+        emit(c.state, run.id, { type: "error", code: classified.code, message: classified.message });
+        c.log.warn({msg:"Run failed",runId:run.id,botId:run.botId,code:classified.code,durationMs:Date.now()-startedAt});
         setStatus(c.state, run, "failed");
       } finally {
         // An immediate answer resumes the same run. Keep its usage buffer until settlement finishes.
         try {
-          if (terminal(run.status)) c.log.info({msg:"Run ended",runId:run.id,status:run.status});
+          if (terminal(run.status)) c.log.info({msg:"Run ended",runId:run.id,botId:run.botId,status:run.status,durationMs:Date.now()-startedAt});
           await c.saveState({ immediate: true });
           await armPush(c);
           if (meter) await finishUsage(c, run.id, 0, meter.reconcile);

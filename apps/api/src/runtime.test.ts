@@ -425,3 +425,24 @@ test("Rivet retries a background push without a client or another bot turn", asy
     send.mockReset();
   }
 }, 30_000);
+
+test("a failed turn reports a safe category and releases the next queued turn", async () => {
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "Queue recovery", instructions: "" }));
+  const path = `bots/${bot.id}/runs`;
+  process.env.LOOMY_MODEL_PROVIDER = "bedrock";
+  try {
+    const first = await parsed<Run>(await request(path, "POST", { prompt: "Fail under wrong harness" }));
+    const second = await parsed<Run>(await request(path, "POST", { prompt: "Queued behind failure" }));
+    const firstEvents = await events(await request(`${path}/${first.id}/events`));
+    expect(firstEvents.find(event => event.type === "error")).toMatchObject({ type: "error", code: "provider_error" });
+    expect(firstEvents.at(-1)).toMatchObject({ type: "status", status: "failed" });
+    const secondEvents = await events(await request(`${path}/${second.id}/events`));
+    expect(secondEvents.at(-1)).toMatchObject({ type: "status", status: "failed" });
+  } finally {
+    process.env.LOOMY_MODEL_PROVIDER = "fixture";
+  }
+  const recovered = await parsed<Run>(await request(path, "POST", { prompt: "Recovered" }));
+  const recoveredEvents = await events(await request(`${path}/${recovered.id}/events`));
+  expect(recoveredEvents.at(-1)).toMatchObject({ type: "status", status: "completed" });
+  expect(recoveredEvents.filter(event => event.type === "text").map(event => event.text).join("")).toBe("I received your message: Recovered");
+});

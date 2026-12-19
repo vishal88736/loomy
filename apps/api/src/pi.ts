@@ -6,11 +6,12 @@ import {
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { RawAccess } from "rivetkit/db";
-import type { Bot, Run, UserQuestion, QuestionAnswer } from "@loomy/contracts";
+import type { Bot, Run, RunErrorCode, UserQuestion, QuestionAnswer } from "@loomy/contracts";
 import { chatImages } from "@loomy/providers";
 import { actorSqlite } from "./pi-sqlite.js";
 import { bedrockModels, bedrockRef } from "./bedrock.js";
 import { flash, sarvamModels, receiptFor, type Meter } from "./sarvam.js";
+import { limitMessage, noPlanMessage } from "./usage.js";
 import { webSearchExtension } from "./web-search.js";
 
 function botStorage(db: RawAccess, botId: string) {
@@ -52,6 +53,8 @@ type PiHooks = {
   answers: Map<string, QuestionAnswer>;
   base?: number;
   emitted: string;
+  timeoutMs?: number;
+  hasPendingApproval?(): boolean;
   storeBase(base:number): Promise<void>;
   append(text:string): Promise<void>;
   cancelled(): boolean;
@@ -138,13 +141,53 @@ function turnTools(hooks: PiHooks, tavilyKey?: string) {
 }
 
 export type PiOutcome = "completed" | "failed" | "interrupted" | "cancelled";
+export type PiFailure = { kind: "failure"; outcome: "failed" | "interrupted"; code: RunErrorCode; message: string };
+
+/** Bounded turn timeout that stays inside Rivet's 180s actionTimeout. */
+export function turnTimeoutMs(raw = process.env.LOOMY_TURN_TIMEOUT_MS): number {
+  if (raw === undefined || raw.trim() === "") return 120_000;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 100) return 120_000;
+  return Math.min(Math.floor(parsed), 170_000);
+}
+
+/** Map internal failures to safe, user-facing categories without leaking raw provider messages or secrets. */
+export function classifyTurnError(error: unknown, meter?: { blocked?: boolean; limit?: number | null }): { code: RunErrorCode; message: string } {
+  if (meter?.blocked) {
+    return { code: "quota", message: meter.limit === 0 ? noPlanMessage : limitMessage };
+  }
+  const name = error instanceof Error ? error.name : "";
+  const text = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (name === "TimeoutError" || name === "AbortError" || /timeout|timed out|etimedout/i.test(text)) {
+    return { code: "provider_timeout", message: "The model timed out before finishing. Please try again." };
+  }
+  if (/rate.?limit|throttl|too many requests|\b429\b/i.test(text)) {
+    return { code: "provider_rate_limit", message: "The model provider is temporarily rate-limiting requests. Please try again shortly." };
+  }
+  if (/unauthori[sz]ed|forbidden|accessdenied|invalid.?key|credential|\b401\b|\b403\b/i.test(text)) {
+    return { code: "provider_auth", message: "Model provider credentials are unavailable or rejected. Check server configuration." };
+  }
+  if (/sqlite|storage|database|enospc|ebusy|locked/i.test(text)) {
+    return { code: "storage_failure", message: "Conversation storage failed while saving this turn. Please try again." };
+  }
+  if (/quota|weekly allowance|active plan/i.test(text)) {
+    return { code: "quota", message: meter?.limit === 0 ? noPlanMessage : limitMessage };
+  }
+  return { code: "provider_error", message: "The model turn could not complete. Please try again." };
+}
+
+/** Reject silent empty completed turns unless a question or approval is parked for the user. */
+export function ensureVisibleOutput(text: string, hasPendingQuestion: boolean, hasPendingApproval: boolean): "completed" | "empty_output" {
+  if (text.trim().length > 0 || hasPendingQuestion || hasPendingApproval) return "completed";
+  return "empty_output";
+}
 
 /** One Pi Durable conversation per bot, backed by the actor's remote/local SQLite.
  * Run ID is the stable submission ID, so recovery resumes an existing turn rather
  * than submitting duplicate text. Persisted UI chunks are append-only: a divergent
  * provider retry gets an explicit interrupted outcome instead of corrupting history.
  */
-export async function runPiTurn(hooks:PiHooks):Promise<PiOutcome | UserQuestion> {
+export async function runPiTurn(hooks:PiHooks):Promise<PiOutcome | UserQuestion | PiFailure> {
   const tavilyKey = process.env.TAVILY_API_KEY?.trim();
   const useBedrock = hooks.engine === "bedrock";
   const storage = await botStorage(hooks.db, hooks.bot.id);
@@ -201,6 +244,17 @@ export async function runPiTurn(hooks:PiHooks):Promise<PiOutcome | UserQuestion>
     };
     watch.start(async call=>{if(call.kind==="value")await publish(call.value as unknown as Projection);});
     let abortRequested=false;
+    let timedOut=false;
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timeout">(resolve => {
+      timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        abortRequested = true;
+        void root.abort(context).catch(() => {});
+        resolve("timeout");
+      }, hooks.timeoutMs ?? turnTimeoutMs());
+      timeoutHandle.unref?.();
+    });
     const cancellation=setInterval(()=>{
       if(hooks.cancelled()&&!abortRequested){abortRequested=true;void root.abort(context).catch(()=>{});}
     },100);
@@ -230,12 +284,18 @@ export async function runPiTurn(hooks:PiHooks):Promise<PiOutcome | UserQuestion>
         const answer = hooks.answers.get(String(slot.taskId));
         if (answer) await harness.signal(slot.taskId, userAnswer, "reply", answer, context);
       }
-      const settled = await Promise.race([submission.wait(context), parked]);
+      const settled = await Promise.race([submission.wait(context), parked, timeout]);
+      if (settled === "timeout" || timedOut) {
+        return { kind: "failure", outcome: "failed", code: "provider_timeout", message: "The model timed out before finishing. Please try again." };
+      }
       if ("question" in settled) return settled;
       await watch.stop();
       if(hooks.cancelled())return "cancelled";
       if(settled.status!=="done"||settled.type!=="input"){
-        return settled.status==="unanswered"&&["interrupted","restart_limit","aborted"].includes(settled.reason) ? "interrupted":"failed";
+        if (settled.status==="unanswered"&&["interrupted","restart_limit","aborted"].includes(settled.reason)) {
+          return { kind: "failure", outcome: "interrupted", code: "interrupted", message: "Run interrupted during durable provider recovery." };
+        }
+        return { kind: "failure", outcome: "failed", code: "provider_error", message: "The model turn did not complete. Please try again." };
       }
       const answer=await root.commit(tx=>tx.entry(AssistantEntry,settled.answer),context);
       // The final answer is durable and visible in watch.value; when a delayed
@@ -244,9 +304,17 @@ export async function runPiTurn(hooks:PiHooks):Promise<PiOutcome | UserQuestion>
       const finalView=answer&&!view.entries.some(entry=>entry.id===Number(answer.id))?
         {...view,entries:[...view.entries,{id:Number(answer.id),model:answer.model as readonly ModelMessage[]}],docs:{}}:{...view,docs:{}};
       await publish(finalView);
-      return divergent || !projectText(finalView,base).startsWith(emitted) ? "interrupted" : "completed";
+      const finalText = projectText(finalView, base);
+      if (divergent || !finalText.startsWith(emitted)) {
+        return { kind: "failure", outcome: "interrupted", code: "interrupted", message: "Run interrupted during durable provider recovery." };
+      }
+      if (ensureVisibleOutput(finalText, false, hooks.hasPendingApproval?.() ?? false) === "empty_output") {
+        return { kind: "failure", outcome: "failed", code: "empty_output", message: "The model returned an empty reply. Please try again." };
+      }
+      return "completed";
     } finally {
       clearInterval(cancellation);
+      if (timeoutHandle) clearTimeout(timeoutHandle);
       await watch.stop();
     }
   } finally {await harness.close(context);}

@@ -3,6 +3,15 @@ import type { BotAvatar } from "./avatar.js";
 
 export type Bot = { id: string; name: string; instructions: string; createdAt: string; avatar?: BotAvatar };
 export type RunStatus = "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled" | "interrupted";
+export type RunErrorCode =
+  | "quota"
+  | "provider_timeout"
+  | "provider_rate_limit"
+  | "provider_auth"
+  | "empty_output"
+  | "storage_failure"
+  | "provider_error"
+  | "interrupted";
 export const chatImageLimits = { count: 10, bytes: 5 * 1024 * 1024, types: ["image/jpeg", "image/png", "image/webp"] };
 /** A prompt belongs to the run itself. An assistant bubble starts at its first text event. */
 export type ReplyTarget = { runId: string; eventId?: number };
@@ -47,7 +56,7 @@ export type RunEvent = { id: number; runId: string; at: string } & (
   | { type: "approval"; approval: Approval }
   | { type: "browser"; session: BrowserSession }
   | { type: "artifact"; artifact: Artifact }
-  | { type: "error"; message: string }
+  | { type: "error"; message: string; code?: RunErrorCode }
 );
 
 /** Use the same bubble boundaries for streaming, history and resolving a reply. */
