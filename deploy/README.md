@@ -54,7 +54,7 @@ From the development app, check that a real browser can sign into a dedicated te
 
 ## Automatic production deployments
 
-A push to `main` must pass both verification jobs. The production job calls [.github/workflows/deploy.yml](../.github/workflows/deploy.yml) with only `id-token: write`. Pull requests run verification only. Main runs are serialized and GitHub can supersede pending runs. The host fetches the tip of main and rejects stale SHAs. Publish GitHub Releases manually for milestones.
+A push to `main` must pass both verification jobs. The production job calls [.github/workflows/deploy.yml](../.github/workflows/deploy.yml) with only `id-token: write`. Pull requests and manual runs of Verify pilot run verification only. Main runs are serialized and GitHub can supersede pending runs. The host fetches the tip of main and rejects stale SHAs. Publish GitHub Releases manually for milestones.
 
 The separate `loomy-github-deploy` CloudFormation stack in Mumbai uses [infra/deploy.yaml](../infra/deploy.yaml). Supply the matching `loomy-pilot` outputs as parameters (identifiers only). On initial setup, supply ExistingProviderArn if the account already has GitHub OIDC. Preview stack changes with CAPABILITY_IAM before applying. Update the stack separately when its template or host changes.
 
@@ -66,10 +66,11 @@ Configure GitHub's `production` environment to allow only the branch `main`, wit
 | Target | LOOMY_INSTANCE_ID |
 | Document | LOOMY_DEPLOY_DOCUMENT |
 | StatusBucket | LOOMY_STATUS_BUCKET |
+| PublicOrigin (from the pilot stack) | LOOMY_PUBLIC_ORIGIN |
 
-The trust policy matches GitHub's immutable repository subject, production environment, main ref, caller workflow name, reusable workflow path and STS audience. The role can invoke only the deployment document on the configured instance and read one status object. The host writes the run ID, attempt, SHA and outcome there. Match all fields before accepting success. No AWS keys or application secrets belong in Actions. Protect changes to main, especially workflows and deployment scripts, since the host executes code from that branch as administrator.
+Before installing the role, compare the trust policy subject prefix with `gh api repos/vishal88736/loomy/actions/oidc/customization/sub --jq .sub_claim_prefix`. The trust policy matches GitHub's immutable repository subject, production environment, main ref, caller workflow name, reusable workflow path and STS audience. The role can invoke only the deployment document on the configured instance and read one status object. The host writes the run ID, attempt, SHA and outcome there. Match all fields before accepting success. No AWS keys or application secrets belong in Actions. Protect changes to main, especially workflows and deployment scripts, since the host executes code from that branch as administrator.
 
-The existing checkout at `/opt/loomy/source` must be clean with the HTTPS origin. The host locks the rollout, preserves the running API and web images as `:previous`, rebuilds the private environment after reboot or when the deployment changes its renderer, and runs public smoke checks. When the renderer changes, a failed deployment restores the previous environment alongside the images. A failed build, health check or smoke test triggers a checkout and image rollback. This cannot undo data migrations, host loss or a hard process kill. Investigate timeouts via the SSM command ID before retrying. Re-run the failed job for the current main SHA or revert the change on main to deploy a correction. Use the manual bootstrap below for a fresh host.
+The existing checkout at `/opt/loomy/source` must be clean with the HTTPS origin. The host locks the rollout, preserves the running API and web images as `:previous`, refreshes the private environment on every rollout, and runs public smoke checks. A failed rollout restores the previous environment alongside the images. A failed build, health check or smoke test triggers a checkout and image rollback. This cannot undo data migrations, host loss or a hard process kill. Investigate timeouts via the SSM command ID before retrying. Re-run the failed job for the current main SHA or revert the change on main to deploy a correction. Use the manual bootstrap below for a fresh host.
 
 ### Docker disk space
 

@@ -113,7 +113,7 @@ Resources:
                 token.actions.githubusercontent.com:ref: refs/heads/main
                 token.actions.githubusercontent.com:workflow: Verify pilot
                 token.actions.githubusercontent.com:job_workflow_ref: vishal88736/loomy/.github/workflows/deploy.yml@refs/heads/main
-                token.actions.githubusercontent.com:sub: repo:vishal88736/loomy:environment:production
+                token.actions.githubusercontent.com:sub: repo:vishal88736@186583565/loomy@1503135444:environment:production
       Policies:
         - PolicyName: DeployLoomy
           PolicyDocument:

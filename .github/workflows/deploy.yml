@@ -11,7 +11,7 @@ jobs:
       id-token: write
     environment:
       name: production
-      url: https://loomy.example.com
+      url: ${{ vars.LOOMY_PUBLIC_ORIGIN }}
     steps:
       - name: Assume the production deployment role
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2

@@ -484,7 +484,6 @@ Resources:
   UserPoolClient:
     Type: AWS::Cognito::UserPoolClient
     Condition: CreateHost
-    DependsOn: Distribution
     Properties:
       ClientName: !Sub '${AWS::StackName}-web'
       UserPoolId: !Ref UserPool
