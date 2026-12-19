@@ -11,7 +11,9 @@ import { createSchedule, updateSchedule, deleteSchedule, listSchedules, reconcil
 import type { z } from "zod";
 import { hasAllowance, usageMeter, usageSnapshot, limitMessage, noPlanMessage, settleUsage, type UsageBuffer } from "./usage.js";
 import { classifyTurnError, runPiTurn, recoverUsage } from "./pi.js";
-import { configuredGmailConnections, ProviderError } from "@loomy/providers";
+import { configuredConnections, configuredGmailConnections, executeCapability, invokeAdapter, ProviderError } from "@loomy/providers";
+import { resolveOwnerConnection, stageBoundWrite } from "./tools.js";
+import type { AppId, CapabilityId } from "@loomy/contracts";
 
 const configuredEngine = (): "fixture" | "sarvam" | "bedrock" =>
   process.env.LOOMY_MODEL_PROVIDER === "bedrock" ? "bedrock"
@@ -181,6 +183,48 @@ export const owner = actor({
     decide: async (c, botId: string, runId: string, id: string, approved: boolean) => {
       const run = c.state.runs.find(item => item.id === runId && item.botId === botId);
       if (!run || run.status !== "waiting" || c.vars.decidingRuns[runId]) return null;
+      if (c.state.actionApprovals?.[id]) {
+        const meta = c.state.actionApprovals[id];
+        const pending = c.state.approvals.find(item => item.id === id && item.runId === runId && item.status === "pending");
+        const broker = configuredConnections();
+        if (!pending || !broker) return null;
+        c.vars.decidingRuns[runId] = true;
+        try {
+          const result = await broker.respondApproval(
+            c.key[0],
+            id,
+            approved ? "approve" : "deny",
+            runId,
+            (stored, account) => invokeAdapter(broker, c.key[0], account, stored.capability, meta.payload),
+          );
+          pending.status = result.status;
+          emit(c.state, run.id, { type: "approval", approval: { ...pending } });
+          switch (result.status) {
+            case "approved":
+              emit(c.state, run.id, { type: "text", text: `\nApproved ${meta.app} action completed.` });
+              setStatus(c.state, run, "completed");
+              break;
+            case "denied":
+              emit(c.state, run.id, { type: "text", text: `\n${meta.app} action denied; nothing was executed.` });
+              setStatus(c.state, run, "completed");
+              break;
+            case "stale":
+              emit(c.state, run.id, { type: "error", message: `${meta.app} was disconnected or changed. Reconnect and try again.` });
+              setStatus(c.state, run, "interrupted");
+              break;
+            case "uncertain":
+              emit(c.state, run.id, { type: "error", message: `${meta.app} did not confirm the result. Verify the destination before retrying.` });
+              setStatus(c.state, run, "interrupted");
+              break;
+          }
+          await c.saveState({ immediate: true });
+          await armPush(c);
+          await c.schedule.after(10, "pump");
+          return pending;
+        } finally {
+          delete c.vars.decidingRuns[runId];
+        }
+      }
       if (c.state.gmailApprovalIds?.[id]) {
         const pending = c.state.approvals.find(item => item.id === id && item.runId === runId && item.status === "pending");
         const gmail = configuredGmailConnections();
@@ -270,8 +314,12 @@ export const owner = actor({
         } else if (engine === "sarvam" || engine === "bedrock") {
           const bot = c.state.bots.find(item => item.id === run.botId)!;
           const gmail = configuredGmailConnections();
+          const broker = configuredConnections();
           const ownerId = c.key[0];
-          const findDraft = () => c.state.approvals.find(item => item.runId === run.id && c.state.gmailApprovalIds?.[item.id]);
+          const findDraft = () => c.state.approvals.find(item => item.runId === run.id && (c.state.gmailApprovalIds?.[item.id] || c.state.actionApprovals?.[item.id]));
+          const connectedApps = broker
+            ? [...new Set((await broker.list(ownerId)).filter(item => item.status === "connected").map(item => item.app))]
+            : [];
           meter = usageMeter(c.state, c.vars.usageBuffer, run.id, bot.id);
           if (c.state.baseByRun[run.id] !== undefined) {
             // Restore already billed tool rounds before a resumed turn requests another call.
@@ -340,6 +388,34 @@ export const owner = actor({
                 } catch (error) { return gmailError(error); }
               },
             },
+            capabilities: broker && connectedApps.length ? {
+              enabledApps: connectedApps,
+              executeRead: async (app: AppId, capability: CapabilityId, args: Record<string, unknown>) => {
+                if (run.status !== "running") throw new ProviderError(409, "Run is no longer active.");
+                return executeCapability(broker, ownerId, app, capability, args);
+              },
+              requestWrite: async (app: AppId, capability: CapabilityId, destination: string, payload: Record<string, unknown>, summary: string, preview?: string) => {
+                if (run.status !== "running") return "Run is no longer active.";
+                if (findDraft()) return draftPending;
+                try {
+                  const connection = await resolveOwnerConnection(broker, ownerId, app);
+                  const operationId = `${run.id}:${capability}:${destination}`;
+                  const staged = await stageBoundWrite(broker, {
+                    ownerId, runId: run.id, connectionId: connection.id, app, capability, destination, payload, operationId, summary, preview,
+                  });
+                  if (staged.status !== "pending") return "This action approval can no longer be requested.";
+                  const approval: Approval = { id: staged.id, runId: run.id, summary: staged.summary, preview, status: "pending" };
+                  if (!findDraft()) {
+                    (c.state.actionApprovals ??= {})[approval.id] = {
+                      app, capability, connectionId: connection.id, destination, payloadHash: staged.payloadHash, payload, operationId,
+                    };
+                    c.state.approvals.push(approval);
+                    await c.saveState({ immediate: true });
+                  }
+                  return "The action is waiting for the user's approval in Loomy.";
+                } catch (error) { return gmailError(error); }
+              },
+            } : undefined,
           });
           if(run.status!=="running")return;
           if (typeof outcome === "object" && "question" in outcome) {

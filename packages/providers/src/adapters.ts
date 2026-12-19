@@ -1,0 +1,434 @@
+/** Real REST adapters for all 15 connected apps via Composio proxy, with deterministic local fixture fallbacks. */
+import type { AppId, CapabilityId } from "@loomy/contracts";
+import type { ConnectionService, StoredAccount } from "./connections.js";
+import { ProviderError } from "./store.js";
+
+const ID_RE = /^[A-Za-z0-9_-]{3,128}$/;
+const RANGE_RE = /^[A-Za-z0-9 _'-]{1,64}![A-Za-z0-9:]{2,20}$/;
+const SLACK_CH_RE = /^[CGD][A-Z0-9]{4,32}$/;
+const REPO_RE = /^[A-Za-z0-9_.-]{1,64}\/[A-Za-z0-9_.-]{1,100}$/;
+const SPACE_RE = /^spaces\/[A-Za-z0-9_-]{3,64}$/;
+
+function assertMatch(value: unknown, re: RegExp, label: string): string {
+  if (typeof value !== "string" || !re.test(value.trim())) {
+    throw new ProviderError(400, `Invalid ${label}`);
+  }
+  return value.trim();
+}
+
+function asText(value: unknown, label: string, max = 4000): string {
+  if (typeof value !== "string" || !value.trim() || value.length > max) {
+    throw new ProviderError(400, `Invalid ${label}`);
+  }
+  return value.trim();
+}
+
+function optionalText(value: unknown, max = 2000): string {
+  return typeof value === "string" ? value.slice(0, max) : "";
+}
+
+function asRowValues(value: unknown): (string | number | boolean)[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 50) {
+    throw new ProviderError(400, "Provide 1-50 row values");
+  }
+  return value.map((item) => {
+    if (typeof item === "string") return item.slice(0, 500);
+    if (typeof item === "number" || typeof item === "boolean") return item;
+    throw new ProviderError(400, "Row values must be strings, numbers, or booleans");
+  });
+}
+
+function extractDocText(doc: { title?: string; body?: { content?: { paragraph?: { elements?: { textRun?: { content?: string } }[] } }[] } }) {
+  const parts: string[] = [];
+  for (const el of doc.body?.content ?? []) {
+    for (const run of el.paragraph?.elements ?? []) {
+      if (run.textRun?.content) parts.push(run.textRun.content);
+    }
+  }
+  return { title: doc.title ?? "", text: parts.join("").slice(0, 5000) };
+}
+
+function extractSlideTitles(pres: { title?: string; slides?: { objectId?: string; pageElements?: { shape?: { placeholder?: { type?: string }; text?: { textElements?: { textRun?: { content?: string } }[] } } }[] }[] }) {
+  return {
+    title: pres.title ?? "",
+    slides: (pres.slides ?? []).slice(0, 50).map((slide, index) => {
+      const titleEl = (slide.pageElements ?? []).find((pe) => ["TITLE", "CENTERED_TITLE"].includes(pe.shape?.placeholder?.type ?? ""));
+      const text = (titleEl?.shape?.text?.textElements ?? []).map((te) => te.textRun?.content ?? "").join("").trim();
+      return { index: index + 1, id: slide.objectId ?? "", title: text || `Slide ${index + 1}` };
+    }),
+  };
+}
+
+/** Execute one capability against an already verified, owner-scoped StoredAccount. */
+export async function invokeAdapter(
+  connections: ConnectionService,
+  ownerId: string,
+  account: StoredAccount,
+  capability: CapabilityId,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const broker = connections.broker;
+  const isLive = Boolean(broker?.proxy && account.providerAccountId);
+  const proxy = <T>(app: AppId, url: string, method: "GET" | "POST" | "PATCH", body?: unknown, headers?: Record<string, string>) =>
+    broker!.proxy!<T>(ownerId, account.providerAccountId!, app, url, method, body, headers);
+
+  switch (capability) {
+    case "gmail.read":
+      return isLive
+        ? { messages: await broker!.read(ownerId, account.providerAccountId!) }
+        : { messages: [{ subject: "Welcome to the demo inbox", body: "This test message is not from an external account." }] };
+
+    case "gmail.draft.create": {
+      const subject = asText(args.subject, "subject", 512);
+      const body = optionalText(args.body, 10_000);
+      if (isLive) {
+        await broker!.createDraft(ownerId, account.providerAccountId!, { subject, body });
+        return { created: true, subject };
+      }
+      return { created: true, demo: true, subject };
+    }
+
+    case "drive.search": {
+      const query = asText(args.query, "Drive query", 200);
+      if (!isLive) {
+        return {
+          files: [{
+            id: "demo-file-1",
+            name: `Project brief (${query})`,
+            mimeType: "application/vnd.google-apps.document",
+            webViewLink: "https://drive.google.com/file/d/demo-file-1/view",
+            modifiedTime: "2026-12-19T09:00:00Z",
+          }],
+        };
+      }
+      const escaped = query.replace(/['\\]/g, "\\$&");
+      const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(`name contains '${escaped}' and trashed = false`)}&pageSize=10&fields=files(id,name,mimeType,webViewLink,modifiedTime)`;
+      const res = await proxy<{ files?: { id?: string; name?: string; mimeType?: string; webViewLink?: string; modifiedTime?: string }[] }>("google-drive", url, "GET");
+      return { files: (res.files ?? []).slice(0, 10) };
+    }
+
+    case "docs.read": {
+      const docId = assertMatch(args.documentId, ID_RE, "documentId");
+      if (!isLive) return { documentId: docId, title: "Demo Document", text: "Sample document content for local testing." };
+      const res = await proxy<{ title?: string; body?: { content?: { paragraph?: { elements?: { textRun?: { content?: string } }[] } }[] } }>(
+        "google-docs", `https://docs.googleapis.com/v1/documents/${encodeURIComponent(docId)}`, "GET",
+      );
+      return { documentId: docId, ...extractDocText(res) };
+    }
+
+    case "docs.create": {
+      const title = asText(args.title, "document title", 200);
+      if (!isLive) return { documentId: "demo-doc-created", title, demo: true };
+      const created = await proxy<{ documentId?: string; title?: string }>(
+        "google-docs", "https://docs.googleapis.com/v1/documents", "POST", { title },
+      );
+      if (!created.documentId) throw new ProviderError(503, "Google Docs did not confirm creation");
+      return { documentId: created.documentId, title: created.title ?? title };
+    }
+
+    case "sheets.read": {
+      const sheetId = assertMatch(args.spreadsheetId, ID_RE, "spreadsheetId");
+      const range = assertMatch(args.range, RANGE_RE, "range");
+      if (!isLive) return { spreadsheetId: sheetId, range, values: [["Date", "Note"], ["2026-12-19", "Demo row"]] };
+      const res = await proxy<{ range?: string; values?: unknown[][] }>(
+        "google-sheets", `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(range)}`, "GET",
+      );
+      return { spreadsheetId: sheetId, range: res.range ?? range, values: (res.values ?? []).slice(0, 50) };
+    }
+
+    case "sheets.append": {
+      const sheetId = assertMatch(args.spreadsheetId, ID_RE, "spreadsheetId");
+      const range = assertMatch(args.range, RANGE_RE, "range");
+      const values = asRowValues(args.values);
+      if (!isLive) return { spreadsheetId: sheetId, range, updatedRows: 1, demo: true };
+      const res = await proxy<{ updates?: { updatedRange?: string; updatedRows?: number } }>(
+        "google-sheets",
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+        "POST",
+        { values: [values] },
+      );
+      return { spreadsheetId: sheetId, updatedRange: res.updates?.updatedRange ?? range, updatedRows: res.updates?.updatedRows ?? 1 };
+    }
+
+    case "slides.read": {
+      const presentationId = assertMatch(args.presentationId, ID_RE, "presentationId");
+      if (!isLive) return { presentationId, title: "Demo Deck", slides: [{ index: 1, id: "s1", title: "Overview" }] };
+      const res = await proxy<Parameters<typeof extractSlideTitles>[0]>(
+        "google-slides", `https://slides.googleapis.com/v1/presentations/${encodeURIComponent(presentationId)}`, "GET",
+      );
+      return { presentationId, ...extractSlideTitles(res) };
+    }
+
+    case "slides.create": {
+      const title = asText(args.title, "presentation title", 200);
+      if (!isLive) return { presentationId: "demo-slides-created", title, demo: true };
+      const res = await proxy<{ presentationId?: string; title?: string }>(
+        "google-slides", "https://slides.googleapis.com/v1/presentations", "POST", { title },
+      );
+      if (!res.presentationId) throw new ProviderError(503, "Google Slides did not confirm creation");
+      return { presentationId: res.presentationId, title: res.title ?? title };
+    }
+
+    case "calendar.list": {
+      const now = new Date().toISOString();
+      const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      const timeMin = typeof args.timeMin === "string" ? args.timeMin : now;
+      const timeMax = typeof args.timeMax === "string" ? args.timeMax : tomorrow;
+      if (!isLive) {
+        return {
+          events: [
+            { id: "demo-evt-1", summary: "Product roadmap sync", start: "2026-12-19T05:00:00Z", end: "2026-12-19T05:30:00Z", htmlLink: "https://calendar.google.com/event?eid=demo1" },
+            { id: "demo-evt-2", summary: "Design review", start: "2026-12-19T08:30:00Z", end: "2026-12-19T09:00:00Z", htmlLink: "https://calendar.google.com/event?eid=demo2" },
+          ],
+        };
+      }
+      const params = new URLSearchParams({ timeMin, timeMax, singleEvents: "true", orderBy: "startTime", maxResults: "20" });
+      const res = await proxy<{ items?: { id?: string; summary?: string; start?: { dateTime?: string; date?: string }; end?: { dateTime?: string; date?: string }; htmlLink?: string }[] }>(
+        "google-calendar", `https://www.googleapis.com/calendar/v3/calendars/primary/events?${params}`, "GET",
+      );
+      return {
+        events: (res.items ?? []).slice(0, 20).map((evt) => ({
+          id: evt.id ?? "",
+          summary: evt.summary ?? "(Untitled)",
+          start: evt.start?.dateTime ?? evt.start?.date ?? "",
+          end: evt.end?.dateTime ?? evt.end?.date ?? "",
+          htmlLink: evt.htmlLink ?? "",
+        })),
+      };
+    }
+
+    case "calendar.create": {
+      const summary = asText(args.summary, "event summary", 200);
+      const start = asText(args.start, "event start", 64);
+      const end = asText(args.end, "event end", 64);
+      if (!isLive) return { id: "demo-evt-created", summary, start, end, demo: true };
+      const res = await proxy<{ id?: string; htmlLink?: string }>(
+        "google-calendar",
+        "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+        "POST",
+        { summary, start: { dateTime: start }, end: { dateTime: end } },
+      );
+      if (!res.id) throw new ProviderError(503, "Google Calendar did not confirm event creation");
+      return { id: res.id, summary, htmlLink: res.htmlLink ?? "" };
+    }
+
+    case "meet.create": {
+      if (!isLive) return { name: "spaces/demo-meet", meetingUri: "https://meet.google.com/abc-defg-hij", verified: true, demo: true };
+      const created = await proxy<{ name?: string; meetingUri?: string }>(
+        "google-meet", "https://meet.googleapis.com/v2/spaces", "POST", {},
+      );
+      if (!created.name || !created.meetingUri) {
+        throw new ProviderError(503, "Google Meet did not return a meeting space");
+      }
+      // Read back the space to verify its join link exists.
+      const readBack = await proxy<{ name?: string; meetingUri?: string }>(
+        "google-meet", `https://meet.googleapis.com/v2/${created.name}`, "GET",
+      );
+      return { name: readBack.name ?? created.name, meetingUri: readBack.meetingUri ?? created.meetingUri, verified: Boolean(readBack.meetingUri) };
+    }
+
+    case "photos.pick": {
+      if (!isLive) {
+        return { sessionId: "demo-picker-session", pickerUri: "https://photospicker.google.com/demo", demo: true };
+      }
+      const session = await proxy<{ id?: string; pickerUri?: string }>(
+        "google-photos", "https://photospicker.googleapis.com/v1/sessions", "POST", {},
+      );
+      if (!session.id || !session.pickerUri) throw new ProviderError(503, "Google Photos Picker did not return a session");
+      return { sessionId: session.id, pickerUri: session.pickerUri };
+    }
+
+    case "photos.get_selection": {
+      const sessionId = assertMatch(args.sessionId, ID_RE, "sessionId");
+      if (!isLive) {
+        return { sessionId, items: [{ id: "demo-photo-1", type: "PHOTO", filename: "sample.jpg" }], demo: true };
+      }
+      const res = await proxy<{ mediaItems?: { id?: string; type?: string; mediaFile?: { filename?: string; mimeType?: string } }[] }>(
+        "google-photos",
+        `https://photospicker.googleapis.com/v1/mediaItems?sessionId=${encodeURIComponent(sessionId)}&pageSize=25`,
+        "GET",
+      );
+      return {
+        sessionId,
+        items: (res.mediaItems ?? []).slice(0, 25).map((item) => ({
+          id: item.id ?? "",
+          type: item.type ?? "PHOTO",
+          filename: item.mediaFile?.filename ?? "",
+          mimeType: item.mediaFile?.mimeType ?? "",
+        })),
+      };
+    }
+
+    case "tasks.list": {
+      const listId = typeof args.taskListId === "string" && ID_RE.test(args.taskListId) ? args.taskListId : "@default";
+      if (!isLive) return { tasks: [{ id: "demo-task-1", title: "Review release checklist", status: "needsAction" }] };
+      const res = await proxy<{ items?: { id?: string; title?: string; status?: string; due?: string }[] }>(
+        "google-tasks", `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks?maxResults=20`, "GET",
+      );
+      return { tasks: (res.items ?? []).slice(0, 20) };
+    }
+
+    case "tasks.create": {
+      const title = asText(args.title, "task title", 200);
+      const listId = typeof args.taskListId === "string" && ID_RE.test(args.taskListId) ? args.taskListId : "@default";
+      if (!isLive) return { id: "demo-task-created", title, status: "needsAction", demo: true };
+      const res = await proxy<{ id?: string; title?: string; status?: string }>(
+        "google-tasks",
+        `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks`,
+        "POST",
+        { title, ...(typeof args.notes === "string" ? { notes: args.notes.slice(0, 1000) } : {}) },
+      );
+      if (!res.id) throw new ProviderError(503, "Google Tasks did not confirm task creation");
+      return { id: res.id, title: res.title ?? title, status: res.status ?? "needsAction" };
+    }
+
+    case "contacts.search": {
+      const query = asText(args.query, "contact query", 120);
+      if (!isLive) return { contacts: [{ name: "Demo Contact", email: "demo@example.com" }] };
+      const params = new URLSearchParams({ query, readMask: "names,emailAddresses", pageSize: "10" });
+      const res = await proxy<{ results?: { person?: { names?: { displayName?: string }[]; emailAddresses?: { value?: string }[] } }[] }>(
+        "google-contacts", `https://people.googleapis.com/v1/people:searchContacts?${params}`, "GET",
+      );
+      return {
+        contacts: (res.results ?? []).slice(0, 10).map((item) => ({
+          name: item.person?.names?.[0]?.displayName ?? "",
+          email: item.person?.emailAddresses?.[0]?.value ?? "",
+        })),
+      };
+    }
+
+    case "forms.read": {
+      const formId = assertMatch(args.formId, ID_RE, "formId");
+      if (!isLive) return { formId, title: "Demo Survey", questions: [{ title: "Satisfaction?" }] };
+      const res = await proxy<{ formId?: string; info?: { title?: string }; items?: { title?: string; questionItem?: unknown }[] }>(
+        "google-forms", `https://forms.googleapis.com/v1/forms/${encodeURIComponent(formId)}`, "GET",
+      );
+      return {
+        formId: res.formId ?? formId,
+        title: res.info?.title ?? "",
+        questions: (res.items ?? []).filter((item) => item.questionItem).slice(0, 30).map((item) => ({ title: item.title ?? "" })),
+      };
+    }
+
+    case "forms.summarize": {
+      const formId = assertMatch(args.formId, ID_RE, "formId");
+      if (!isLive) return { formId, responseCount: 2, summary: "2 demo responses recorded." };
+      const res = await proxy<{ responses?: { responseId?: string; createTime?: string }[] }>(
+        "google-forms", `https://forms.googleapis.com/v1/forms/${encodeURIComponent(formId)}/responses?pageSize=25`, "GET",
+      );
+      const count = (res.responses ?? []).length;
+      return { formId, responseCount: count, summary: `Fetched ${count} form response(s).` };
+    }
+
+    case "chat.spaces.list": {
+      if (!isLive) return { spaces: [{ name: "spaces/demo-team", displayName: "Demo Team" }] };
+      const res = await proxy<{ spaces?: { name?: string; displayName?: string }[] }>(
+        "google-chat", "https://chat.googleapis.com/v1/spaces?pageSize=20", "GET",
+      );
+      return { spaces: (res.spaces ?? []).slice(0, 20) };
+    }
+
+    case "chat.message.create": {
+      const spaceName = assertMatch(args.spaceName, SPACE_RE, "spaceName");
+      const text = asText(args.text, "message text", 2000);
+      if (!isLive) return { spaceName, name: `${spaceName}/messages/demo-1`, text, demo: true };
+      const res = await proxy<{ name?: string; text?: string }>(
+        "google-chat", `https://chat.googleapis.com/v1/${spaceName}/messages`, "POST", { text },
+      );
+      if (!res.name) throw new ProviderError(503, "Google Chat did not confirm message creation");
+      return { name: res.name, spaceName };
+    }
+
+    case "slack.thread.read": {
+      const channel = assertMatch(args.channel, SLACK_CH_RE, "Slack channel");
+      const threadTs = asText(args.threadTs, "threadTs", 40);
+      if (!isLive) return { channel, threadTs, messages: [{ user: "demo", text: "Sample Slack thread message." }] };
+      const params = new URLSearchParams({ channel, ts: threadTs, limit: "20" });
+      const res = await proxy<{ ok?: boolean; messages?: { user?: string; text?: string; ts?: string }[] }>(
+        "slack", `https://slack.com/api/conversations.replies?${params}`, "GET",
+      );
+      if (res.ok === false) throw new ProviderError(503, "Slack could not read the thread");
+      return { channel, threadTs, messages: (res.messages ?? []).slice(0, 20) };
+    }
+
+    case "slack.message.post": {
+      const channel = assertMatch(args.channel, SLACK_CH_RE, "Slack channel");
+      const text = asText(args.text, "Slack message", 3000);
+      if (!isLive) return { channel, ts: "1797690000.000100", text, demo: true };
+      const res = await proxy<{ ok?: boolean; ts?: string; channel?: string }>(
+        "slack", "https://slack.com/api/chat.postMessage", "POST", { channel, text },
+      );
+      if (!res.ok || !res.ts) throw new ProviderError(503, "Slack did not confirm the message");
+      return { channel: res.channel ?? channel, ts: res.ts };
+    }
+
+    case "github.issues.list": {
+      const repo = assertMatch(args.repo, REPO_RE, "repository");
+      if (!isLive) return { repo, issues: [{ number: 1, title: "Demo issue", html_url: `https://github.com/${repo}/issues/1` }] };
+      const res = await proxy<{ number?: number; title?: string; state?: string; html_url?: string }[]>(
+        "github", `https://api.github.com/repos/${repo}/issues?state=open&per_page=15`, "GET",
+      );
+      return { repo, issues: (Array.isArray(res) ? res : []).slice(0, 15) };
+    }
+
+    case "github.issue.create": {
+      const repo = assertMatch(args.repo, REPO_RE, "repository");
+      const title = asText(args.title, "issue title", 240);
+      const body = optionalText(args.body, 4000);
+      if (!isLive) return { repo, number: 42, title, html_url: `https://github.com/${repo}/issues/42`, demo: true };
+      const res = await proxy<{ number?: number; title?: string; html_url?: string }>(
+        "github", `https://api.github.com/repos/${repo}/issues`, "POST", { title, body },
+      );
+      if (!res.number) throw new ProviderError(503, "GitHub did not confirm issue creation");
+      return { repo, number: res.number, title: res.title ?? title, html_url: res.html_url ?? "" };
+    }
+
+    case "notion.pages.search": {
+      const query = asText(args.query, "Notion query", 200);
+      if (!isLive) return { pages: [{ id: "demo-page-1", title: `Meeting notes (${query})`, url: "https://notion.so/demo-page-1" }] };
+      const res = await proxy<{ results?: { id?: string; url?: string }[] }>(
+        "notion",
+        "https://api.notion.com/v1/search",
+        "POST",
+        { query, filter: { value: "page", property: "object" }, page_size: 10 },
+        { "Notion-Version": "2022-06-28" },
+      );
+      return { pages: (res.results ?? []).slice(0, 10) };
+    }
+
+    case "notion.blocks.append": {
+      const pageId = assertMatch(args.pageId, ID_RE, "pageId");
+      const text = asText(args.text, "Notion content", 2000);
+      if (!isLive) return { pageId, appended: 1, demo: true };
+      const res = await proxy<{ results?: { id?: string }[] }>(
+        "notion",
+        `https://api.notion.com/v1/blocks/${encodeURIComponent(pageId)}/children`,
+        "PATCH",
+        {
+          children: [{
+            object: "block",
+            type: "paragraph",
+            paragraph: { rich_text: [{ type: "text", text: { content: text } }] },
+          }],
+        },
+        { "Notion-Version": "2022-06-28" },
+      );
+      return { pageId, appended: (res.results ?? []).length || 1 };
+    }
+  }
+}
+
+/** Resolve an owner's active connection for `app` and execute one capability safely. */
+export async function executeCapability(
+  connections: ConnectionService,
+  ownerId: string,
+  app: AppId,
+  capability: CapabilityId,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const list = await connections.list(ownerId, app);
+  const active = list.find((item) => item.status === "connected");
+  if (!active) throw new ProviderError(409, `Connect ${app} in Connections first`);
+  return connections.runWithConnection(ownerId, active.id, (account) =>
+    invokeAdapter(connections, ownerId, account, capability, args));
+}

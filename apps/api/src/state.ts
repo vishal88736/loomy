@@ -21,6 +21,16 @@ export type OwnerState = {
   approvals: Approval[];
   /** IDs whose decision must be resolved by the Gmail broker. */
   gmailApprovalIds?: Record<string, true>;
+  /** Bound non-Gmail write approvals resolved through the shared multi-app connection broker. */
+  actionApprovals?: Record<string, {
+    app: import("@loomy/contracts").AppId;
+    capability: import("@loomy/contracts").CapabilityId;
+    connectionId: string;
+    destination: string;
+    payloadHash: string;
+    payload: Record<string, unknown>;
+    operationId: string;
+  }>;
   schedules: Schedule[];
   receipts: ScheduleReceipt[];
   nextEventId: number;

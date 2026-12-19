@@ -47,7 +47,7 @@ export type AccountBroker = {
   revoke(ownerId: string, accountId: string, app?: AppId): Promise<void>;
   read(ownerId: string, accountId: string): Promise<{ subject: string; body: string }[]>;
   createDraft(ownerId: string, accountId: string, draft: { subject: string; body: string }): Promise<void>;
-  proxy?(ownerId: string, accountId: string, app: AppId, url: string, method: "GET" | "POST" | "PATCH", body?: unknown): Promise<unknown>;
+  proxy?<T = unknown>(ownerId: string, accountId: string, app: AppId, url: string, method: "GET" | "POST" | "PATCH", body?: unknown, headers?: Record<string, string>): Promise<T>;
 };
 
 function canonical(value: unknown): string {
@@ -418,4 +418,22 @@ export function configuredGmailConnections() {
   const directory = process.env.LOOMY_PROVIDER_DATA_DIR ?? join(process.cwd(), ".rivet", "provider-data");
   configured ??= new ConnectionService(new FixtureStore(directory), new ComposioGmail(process.env.COMPOSIO_API_KEY));
   return configured;
+}
+
+const fixtureByDir = new Map<string, ConnectionService>();
+
+/** Resolve the shared fixture or Composio broker matching LOOMY_TOOL_PROVIDER. */
+export function configuredConnections(): ConnectionService | undefined {
+  const mode = process.env.LOOMY_TOOL_PROVIDER ?? "fixture";
+  if (mode === "composio") return configuredGmailConnections();
+  if (mode === "fixture") {
+    const directory = process.env.LOOMY_PROVIDER_DATA_DIR ?? join(process.cwd(), ".rivet", "provider-data");
+    let service = fixtureByDir.get(directory);
+    if (!service) {
+      service = new ConnectionService(new FixtureStore(directory));
+      fixtureByDir.set(directory, service);
+    }
+    return service;
+  }
+  return undefined;
 }
