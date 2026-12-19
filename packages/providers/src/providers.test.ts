@@ -256,6 +256,27 @@ test("F04: listCached skips network refreshes and hanging status checks time out
     assert.equal(statusCalls, callsBeforeCached);
     await assert.rejects(service.list("alice", "slack"), status(504));
     assert.equal((await service.listCached("alice"))[0].status, "connected");
+
+    // Hold a same-owner live status refresh open and prove listCached returns independently.
+    let releaseRefresh!: () => void;
+    const gate = new Promise<void>((r) => { releaseRefresh = r; });
+    const gatedService = new ConnectionService(new FixtureStore(dir), {
+      startConnection: async () => ({ providerAccountId: "acct-1", connectLink: "https://example.test/connect" }),
+      status: async () => { await gate; return "connected" as const; },
+      revoke: async () => {},
+      read: async () => [],
+      createDraft: async () => {},
+    }, { statusTimeoutMs: 5_000 });
+    const pendingRefresh = gatedService.list("alice", "slack");
+    // Give the event loop a tick so pendingRefresh holds the per-owner transaction lock.
+    await new Promise((r) => setTimeout(r, 10));
+    const cachedWhileLocked = await Promise.race([
+      gatedService.listCached("alice"),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("listCached blocked behind live status refresh")), 200)),
+    ]);
+    assert.equal(cachedWhileLocked[0]?.status, "connected");
+    releaseRefresh();
+    assert.equal((await pendingRefresh)[0]?.status, "connected");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

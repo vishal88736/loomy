@@ -184,12 +184,19 @@ export class ConnectionService {
     return true;
   }
 
-  /** Return persisted connection records without performing live provider status refreshes. */
+  /** Return persisted connection records without waiting on live status refreshes or mutation locks. */
   async listCached(ownerId: string, app?: AppId): Promise<Connection[]> {
-    return this.transaction(ownerId, async (record) => {
-      const items = Object.values(record.accounts).filter((item) => !app || item.connection.app === app);
-      return items.map((item) => ({ ...item.connection }));
-    });
+    const record = await this.store.read<OwnerConnections>(this.namespace, ownerId);
+    const items: Connection[] = record?.version === 2
+      ? Object.values(record.accounts).map((item) => ({ ...item.connection }))
+      : [];
+    if (!record?.migratedLegacy) {
+      const legacy = await this.store.read<LegacyAccount>(this.legacyNamespace, ownerId);
+      if (legacy?.connection?.id && !items.some((item) => item.id === legacy.connection.id)) {
+        items.push({ ...legacy.connection });
+      }
+    }
+    return items.filter((item) => !app || item.app === app);
   }
 
   async list(ownerId: string, app?: AppId): Promise<Connection[]> {
