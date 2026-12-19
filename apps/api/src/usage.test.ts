@@ -47,7 +47,8 @@ test("daily buckets count each request once and unlimited accounts still track u
 test("invalid plan configuration never silently disables enforcement", () => {
   expect(weeklyLimit("unlimited")).toBeNull();
   expect(weeklyLimit("123")).toBe(123);
-  for (const value of ["", "0", "-5", "1.5", "none"]) expect(() => weeklyLimit(value)).toThrow();
+  expect(weeklyLimit("0")).toBe(0);
+  for (const value of ["", "-5", "1.5", "none"]) expect(() => weeklyLimit(value)).toThrow();
 });
 
 test("public usage only exposes rounded plan percentages and recovery timing", () => {

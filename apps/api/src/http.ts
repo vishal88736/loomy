@@ -169,7 +169,10 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
           const file = await audioClip(request);
           const admission = await owner.canDictate(botId);
           if (admission === null) return notFound();
-          if (!admission) return json({error:userRecord?.weeklyTokenLimit === 0 ? noPlanMessage : limitMessage}, 429);
+          if (!admission) {
+            const limit = userRecord?.weeklyTokenLimit ?? (await owner.usage()).limit;
+            return json({error:limit === 0 ? noPlanMessage : limitMessage}, 429);
+          }
           const {text, seconds} = await dictate(file);
           if (seconds > 0) await owner.recordDictation(botId, crypto.randomUUID(), seconds);
           return json({text});

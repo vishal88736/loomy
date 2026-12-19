@@ -9,6 +9,7 @@ export const noPlanMessage = "Your account doesn’t have an active plan yet. As
 
 export function weeklyLimit(value = process.env.LOOMY_WEEKLY_TOKEN_LIMIT ?? "4000000") {
   if (value === "unlimited") return null;
+  if (!/^\d+$/.test(value)) throw new Error("Invalid LOOMY_WEEKLY_TOKEN_LIMIT");
   const limit = Number(value);
   if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid LOOMY_WEEKLY_TOKEN_LIMIT");
   return limit;

@@ -452,3 +452,43 @@ test("a failed turn reports a safe category and releases the next queued turn", 
   expect(recoveredEvents.at(-1)).toMatchObject({ type: "status", status: "completed" });
   expect(recoveredEvents.filter(event => event.type === "text").map(event => event.text).join("")).toBe("I received your message: Recovered");
 });
+
+test("queued turns wait behind approval, cancel releases the queue, and quota blocks then recovers", async () => {
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "B4 queue", instructions: "" }));
+  const path = `bots/${bot.id}/runs`;
+  const waiting = await parsed<Run>(await request(path, "POST", { prompt: "/approve Hold queue" }));
+  const queued = await parsed<Run>(await request(path, "POST", { prompt: "Run after denial" }));
+  const alice = client.owner.getOrCreate(["fixture-alice"]);
+  await expect.poll(async () => (await alice.events(bot.id, waiting.id, 0))?.run.status, { timeout: 5000 }).toBe("waiting");
+  expect((await alice.events(bot.id, queued.id, 0))?.run.status).toBe("queued");
+
+  // Cross-owner SSE and JSON snapshot reads both stay 404.
+  expect((await request(`${path}/${waiting.id}/events`, "GET", undefined, "fixture-bob")).status).toBe(404);
+  expect((await request(`${path}/${waiting.id}/events?format=json`, "GET", undefined, "fixture-bob")).status).toBe(404);
+
+  const approvalEvent = (await alice.events(bot.id, waiting.id, 0))?.events.find(event => event.type === "approval");
+  if (!approvalEvent || approvalEvent.type !== "approval") throw new Error("Missing approval event");
+  expect(await parsed(await request(`${path}/${waiting.id}/approvals/${approvalEvent.approval.id}`, "POST", { approved: false }))).toMatchObject({ status: "denied" });
+  const afterQueue = await events(await request(`${path}/${queued.id}/events`));
+  expect(afterQueue.at(-1)).toMatchObject({ type: "status", status: "completed" });
+  expect(afterQueue.filter(event => event.type === "text").map(event => event.text).join("")).toBe("I received your message: Run after denial");
+
+  // Cancel stops a turn and lets the next turn succeed.
+  const cancelledRun = await parsed<Run>(await request(path, "POST", { prompt: "/approve Cancel me" }));
+  await expect.poll(async () => (await alice.events(bot.id, cancelledRun.id, 0))?.run.status, { timeout: 5000 }).toBe("waiting");
+  expect((await request(`${path}/${cancelledRun.id}/cancel`, "POST")).ok).toBe(true);
+  const afterCancel = await parsed<Run>(await request(path, "POST", { prompt: "After cancel" }));
+  expect((await events(await request(`${path}/${afterCancel.id}/events`))).at(-1)).toMatchObject({ type: "status", status: "completed" });
+
+  // Quota exhaustion (limit 0) rejects dictation cleanly and recovers when allowance is restored.
+  await alice.setAllowance(0);
+  const form = new FormData();
+  form.set("audio", new Blob(["fixture"], { type: "audio/webm" }), "clip");
+  const blocked = await request(`bots/${bot.id}/dictate`, "POST", form);
+  expect(blocked.status).toBe(429);
+  expect(await blocked.json()).toMatchObject({ error: expect.stringContaining("active plan") });
+  await alice.setAllowance(null);
+  const okForm = new FormData();
+  okForm.set("audio", new Blob(["fixture"], { type: "audio/webm" }), "clip");
+  expect((await request(`bots/${bot.id}/dictate`, "POST", okForm)).status).toBe(200);
+});

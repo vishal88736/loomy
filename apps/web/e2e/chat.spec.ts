@@ -1098,3 +1098,62 @@ test("the paper plane follows the dotted loop and returns without changing chats
   await expect(flight).toBeHidden();
   await expect(page.locator("nav .landscape")).toHaveCSS("background-image", /doodle\.webp/);
 });
+
+test("refresh mid-answer, queued approval, cancel, quota error and cross-owner event isolation", async ({ page, request }) => {
+  await signIn(page);
+  await createBot(page, "Reliability bot");
+  const botId = new URL(page.url()).pathname.split("/").at(-1)!;
+  let postCount = 0;
+  page.on("request", (req) => {
+    if (req.method() === "POST" && new URL(req.url()).pathname === `/api/loomy/bots/${botId}/runs`) postCount += 1;
+  });
+
+  // Reload mid-stream and verify exactly one reply and one prompt POST.
+  await send(page, "Mid-stream check");
+  await expect(page.getByText("I received your message:")).toBeVisible();
+  await page.reload();
+  await expect(page.getByTestId("assistant-reply")).toHaveCount(1);
+  await expect(page.getByTestId("assistant-reply")).toHaveText("I received your message: Mid-stream check");
+  expect(postCount).toBe(1);
+
+  // Queue a second turn behind a pending approval, deny it, and verify both finish cleanly.
+  await send(page, "/approve Gate queued turn");
+  const approval = page.getByRole("region", { name: "Approval required" });
+  await expect(approval).toBeVisible();
+  await send(page, "After gate");
+  await expect(page.getByText("I received your message: After gate")).toHaveCount(0);
+  await approval.getByRole("button", { name: "Deny" }).click();
+  await expect(page.getByText("Action denied; nothing was executed.")).toBeVisible();
+  await expect(page.getByTestId("assistant-reply").last()).toHaveText("I received your message: After gate");
+
+  // Cancel an active run and send a follow-up turn.
+  await send(page, "/approve Cancel pending turn");
+  const cancelBtn = page.getByRole("button", { name: "Cancel run" }).last();
+  await expect(cancelBtn).toBeVisible();
+  await cancelBtn.click();
+  await expect(page.getByText("cancelled")).toBeVisible();
+  await send(page, "After cancel");
+  await expect(page.getByTestId("assistant-reply").last()).toHaveText("I received your message: After cancel");
+
+  // Simulate quota exhaustion on send, confirm visible alert, then verify recovery.
+  const quotaMsg = "You’ve used your weekly allowance.";
+  await page.route(`**/api/loomy/bots/${botId}/runs`, async (route) => {
+    if (route.request().method() === "POST") {
+      return route.fulfill({ status: 429, contentType: "application/json", body: JSON.stringify({ error: quotaMsg }) });
+    }
+    return route.continue();
+  });
+  await send(page, "Blocked by quota");
+  await expect(page.getByRole("alert").filter({ hasText: "weekly allowance" })).toBeVisible();
+  await page.unroute(`**/api/loomy/bots/${botId}/runs`);
+  await send(page, "After quota resets");
+  await expect(page.getByTestId("assistant-reply").last()).toHaveText("I received your message: After quota resets");
+
+  // Second owner cannot read Alice's SSE stream or JSON snapshot.
+  const bobRuns = await request.get(`http://127.0.0.1:3001/api/loomy/bots/${botId}/runs`, { headers: { Authorization: "Bearer fixture-bob" } });
+  expect(bobRuns.status()).toBe(404);
+  const aliceRuns = await (await request.get(`http://127.0.0.1:3001/api/loomy/bots/${botId}/runs`, { headers: { Authorization: "Bearer fixture-alice" } })).json() as { id: string }[];
+  const firstRunId = aliceRuns[0].id;
+  expect((await request.get(`http://127.0.0.1:3001/api/loomy/bots/${botId}/runs/${firstRunId}/events`, { headers: { Authorization: "Bearer fixture-bob" } })).status()).toBe(404);
+  expect((await request.get(`http://127.0.0.1:3001/api/loomy/bots/${botId}/runs/${firstRunId}/events?format=json`, { headers: { Authorization: "Bearer fixture-bob" } })).status()).toBe(404);
+});
