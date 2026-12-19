@@ -40,6 +40,14 @@ async function register(c: Scheduler, schedule: Schedule) {
 
 /** Recover a crash between native cron registration and persisted schedule state. */
 export async function reconcileSchedules(c: Scheduler) {
+  for (const schedule of c.state.schedules) {
+    if (!schedule.workflowId || !schedule.enabled) continue;
+    const wf = c.state.workflows?.find((item) => item.id === schedule.workflowId && item.botId === schedule.botId);
+    if (!wf || wf.status !== "active") {
+      schedule.enabled = false;
+      await c.cron.delete(schedule.id);
+    }
+  }
   const expected = new Map(c.state.schedules.filter(schedule=>schedule.enabled).map(schedule=>[schedule.id,schedule]));
   const native = await c.cron.list();
   for (const job of native) {
@@ -51,6 +59,36 @@ export async function reconcileSchedules(c: Scheduler) {
     }
   }
   for (const schedule of expected.values()) await register(c,schedule);
+}
+
+/** Keep exactly one native cron registration aligned with a workflow's status, schedule, and pinned version. */
+export async function syncWorkflowSchedule(c: Scheduler, snapshot: import("@loomy/contracts").WorkflowSnapshot) {
+  const { workflow, version } = snapshot;
+  const linked = c.state.schedules.filter((item) => item.botId === workflow.botId && item.workflowId === workflow.id);
+  const shouldSchedule = workflow.status === "active" && Boolean(version.cron && version.timezone);
+  if (!shouldSchedule) {
+    for (const item of linked) {
+      if (item.enabled) await updateSchedule(c, workflow.botId, item.id, { enabled: false });
+    }
+    return null;
+  }
+  const desired = {
+    prompt: `Scheduled workflow: ${version.name} (v${version.version})`,
+    cron: version.cron!,
+    timezone: version.timezone!,
+    enabled: true,
+    workflowId: workflow.id,
+    workflowVersion: version.version,
+  };
+  if (linked.length === 0) {
+    return createSchedule(c, workflow.botId, desired);
+  }
+  // Keep one canonical registration and disable any stray duplicates.
+  const [primary, ...extras] = linked;
+  for (const extra of extras) {
+    if (extra.enabled) await updateSchedule(c, workflow.botId, extra.id, { enabled: false });
+  }
+  return updateSchedule(c, workflow.botId, primary.id, desired);
 }
 
 export async function updateSchedule(c: Scheduler, botId: string, id: string, input: Partial<ScheduleInput>) {

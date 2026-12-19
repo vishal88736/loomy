@@ -125,6 +125,9 @@ async function providerResponse(owner: Owner, provider: ProviderRouter, ownerId:
     } else {
       await owner.recordProviderEvent({type:"browser", session:value as BrowserSession});
     }
+  } else if (response.ok && parts[3] === "connections" && parts.at(-1) === "revoke") {
+    const revoked = await response.clone().json().catch(() => undefined) as { app?: import("@loomy/contracts").AppId } | undefined;
+    if (revoked?.app) await owner.pauseWorkflowsForApp(revoked.app);
   }
   return response;
 }

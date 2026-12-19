@@ -9,6 +9,7 @@ import * as metering from "./usage.js";
 import * as pi from "./pi.js";
 import { registry } from "./actor.js";
 import { createHandler } from "./http.js";
+import { createProviderRouter } from "@loomy/providers";
 import type { Bot, Run, ReplyTarget, RunEvent, Schedule, PlanUsage } from "@loomy/contracts";
 
 // Never contact a push provider from the local actor suite.
@@ -34,7 +35,7 @@ beforeAll(async () => {
   await registry.startAndWait();
   const config = registry.parseConfig();
   client = createClient<typeof registry>({endpoint:config.endpoint,token:config.token,namespace:config.namespace});
-  handler = createHandler(client);
+  handler = createHandler(client, createProviderRouter({ dataDir: storage, browserProvider: "local", toolProvider: "fixture" }));
 }, 30_000);
 
 afterAll(async () => {
@@ -541,4 +542,100 @@ test("D2/D4/D5: chat creates and updates validated workflows with cross-owner 40
     edges: [{ id: "e1", from: "t", fromOutput: "tick", to: "s", toInput: "content" }],
   });
   expect(ungated.status).toBe(400);
+});
+
+test("F03: activating, updating, pausing, resuming, and archiving workflows manage one real native schedule", async () => {
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "F03 Scheduler", instructions: "" }));
+  const path = `bots/${bot.id}`;
+  // Connect required apps through the normal HTTP route.
+  for (const app of ["google-calendar", "google-drive", "slack"]) {
+    await parsed(await request("connections/connect", "POST", { app }));
+  }
+  const draft = await parsed<{ workflow: { id: string; status: string; currentVersion: number }; version: { name: string; cron?: string; timezone?: string; nodes: unknown[]; edges: unknown[] } }>(
+    await request(`${path}/workflows`, "POST", {
+      name: "Weekday brief",
+      cron: "0 9 * * 1-5",
+      timezone: "Asia/Kolkata",
+      nodes: [
+        { id: "trigger", kind: "trigger", label: "Weekdays 9 AM IST", config: { cron: "0 9 * * 1-5", timezone: "Asia/Kolkata" } },
+        { id: "calendar", kind: "action", label: "Calendar", app: "google-calendar", capability: "calendar.list", config: {} },
+        { id: "drive", kind: "action", label: "Drive", app: "google-drive", capability: "drive.search", config: { query: "roadmap" } },
+        { id: "summary", kind: "summarize", label: "Summary", config: {} },
+        { id: "approval", kind: "approval", label: "Approval", config: {} },
+        { id: "slack", kind: "action", label: "Slack post", app: "slack", capability: "slack.message.post", config: { channel: "C01234ABC" } },
+      ],
+      edges: [
+        { id: "e1", from: "trigger", fromOutput: "tick", to: "calendar", toInput: "trigger" },
+        { id: "e2", from: "trigger", fromOutput: "tick", to: "drive", toInput: "trigger" },
+        { id: "e3", from: "calendar", fromOutput: "events", to: "summary", toInput: "meetings" },
+        { id: "e4", from: "drive", fromOutput: "files", to: "summary", toInput: "files" },
+        { id: "e5", from: "summary", fromOutput: "text", to: "approval", toInput: "preview" },
+        { id: "e6", from: "approval", fromOutput: "approved", to: "slack", toInput: "content" },
+      ],
+    }),
+  );
+  // Draft stays unscheduled.
+  expect(await parsed<Schedule[]>(await request(`${path}/schedules`))).toHaveLength(0);
+
+  // Activating registers exactly one enabled native cron schedule pinned to v1.
+  await parsed(await request(`${path}/workflows/${draft.workflow.id}/resume`, "POST"));
+  const activeSchedules = await parsed<Schedule[]>(await request(`${path}/schedules`));
+  expect(activeSchedules).toHaveLength(1);
+  expect(activeSchedules[0]).toMatchObject({
+    enabled: true, cron: "0 9 * * 1-5", timezone: "Asia/Kolkata",
+    workflowId: draft.workflow.id, workflowVersion: 1,
+  });
+  expect(activeSchedules[0].nextRunAt).toBeTruthy();
+
+  // Updating cron/timezone while active updates the single schedule to v2.
+  await parsed(await request(`${path}/workflows/${draft.workflow.id}`, "PATCH", {
+    expectedVersion: 1,
+    name: draft.version.name,
+    cron: "0 10 * * 1-5",
+    timezone: "UTC",
+    nodes: draft.version.nodes,
+    edges: draft.version.edges,
+  }));
+  const updatedSchedules = await parsed<Schedule[]>(await request(`${path}/schedules`));
+  expect(updatedSchedules).toHaveLength(1);
+  expect(updatedSchedules[0]).toMatchObject({
+    enabled: true, cron: "0 10 * * 1-5", timezone: "UTC", workflowVersion: 2,
+  });
+
+  // Pause disables schedule; resume re-enables same single schedule; archive disables it permanently.
+  await parsed(await request(`${path}/workflows/${draft.workflow.id}/pause`, "POST"));
+  expect((await parsed<Schedule[]>(await request(`${path}/schedules`)))[0].enabled).toBe(false);
+  await parsed(await request(`${path}/workflows/${draft.workflow.id}/resume`, "POST"));
+  const resumed = await parsed<Schedule[]>(await request(`${path}/schedules`));
+  expect(resumed).toHaveLength(1);
+  expect(resumed[0].enabled).toBe(true);
+
+  // Revoking a required app pauses the workflow and disables its native schedule.
+  const slackConns = await parsed<{ id: string; app: string }[]>(await request("connections?app=slack"));
+  await parsed(await request(`connections/${slackConns[0].id}/revoke`, "POST"));
+  expect((await parsed<{ workflow: { status: string } }>(await request(`${path}/workflows/${draft.workflow.id}`))).workflow.status).toBe("paused");
+  expect((await parsed<Schedule[]>(await request(`${path}/schedules`)))[0].enabled).toBe(false);
+
+  // Cannot reactivate while Slack is revoked (409).
+  expect((await request(`${path}/workflows/${draft.workflow.id}/resume`, "POST")).status).toBe(409);
+
+  // Archive disables permanently.
+  await parsed(await request(`${path}/workflows/${draft.workflow.id}/archive`, "POST"));
+  expect((await parsed<Schedule[]>(await request(`${path}/schedules`)))[0].enabled).toBe(false);
+
+  // Active creation with a missing connection fails 409 without persisting state.
+  const before = await parsed<unknown[]>(await request(`${path}/workflows`));
+  const badCreate = await request(`${path}/workflows`, "POST", {
+    name: "Unconnected active",
+    status: "active",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    nodes: [
+      { id: "trigger", kind: "trigger", label: "Daily", config: { cron: "0 9 * * *", timezone: "UTC" } },
+      { id: "notion", kind: "action", label: "Search", app: "notion", capability: "notion.pages.search", config: { query: "roadmap" } },
+    ],
+    edges: [{ id: "e1", from: "trigger", fromOutput: "tick", to: "notion", toInput: "trigger" }],
+  });
+  expect(badCreate.status).toBe(409);
+  expect(await parsed<unknown[]>(await request(`${path}/workflows`))).toHaveLength(before.length);
 });

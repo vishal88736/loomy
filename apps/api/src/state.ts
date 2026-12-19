@@ -106,14 +106,22 @@ export function enqueue(state: OwnerState, botId: string, prompt: string, imageI
 export function dispatchOccurrence(state: OwnerState, scheduleId: string, scheduledAt: number) {
   const schedule = state.schedules.find((item) => item.id === scheduleId && item.enabled);
   if (!schedule) return null;
+  let pinnedWorkflowVersion: number | undefined;
+  if (schedule.workflowId) {
+    const workflow = state.workflows?.find((item) => item.id === schedule.workflowId && item.botId === schedule.botId);
+    if (!workflow || workflow.status !== "active") return null;
+    pinnedWorkflowVersion = schedule.workflowVersion ?? workflow.currentVersion;
+    const exists = state.workflowVersions?.[workflow.id]?.some((v) => v.version === pinnedWorkflowVersion);
+    if (!exists) return null;
+  }
   const occurrenceId = String(scheduledAt);
   const previous = state.receipts.find((item) => item.scheduleId === scheduleId && item.occurrenceId === occurrenceId);
   if (previous) return previous;
   const run = enqueue(state, schedule.botId, schedule.prompt);
-  if (schedule.workflowId && schedule.workflowVersion) {
+  if (schedule.workflowId && pinnedWorkflowVersion !== undefined) {
     (state.workflowTriggers ??= {})[run.id] = {
       workflowId: schedule.workflowId,
-      version: schedule.workflowVersion,
+      version: pinnedWorkflowVersion,
       occurrenceId,
     };
   }

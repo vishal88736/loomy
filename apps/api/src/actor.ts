@@ -7,13 +7,13 @@ import type { Approval, QuestionAnswer, Bot, BrowserSession, Artifact, ChatCurso
 import { defaultAvatar, type BotAvatar } from "@loomy/contracts/avatar";
 import { answerQuestion, botScreen, decideApproval, dispatchOccurrence, emit, enqueue, newOwnerState, readHistory, readEvents, resolveReply, setStatus, terminal } from "./state.js";
 
-import { createSchedule, updateSchedule, deleteSchedule, listSchedules, reconcileSchedules, scheduleCommand, demoSchedule, scheduleInput } from "./schedules.js";
+import { createSchedule, updateSchedule, deleteSchedule, listSchedules, reconcileSchedules, scheduleCommand, demoSchedule, scheduleInput, syncWorkflowSchedule } from "./schedules.js";
 import type { z } from "zod";
 import { hasAllowance, usageMeter, usageSnapshot, limitMessage, noPlanMessage, settleUsage, type UsageBuffer } from "./usage.js";
 import { classifyTurnError, runPiTurn, recoverUsage } from "./pi.js";
 import { configuredConnections, configuredGmailConnections, executeCapability, invokeAdapter, ProviderError } from "@loomy/providers";
 import { resolveOwnerConnection, stageBoundWrite } from "./tools.js";
-import { createWorkflow, decideWorkflowGate, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
+import { createWorkflow, decideWorkflowGate, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, missingAppsForNodes, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
 import type { AppId, CapabilityId, WorkflowStatus, WorkflowVersion } from "@loomy/contracts";
 
 const configuredEngine = (): "fixture" | "sarvam" | "bedrock" =>
@@ -320,10 +320,19 @@ export const owner = actor({
     },
     createWorkflow: async (c, botId: string, input: Omit<WorkflowVersion, "version" | "createdAt"> & { status?: "draft" | "active" }) => {
       try {
+        if (!c.state.bots.some((bot) => bot.id === botId)) return null;
+        if (input.status === "active") {
+          const missing = await missingAppsForNodes(input.nodes, configuredConnections(), c.key[0]);
+          if (missing.length) {
+            return { ok: false as const, status: 409, error: `Connect ${missing.join(", ")} before activating this workflow.` };
+          }
+        }
         const snap = createWorkflow(c.state, botId, input);
         if (!snap) return null;
+        const hydrated = await hydrateConnections(snap, configuredConnections(), c.key[0]);
+        if (hydrated.workflow.status === "active") await syncWorkflowSchedule(c, hydrated);
         await c.saveState({ immediate: true });
-        return { ok: true as const, value: await hydrateConnections(snap, configuredConnections(), c.key[0]) };
+        return { ok: true as const, value: hydrated };
       } catch (error) {
         if (error instanceof WorkflowConflictError) return { ok: false as const, status: error.status, error: error.message };
         throw error;
@@ -331,10 +340,20 @@ export const owner = actor({
     },
     updateWorkflow: async (c, botId: string, workflowId: string, expectedVersion: number, input: Omit<WorkflowVersion, "version" | "createdAt">) => {
       try {
+        const existing = getWorkflow(c.state, botId, workflowId);
+        if (!existing) return null;
+        if (existing.workflow.status === "active") {
+          const missing = await missingAppsForNodes(input.nodes, configuredConnections(), c.key[0]);
+          if (missing.length) {
+            return { ok: false as const, status: 409, error: `Connect ${missing.join(", ")} before updating an active workflow to use them.` };
+          }
+        }
         const snap = updateWorkflow(c.state, botId, workflowId, expectedVersion, input);
         if (!snap) return null;
+        const hydrated = await hydrateConnections(snap, configuredConnections(), c.key[0]);
+        await syncWorkflowSchedule(c, hydrated);
         await c.saveState({ immediate: true });
-        return { ok: true as const, value: await hydrateConnections(snap, configuredConnections(), c.key[0]) };
+        return { ok: true as const, value: hydrated };
       } catch (error) {
         if (error instanceof WorkflowConflictError) return { ok: false as const, status: error.status, error: error.message };
         throw error;
@@ -342,14 +361,39 @@ export const owner = actor({
     },
     setWorkflowStatus: async (c, botId: string, workflowId: string, status: WorkflowStatus) => {
       try {
+        const existing = getWorkflow(c.state, botId, workflowId);
+        if (!existing) return null;
+        if (status === "active") {
+          const check = await hydrateConnections(existing, configuredConnections(), c.key[0]);
+          if (check.missingConnections?.length) {
+            return { ok: false as const, status: 409, error: `Connect ${check.missingConnections.join(", ")} before activating this workflow.` };
+          }
+        }
         const snap = setWorkflowStatus(c.state, botId, workflowId, status);
         if (!snap) return null;
+        const hydrated = await hydrateConnections(snap, configuredConnections(), c.key[0]);
+        await syncWorkflowSchedule(c, hydrated);
         await c.saveState({ immediate: true });
-        return { ok: true as const, value: await hydrateConnections(snap, configuredConnections(), c.key[0]) };
+        return { ok: true as const, value: hydrated };
       } catch (error) {
         if (error instanceof WorkflowConflictError) return { ok: false as const, status: error.status, error: error.message };
         throw error;
       }
+    },
+    pauseWorkflowsForApp: async (c, app: AppId) => {
+      let paused = 0;
+      for (const wf of c.state.workflows ?? []) {
+        if (wf.status !== "active") continue;
+        const snap = getWorkflow(c.state, wf.botId, wf.id);
+        if (!snap || !snap.version.nodes.some(node => node.app === app)) continue;
+        const updated = setWorkflowStatus(c.state, wf.botId, wf.id, "paused");
+        if (updated) {
+          await syncWorkflowSchedule(c, updated);
+          paused += 1;
+        }
+      }
+      if (paused > 0) await c.saveState({ immediate: true });
+      return paused;
     },
     runWorkflow: async (c, botId: string, workflowId: string, version?: number, occurrenceId?: string) => {
       const snap = getWorkflow(c.state, botId, workflowId, version);

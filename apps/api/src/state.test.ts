@@ -56,6 +56,16 @@ describe("durable state", () => {
     state.schedules[0].enabled = false;
     expect(dispatchOccurrence(state, "schedule", 125)).toBeNull();
     expect(state.runs).toHaveLength(2);
+    // F03: linked workflow schedule refuses dispatch when workflow is paused, archived, or version missing.
+    state.workflows = [{ id: "wf1", botId: "bot-a", status: "paused", currentVersion: 1, createdAt: "", updatedAt: "" }];
+    state.workflowVersions = { wf1: [{ version: 1, name: "Brief", nodes: [], edges: [], createdAt: "" }] };
+    state.schedules.push({ id: "wf-sched", botId: "bot-a", enabled: true, cron: "0 9 * * *", timezone: "Asia/Kolkata", prompt: "Wf", workflowId: "wf1", workflowVersion: 1 });
+    expect(dispatchOccurrence(state, "wf-sched", 200)).toBeNull();
+    state.workflows[0].status = "active";
+    expect(dispatchOccurrence(state, "wf-sched", 201)?.runId).toBeTruthy();
+    expect(dispatchOccurrence(state, "wf-sched", 201)).toEqual(state.receipts.find(r => r.scheduleId === "wf-sched" && r.occurrenceId === "201"));
+    state.schedules[1].workflowVersion = 99;
+    expect(dispatchOccurrence(state, "wf-sched", 202)).toBeNull();
   });
   test("history keeps page boundaries stable across bots, timestamp ties and new turns", () => {
     const state = seed();

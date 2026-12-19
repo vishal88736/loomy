@@ -44,7 +44,8 @@ Use this evidence format for each item.
 
 ### F03 · Make workflow schedules real · D5
 
-- [ ] Connect activation, edits, pause, resume, archive and revocation to native Rivet cron.
+- [x] Connect activation, edits, pause, resume, archive and revocation to native Rivet cron.
+  > 2026-12-19T15:43Z · fixture + local Rivet · `typecheck`, `vitest run src/state.test.ts` (9/9), `vitest run src/runtime.test.ts -t "F03"` (1 passed / 20 skipped) · Before: activating the weekday draft registered zero schedules, pausing still allowed dispatch, and revoking a required app left the schedule enabled. After: `syncWorkflowSchedule` maintains exactly one enabled native cron registration pinned to the active version (disables duplicates, disables when draft/paused/archived), `reconcileSchedules` disables stale linked schedules on wake, `dispatchOccurrence` refuses non-active or missing-version workflow schedules and pins `workflowVersion`, `actor.ts` checks missing connections before mutating state on create/update/resume (409), and `http.ts` pauses dependent workflows and disables their schedules after `POST /connections/:id/revoke` returns `ok`. · `apps/api/src/schedules.ts`, `apps/api/src/state.ts`, `apps/api/src/workflows.ts`, `apps/api/src/actor.ts`, `apps/api/src/http.ts`, `apps/api/src/state.test.ts`, `apps/api/src/runtime.test.ts` · Note: `LOOMY_TEST_NATIVE_CRON=1` offline fire verification runs under F10.
 
 **Reproduce.** Activate the weekday draft with valid inputs and inspect schedules. The review found zero. With a linked schedule, pausing still allowed dispatch and revocation left the schedule enabled.
 
