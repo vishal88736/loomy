@@ -284,3 +284,58 @@ test("F06: pending attempts expire before promotion, connected accounts survive 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("F06: ConnectionService and ComposioClient enforce callback identity, replay idempotency, and expiry during slow polling", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-f06-combined-"));
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  let accountStatus = "INITIATED";
+  let returnedToolkit = "slack";
+  let advanceDuringPoll = false;
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/v3.1/tool_router/session") return Response.json({ session_id: "trs_f06" });
+    if (url.pathname.endsWith("/link")) {
+      return Response.json({ connected_account_id: "ca_f06", redirect_url: "https://connect.composio.dev/link/f06" });
+    }
+    if (url.pathname === "/api/v3.1/connected_accounts") {
+      if (advanceDuringPoll) t.mock.timers.tick(16 * 60_000);
+      const user = url.searchParams.get("user_ids");
+      if (user !== "alice") return Response.json({ items: [] });
+      return Response.json({
+        items: [{ id: "ca_f06", status: accountStatus, toolkit: { slug: returnedToolkit }, is_disabled: false, auth_config: { is_disabled: false } }],
+      });
+    }
+    return new Response(null, { status: 404 });
+  };
+  try {
+    const client = new ComposioClient("fake-key", fetcher);
+    const service = new ConnectionService(new FixtureStore(dir), client);
+    const pending = await service.connect("alice", "slack");
+    assert.equal(pending.status, "pending");
+
+    // Callback identity checks against the pending attempt.
+    const attempt = { ownerId: "alice", app: "slack" as const, providerAccountId: "ca_f06", expiresAt: Date.now() + 15 * 60_000 };
+    await assert.rejects(client.verifyCallback("bob", attempt, { ownerId: "bob", accountId: "ca_f06", toolkitSlug: "slack" }), status(404));
+    await assert.rejects(client.verifyCallback("alice", attempt, { ownerId: "alice", accountId: "ca_wrong", toolkitSlug: "slack" }), status(409));
+    await assert.rejects(client.verifyCallback("alice", attempt, { ownerId: "alice", accountId: "ca_f06", toolkitSlug: "github" }), status(409));
+
+    // Duplicate callback replay returns consistent state.
+    accountStatus = "ACTIVE";
+    assert.equal(await client.verifyCallback("alice", attempt, { ownerId: "alice", accountId: "ca_f06", toolkitSlug: "slack" }), "connected");
+    assert.equal(await client.verifyCallback("alice", attempt, { ownerId: "alice", accountId: "ca_f06", toolkitSlug: "slack" }), "connected");
+
+    // Mismatched toolkit returned by Composio fails closed during ConnectionService refresh.
+    returnedToolkit = "github";
+    const badToolkit = await service.get("alice", pending.id);
+    assert.equal(badToolkit.status, "pending");
+    returnedToolkit = "slack";
+
+    // Crossing attemptExpiresAt DURING an in-flight status poll must revoke instead of promoting.
+    advanceDuringPoll = true;
+    const expiredMidPoll = await service.get("alice", pending.id);
+    assert.equal(expiredMidPoll.status, "revoked");
+  } finally {
+    t.mock.timers.reset();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

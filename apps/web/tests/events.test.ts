@@ -305,3 +305,58 @@ test("F05: abort stops quiet wait cleanly, denial finishes cleanly, and cross-ru
   });
   assert.deepEqual(got, [denied, second]);
 });
+
+test("F05: denial after two minutes of healthy waiting completes cleanly under fake timers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  const start = Date.now();
+  const received: RunEvent[] = [];
+  const states: string[] = [];
+  let failure: string | undefined;
+  let snapshotCalls = 0;
+  const denied: RunEvent = { id: 3, at: "2026-01-01", runId: "a", type: "approval", approval: { id: "ap-late", runId: "a", summary: "Post", status: "denied" } };
+
+  const loop = followRunEvents({
+    botId: "bot-1",
+    runId: "a",
+    cursor: 0,
+    signal: new AbortController().signal,
+    stallTimeoutMs: 15_000,
+    snapshotTimeoutMs: 5_000,
+    maxSnapshotRetries: 2,
+    retryBaseMs: 500,
+    onEvents: (batch) => received.push(...batch),
+    onConnection: (s) => states.push(s),
+    onFailure: (msg) => { if (msg) failure = msg; },
+    request: async (path) => {
+      if (path.includes("format=json")) {
+        snapshotCalls += 1;
+        if (Date.now() - start >= 125_000) {
+          return Response.json({
+            run: { id: "a", botId: "bot-1", prompt: "hi", status: "completed", createdAt: "2026-01-01" },
+            events: [denied, second],
+          });
+        }
+        return Response.json({
+          run: { id: "a", botId: "bot-1", prompt: "hi", status: "waiting", createdAt: "2026-01-01" },
+          events: [],
+        });
+      }
+      return new Response(new ReadableStream<Uint8Array>({
+        start(ctrl) { ctrl.close(); },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+
+  // Advance fake time in 5s steps past 2 minutes (130s total) while allowing microtasks to settle.
+  for (let i = 0; i < 40; i++) {
+    t.mock.timers.tick(5_000);
+    await new Promise<void>((r) => setImmediate(r));
+    if (states.at(-1) === "connected" && received.length >= 2) break;
+  }
+  await loop;
+  assert.ok(Date.now() - start >= 125_000);
+  assert.ok(snapshotCalls > 6);
+  assert.equal(failure, undefined);
+  assert.equal(states.at(-1), "connected");
+  assert.deepEqual(received, [denied, second]);
+});
