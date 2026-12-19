@@ -142,4 +142,28 @@ test("F09: pollPhotoPickerSession stops on permanent 409, expiry, and abort", as
   });
   assert.equal(expiredCalled, false);
   assert.match(maxAttemptErr ?? "", /Retry/);
+
+  // 5. A poll response cannot extend the session deadline beyond its original expiresAt.
+  let extendPolls = 0;
+  let extendedExpired = false;
+  await pollPhotoPickerSession({
+    request: async () => {
+      extendPolls += 1;
+      return Response.json(makeSession({
+        status: "pending",
+        pollIntervalMs: 15,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }));
+    },
+    connectionId: "conn-1",
+    sessionId: "sess-no-extend",
+    expiresAt: new Date(Date.now() + 45).toISOString(),
+    pollIntervalMs: 15,
+    signal: new AbortController().signal,
+    onSession: () => {},
+    onError: () => {},
+    onExpired: () => { extendedExpired = true; },
+  });
+  assert.equal(extendedExpired, true);
+  assert.ok(extendPolls >= 1 && extendPolls <= 4);
 });

@@ -320,7 +320,7 @@ export async function pollPhotoPickerSession(options: PhotoPollOptions): Promise
         intervalMs = next.pollIntervalMs;
       }
       if (next.expiresAt && Number.isFinite(Date.parse(next.expiresAt))) {
-        deadline = Date.parse(next.expiresAt);
+        deadline = Math.min(deadline, Date.parse(next.expiresAt));
       }
       onSession(next);
       if (next.status !== "pending") return;

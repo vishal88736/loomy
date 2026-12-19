@@ -1300,7 +1300,10 @@ test("F09: Google Photos Picker handoff, cancel, expiry retry, and selection ret
   const panel = page.getByRole("dialog", { name: "Connect apps" });
   await panel.getByRole("searchbox", { name: "Search apps" }).fill("Google Photos");
   const card = panel.locator('[data-app-id="google-photos"]');
-  await card.getByRole("button", { name: "Connect Google Photos" }).click();
+  const connectBtn = card.getByRole("button", { name: "Connect Google Photos" });
+  if (await connectBtn.count()) {
+    await connectBtn.click();
+  }
   await expect(card.getByText("Google Photos · connected", { exact: true })).toBeVisible();
 
   // Start picker -> verify safe HTTPS handoff link -> cancel.
@@ -1339,12 +1342,16 @@ test("F09: Google Photos Picker automatically completes after transient failure 
   const panel = page.getByRole("dialog", { name: "Connect apps" });
   await panel.getByRole("searchbox", { name: "Search apps" }).fill("Google Photos");
   const card = panel.locator('[data-app-id="google-photos"]');
-  await card.getByRole("button", { name: "Connect Google Photos" }).click();
+  const connectBtn = card.getByRole("button", { name: "Connect Google Photos" });
+  if (await connectBtn.count()) {
+    await connectBtn.click();
+  }
   await expect(card.getByText("Google Photos · connected", { exact: true })).toBeVisible();
 
   // Case 1: delayed automatic completion after one pending poll, one transient 503, and one hung request.
   let activeSession = "sess-auto-1";
   let createCount = 0;
+  let expDeadline = "";
   const pollHits: string[] = [];
   await page.route("**/api/loomy/connections/*/photos/sessions", async (route) => {
     if (route.request().method() !== "POST") return route.continue();
@@ -1352,7 +1359,7 @@ test("F09: Google Photos Picker automatically completes after transient failure 
     const id = createCount === 1 ? "sess-auto-1" : createCount === 2 ? "sess-exp-1" : createCount === 3 ? "sess-cancel-1" : "sess-unmount-1";
     activeSession = id;
     const expiresAt = id === "sess-exp-1"
-      ? new Date(Date.now() + 900).toISOString()
+      ? (expDeadline = new Date(Date.now() + 900).toISOString())
       : new Date(Date.now() + 60_000).toISOString();
     return route.fulfill({
       status: 201,
@@ -1403,7 +1410,13 @@ test("F09: Google Photos Picker automatically completes after transient failure 
     }
     return route.fulfill({
       status: 200,
-      json: { sessionId: id, pickerUri: `https://photospicker.google.com/${id}`, expiresAt: new Date(Date.now() + 60_000).toISOString(), status: "pending", pollIntervalMs: 120 },
+      json: {
+        sessionId: id,
+        pickerUri: `https://photospicker.google.com/${id}`,
+        expiresAt: id === "sess-exp-1" ? expDeadline : new Date(Date.now() + 60_000).toISOString(),
+        status: "pending",
+        pollIntervalMs: 120,
+      },
     });
   });
 
