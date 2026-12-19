@@ -82,6 +82,34 @@ describe("D1 workflow graph validation", () => {
     expect(state.workflowVersions).toBeUndefined();
   });
 
+  test("F08: type-compatible cycle and incompatible edge return distinct errors", () => {
+    const base = exampleWorkflow();
+    const compatibleCycle = {
+      ...base,
+      edges: [
+        ...base.edges,
+        { id: "e-cycle", from: "slack", fromOutput: "ok", to: "summary", toInput: "text", dataType: "text" as const },
+      ],
+    };
+    const cycleResult = validateWorkflowGraph(compatibleCycle);
+    expect(cycleResult.ok).toBe(false);
+    if (!cycleResult.ok) {
+      expect(cycleResult.errors.join(" ")).toMatch(/cycle/i);
+      expect(cycleResult.errors.join(" ")).not.toMatch(/incompatible|unknown.*port/i);
+    }
+
+    const incompatibleEdge = {
+      ...base,
+      edges: base.edges.map((e) => e.id === "e3" ? { ...e, toInput: "files", dataType: "events" as const } : e),
+    };
+    const incompatResult = validateWorkflowGraph(incompatibleEdge);
+    expect(incompatResult.ok).toBe(false);
+    if (!incompatResult.ok) {
+      expect(incompatResult.errors.join(" ")).toMatch(/incompatible/i);
+      expect(incompatResult.errors.join(" ")).not.toMatch(/cycle/i);
+    }
+  });
+
   test("F07: rejects unknown ports, incompatible types, ambiguous mappings, and missing app identities", () => {
     const base = exampleWorkflow();
     const unknownOutput = {

@@ -1240,13 +1240,19 @@ test("D3/D6: creates workflow from chat, rejects cycles, edits time and Notion o
   await expect(firstCard.getByRole("button", { name: /Slack post/ })).toBeVisible();
   await expect(firstCard.getByText(/Missing app connection/)).toContainText("slack");
 
-  // Verify zoom and cycle rejection on the visual editor.
+  // Verify zoom, incompatible-edge rejection, and type-compatible cycle rejection separately.
   await firstCard.getByRole("button", { name: "Zoom in workflow" }).click();
   await expect(firstCard.getByText("110%")).toBeVisible();
   await firstCard.getByRole("button", { name: /Slack post/ }).click();
   await firstCard.getByLabel("Connect to node").selectOption("calendar");
   await firstCard.getByRole("button", { name: "Connect", exact: true }).click();
-  await expect(firstCard.getByRole("alert")).toContainText(/compatible|cycle/i);
+  await expect(firstCard.getByRole("alert")).toContainText(/No compatible free input port/i);
+
+  // Type-compatible back-edge Slack post -> Summary must fail specifically with a cycle error.
+  await firstCard.getByLabel("Connect to node").selectOption("summary");
+  await firstCard.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(firstCard.getByRole("alert")).toContainText(/cycle/i);
+  await expect(firstCard.getByRole("alert")).not.toContainText(/compatible/i);
 
   const reviewDir = process.env.LOOMY_SCREENSHOT_DIR ?? join(process.cwd(), "test-results", "workflow-review");
   await mkdir(reviewDir, { recursive: true });
