@@ -505,6 +505,7 @@ describe("F01 write consent enforcement", () => {
         decideWorkflowGate({ state, connections, ownerId: "alice", botId: "b1", workflowId: snap.workflow.id, workflowRunId: wfRun2.id, approvalId: g1.approvalId!, approved: true, save: async () => {} }),
       ]);
       expect(slackCalls).toBe(1);
+      expect(wfRun2.steps.find((s) => s.nodeId === "s")?.output).toBeTruthy();
       expect(notionCalls).toBe(0);
       expect(wfRun2.status).toBe("waiting");
       const g2 = wfRun2.steps.find((s) => s.nodeId === "g2")!;
@@ -658,6 +659,50 @@ describe("F02 persisted checkpoint recovery and reconciliation", () => {
       });
       expect(cancelled?.workflowRun.status).toBe("cancelled");
       expect(cancelled?.workflowRun.steps.find((s) => s.nodeId === "slack")?.status).toBe("skipped");
+
+      // Expired run deadline after approval fails cleanly with zero writes.
+      const stateExp = newOwnerState();
+      stateExp.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const snapExp = createWorkflow(stateExp, "b1", exampleWorkflow())!;
+      stateExp.runs.push({ id: "host-exp", botId: "b1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+      const wfExp = await executeWorkflowRun({
+        state: stateExp, connections, ownerId: "alice", botId: "b1", runId: "host-exp",
+        workflowId: snapExp.workflow.id, occurrenceId: "occ-exp", save: async () => {},
+      });
+      wfExp.createdAt = new Date(Date.now() - 120_000).toISOString();
+      const gateExp = wfExp.steps.find((s) => s.nodeId === "approval")!;
+      const expired = await decideWorkflowGate({
+        state: stateExp, connections, ownerId: "alice", botId: "b1",
+        workflowId: snapExp.workflow.id, workflowRunId: wfExp.id, approvalId: gateExp.approvalId!,
+        approved: true, maxRuntimeMs: 60_000, save: async () => {},
+      });
+      expect(expired?.status).toBe("failed");
+      expect(expired?.workflowRun.status).toBe("failed");
+      expect(stateExp.runs[0].status).toBe("failed");
+
+      // Invalid cron fails before mutating workflow state.
+      expect(() => createWorkflow(stateExp, "b1", {
+        name: "Bad cron",
+        cron: "not a cron",
+        timezone: "UTC",
+        nodes: [{ id: "t", kind: "trigger", label: "Start", config: {} }],
+        edges: [],
+      })).toThrow(WorkflowConflictError);
+      expect(stateExp.workflows).toHaveLength(1);
+
+      // Missing sheets.append parameters are reported in validation.
+      const missingSheet = validateWorkflowGraph({
+        nodes: [
+          { id: "t", kind: "trigger", label: "Start", config: {} },
+          { id: "g", kind: "approval", label: "Approve", config: {} },
+          { id: "sh", kind: "action", label: "Sheet", app: "google-sheets", capability: "sheets.append", config: {} },
+        ],
+        edges: [
+          { id: "e1", from: "t", fromOutput: "tick", to: "g", toInput: "trigger" },
+          { id: "e2", from: "g", fromOutput: "approved", to: "sh", toInput: "content" },
+        ],
+      }, { requireInputs: true });
+      expect(missingSheet.ok).toBe(false);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

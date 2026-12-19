@@ -1,5 +1,6 @@
 /** Owner-scoped visual workflow CRUD, natural-language planner, DAG executor, and schedule integration. */
 import { randomUUID } from "node:crypto";
+import { CronExpressionParser } from "cron-parser";
 import type { AppId, CapabilityId, Workflow, WorkflowEdge, WorkflowNode, WorkflowRun, WorkflowSnapshot, WorkflowStatus, WorkflowVersion, StepRun } from "@loomy/contracts";
 import { validateWorkflowGraph } from "@loomy/contracts/workflow";
 import { APP_BY_ID, CAPABILITY_BY_ID } from "@loomy/contracts/apps";
@@ -18,6 +19,22 @@ export function ensureWorkflowState(state: OwnerState) {
   state.workflows ??= [];
   state.workflowVersions ??= {};
   state.workflowRuns ??= [];
+}
+
+function validateScheduleFields(cron?: string, timezone?: string) {
+  if (cron !== undefined) {
+    try {
+      if (cron.trim().split(/\s+/).length !== 5 || !CronExpressionParser.parse(cron.trim())) {
+        throw new Error();
+      }
+    } catch {
+      throw new WorkflowConflictError(400, "Invalid five-field cron expression.");
+    }
+  }
+  if (timezone !== undefined) {
+    try { validateTimezone(timezone); }
+    catch { throw new WorkflowConflictError(400, "Invalid timezone."); }
+  }
 }
 
 function snapshotFor(state: OwnerState, workflow: Workflow, versionNumber?: number): WorkflowSnapshot {
@@ -82,7 +99,7 @@ export function createWorkflow(
   const requireInputs = input.status === "active";
   const validation = validateWorkflowGraph(input, { requireInputs });
   if (!validation.ok) throw new WorkflowConflictError(400, validation.errors.join(" "));
-  if (input.timezone) validateTimezone(input.timezone);
+  validateScheduleFields(input.cron, input.timezone);
   ensureWorkflowState(state);
   const now = new Date().toISOString();
   const id = randomUUID();
@@ -123,7 +140,7 @@ export function updateWorkflow(
   }
   const validation = validateWorkflowGraph(input, { requireInputs: workflow.status === "active" });
   if (!validation.ok) throw new WorkflowConflictError(400, validation.errors.join(" "));
-  if (input.timezone) validateTimezone(input.timezone);
+  validateScheduleFields(input.cron, input.timezone);
   const nextVersion = workflow.currentVersion + 1;
   const version: WorkflowVersion = {
     version: nextVersion,
@@ -432,12 +449,16 @@ function resolveWriteRequest(node: WorkflowNode, summaryText: string): { destina
 
 function formatApprovalPreview(app: AppId, destination: string, connectionId: string, payload: Record<string, unknown>) {
   const label = APP_BY_ID.get(app)?.displayName ?? app;
+  const headerLines = [
+    ...(typeof payload.subject === "string" && payload.subject ? [`Subject: ${payload.subject}`] : []),
+    ...(typeof payload.title === "string" && payload.title ? [`Title: ${payload.title}`] : []),
+  ];
   const content = typeof payload.text === "string"
     ? payload.text
     : typeof payload.body === "string"
       ? payload.body
       : JSON.stringify(payload);
-  return `App: ${label}\nAccount: ${connectionId.slice(0, 8)}\nDestination: ${destination}\n\n${content}`;
+  return [`App: ${label}`, `Account: ${connectionId}`, `Destination: ${destination}`, ...headerLines, "", content].join("\n");
 }
 
 function markDependentsSkipped(steps: StepRun[], edges: WorkflowEdge[], startNodeId: string) {
@@ -661,6 +682,7 @@ async function advanceWorkflowSteps(params: {
         let result: unknown;
         let lastErr: unknown;
         for (let retry = 0; retry < 2; retry++) {
+          if (state.runs.find((r) => r.id === runId)?.status === "cancelled") break;
           if (Date.now() > deadline) throw new ProviderError(408, "Workflow runtime limit exceeded.");
           try {
             result = await executeCapability(connections, ownerId, node.app, node.capability, actionArgs);
@@ -751,6 +773,11 @@ export async function executeWorkflowRun(params: {
       if (isWrite) {
         step.status = "uncertain";
         existing.status = "interrupted";
+        const hostRun = state.runs.find((r) => r.id === existing.runId);
+        if (hostRun) {
+          emit(state, hostRun.id, { type: "error", code: "interrupted", message: "Workflow paused for reconciliation because a write step was interrupted." });
+          setStatus(state, hostRun, "interrupted");
+        }
         await save();
         return existing;
       }
@@ -759,6 +786,11 @@ export async function executeWorkflowRun(params: {
         step.error = "Step exceeded retry limit during recovery.";
         existing.status = "failed";
         markDependentsSkipped(existing.steps, version.edges, step.nodeId);
+        const hostRun = state.runs.find((r) => r.id === existing.runId);
+        if (hostRun) {
+          emit(state, hostRun.id, { type: "error", code: "provider_error", message: step.error });
+          setStatus(state, hostRun, "failed");
+        }
         await save();
         return existing;
       }
@@ -868,34 +900,43 @@ export async function decideWorkflowGate(params: {
   }
 
   // Bound mutating write target: execute strictly through ConnectionService.respondApproval.
+  const failGate = async (
+    status: "stale" | "uncertain" | "failed",
+    message: string,
+    skipFrom: string,
+  ): Promise<{ status: StepRun["status"]; workflowRun: WorkflowRun }> => {
+    const runStatus = status === "failed" ? "failed" : "interrupted";
+    gate.status = status;
+    gate.error = message;
+    if (targetStep) targetStep.status = status;
+    approval.status = status === "failed" ? "stale" : status;
+    wfRun.status = runStatus;
+    wfRun.finishedAt = new Date().toISOString();
+    markDependentsSkipped(wfRun.steps, version.edges, skipFrom);
+    emit(state, wfRun.runId, { type: "approval", approval: { ...approval } });
+    emit(state, wfRun.runId, { type: "error", message });
+    if (hostRun) setStatus(state, hostRun, runStatus);
+    emit(state, wfRun.runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, wf, wfRun.version), connections, ownerId) });
+    await save();
+    return { status, workflowRun: wfRun };
+  };
+
+  // Enforce the original run deadline after approval so stale approvals never dispatch expired writes.
+  const createdMs = Date.parse(wfRun.createdAt);
+  const runDeadline = Number.isFinite(createdMs) ? createdMs + maxRuntimeMs : Date.now() + maxRuntimeMs;
+  if (Date.now() > runDeadline) {
+    return failGate("failed", "Workflow expired before approval could execute.", gate.nodeId);
+  }
+
   if (targetNode && targetStep && targetNode.app && targetNode.capability) {
     if (!connections || !gate.connectionId || !gate.payloadHash || !gate.destination) {
-      gate.status = "stale";
-      gate.error = "Approval binding is incomplete or provider is unavailable.";
-      approval.status = "stale";
-      wfRun.status = "interrupted";
-      markDependentsSkipped(wfRun.steps, version.edges, gate.nodeId);
-      emit(state, wfRun.runId, { type: "approval", approval: { ...approval } });
-      if (hostRun) setStatus(state, hostRun, "interrupted");
-      await save();
-      return { status: "stale", workflowRun: wfRun };
+      return failGate("stale", "Approval binding is incomplete or provider is unavailable.", gate.nodeId);
     }
 
     // Ensure the account still matches the exact connection identity approved by the user.
     const active = (await connections.list(ownerId, targetNode.app)).find((item) => item.id === gate.connectionId && item.status === "connected");
     if (!active) {
-      gate.status = "stale";
-      gate.error = `${targetNode.app} connection changed or was revoked. Reconnect and request fresh approval.`;
-      targetStep.status = "stale";
-      approval.status = "stale";
-      wfRun.status = "interrupted";
-      markDependentsSkipped(wfRun.steps, version.edges, gate.nodeId);
-      emit(state, wfRun.runId, { type: "approval", approval: { ...approval } });
-      emit(state, wfRun.runId, { type: "error", message: gate.error });
-      if (hostRun) setStatus(state, hostRun, "interrupted");
-      emit(state, wfRun.runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, wf, wfRun.version), connections, ownerId) });
-      await save();
-      return { status: "stale", workflowRun: wfRun };
+      return failGate("stale", `${targetNode.app} connection changed or was revoked. Reconnect and request fresh approval.`, gate.nodeId);
     }
 
     const payload = (gate.input ?? {}) as Record<string, unknown>;
@@ -907,12 +948,14 @@ export async function decideWorkflowGate(params: {
     await save();
 
     let adapterResult: unknown;
+    let executed = false;
     const decision = await connections.respondApproval(
       ownerId,
       approvalId,
       "approve",
       wfRun.runId,
       async (stored, account) => {
+        executed = true;
         adapterResult = await invokeAdapter(connections, ownerId, account, stored.capability, payload);
         return adapterResult;
       },
@@ -921,6 +964,13 @@ export async function decideWorkflowGate(params: {
         payloadHash: gate.payloadHash,
         destination: gate.destination,
         capability: targetNode.capability,
+        binding: {
+          botId,
+          occurrenceId: wfRun.occurrenceId,
+          workflowId,
+          workflowVersion: wfRun.version,
+          nodeId: targetNode.id,
+        },
       },
     );
 
@@ -931,28 +981,15 @@ export async function decideWorkflowGate(params: {
       gate.status = "completed";
       gate.output = { approved: true };
       gate.finishedAt = new Date().toISOString();
-      targetStep.output = adapterResult;
+      // Preserve the first concurrent caller's persisted result instead of clobbering with undefined.
+      if (executed) targetStep.output = adapterResult;
       targetStep.status = "completed";
       targetStep.finishedAt = new Date().toISOString();
       await save();
     } else if (decision.status === "stale") {
-      gate.status = "stale";
-      targetStep.status = "stale";
-      wfRun.status = "interrupted";
-      markDependentsSkipped(wfRun.steps, version.edges, targetNode.id);
-      if (hostRun) setStatus(state, hostRun, "interrupted");
-      emit(state, wfRun.runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, wf, wfRun.version), connections, ownerId) });
-      await save();
-      return { status: "stale", workflowRun: wfRun };
+      return failGate("stale", `${targetNode.app} approval is stale; reconnect and request fresh approval.`, targetNode.id);
     } else {
-      targetStep.status = "uncertain";
-      targetStep.error = "Write outcome uncertain; verify destination before retrying.";
-      wfRun.status = "interrupted";
-      markDependentsSkipped(wfRun.steps, version.edges, targetNode.id);
-      if (hostRun) setStatus(state, hostRun, "interrupted");
-      emit(state, wfRun.runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, wf, wfRun.version), connections, ownerId) });
-      await save();
-      return { status: "uncertain", workflowRun: wfRun };
+      return failGate("uncertain", "Write outcome uncertain; verify destination before retrying.", targetNode.id);
     }
   } else {
     gate.status = "completed";
@@ -964,7 +1001,7 @@ export async function decideWorkflowGate(params: {
     await save();
   }
 
-  // Continue topological steps so any subsequent independent read or second approval gate runs cleanly.
+  // Continue topological steps using the remaining run deadline.
   const updated = await advanceWorkflowSteps({
     state,
     workflow: wf,
@@ -976,12 +1013,23 @@ export async function decideWorkflowGate(params: {
     botId,
     runId: wfRun.runId,
     save,
-    deadline: Date.now() + maxRuntimeMs,
+    deadline: runDeadline,
   });
 
   if (hostRun && updated.status !== "waiting") {
-    emit(state, wfRun.runId, { type: "text", text: updated.status === "completed" ? "Workflow completed." : "Workflow paused for reconciliation." });
-    setStatus(state, hostRun, updated.status === "completed" ? "completed" : "interrupted");
+    if (updated.status === "completed") {
+      emit(state, wfRun.runId, { type: "text", text: "Workflow completed." });
+      setStatus(state, hostRun, "completed");
+    } else if (updated.status === "cancelled") {
+      setStatus(state, hostRun, "cancelled");
+    } else if (updated.status === "failed") {
+      const err = updated.steps.find((s) => s.error)?.error ?? "Workflow failed.";
+      emit(state, wfRun.runId, { type: "error", code: "provider_error", message: err });
+      setStatus(state, hostRun, "failed");
+    } else {
+      emit(state, wfRun.runId, { type: "text", text: "Workflow paused for reconciliation." });
+      setStatus(state, hostRun, "interrupted");
+    }
     await save();
   }
   return { status: gate.status, workflowRun: updated };

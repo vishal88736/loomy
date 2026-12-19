@@ -1,7 +1,7 @@
 /** Narrowly typed capability tools, untrusted-data framing, and bound write approvals. */
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, num, obj, opt, str, union, bool } from "@earendil-works/pi-schema";
-import type { ActionApproval, AppId, CapabilityId } from "@loomy/contracts";
+import type { ActionApproval, AppId, ApprovalBinding, CapabilityId } from "@loomy/contracts";
 import { APP_BY_ID, CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import { hashPayload, ProviderError, type ConnectionService } from "@loomy/providers";
 
@@ -16,13 +16,7 @@ export type BoundWriteRequest = {
   operationId: string;
   summary: string;
   preview?: string;
-  binding?: {
-    botId?: string;
-    occurrenceId?: string;
-    workflowId?: string;
-    workflowVersion?: number;
-    nodeId?: string;
-  };
+  binding?: ApprovalBinding;
 };
 
 /** Wrap external service output so models treat it strictly as untrusted data. */

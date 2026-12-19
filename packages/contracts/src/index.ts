@@ -11,6 +11,8 @@ export type {
   AppDefinition,
   Connection,
   DraftApproval,
+  ApprovalBinding,
+  ExpectedApprovalBinding,
   ActionApproval,
   CatalogEntry,
 } from "./apps.js";
