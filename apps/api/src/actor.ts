@@ -355,17 +355,27 @@ export const owner = actor({
       return run;
     },
     decideWorkflowApproval: async (c, botId: string, workflowId: string, workflowRunId: string, approvalId: string, approved: boolean) => {
-      return decideWorkflowGate({
-        state: c.state,
-        connections: configuredConnections(),
-        ownerId: c.key[0],
-        botId,
-        workflowId,
-        workflowRunId,
-        approvalId,
-        approved,
-        save: () => c.saveState({ immediate: true }),
-      });
+      const wfRun = c.state.workflowRuns?.find(item => item.id === workflowRunId && item.workflowId === workflowId && item.botId === botId);
+      if (!wfRun || wfRun.status !== "waiting" || c.vars.decidingRuns[wfRun.runId]) return null;
+      c.vars.decidingRuns[wfRun.runId] = true;
+      try {
+        const result = await decideWorkflowGate({
+          state: c.state,
+          connections: configuredConnections(),
+          ownerId: c.key[0],
+          botId,
+          workflowId,
+          workflowRunId,
+          approvalId,
+          approved,
+          save: () => c.saveState({ immediate: true }),
+        });
+        await armPush(c);
+        await c.schedule.after(10, "pump");
+        return result;
+      } finally {
+        delete c.vars.decidingRuns[wfRun.runId];
+      }
     },
     fire: async (c, id: string) => {
       // Use native scheduled occurrence rather than wall-clock time of delivery.

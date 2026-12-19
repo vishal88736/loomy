@@ -230,3 +230,164 @@ describe("D4 DAG executor and D5 schedule integration", () => {
     }
   });
 });
+
+describe("F01 write consent enforcement", () => {
+  test("rejects unapproved direct trigger -> Slack write in validation and at dispatch with zero provider calls", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loomy-f01-"));
+    try {
+      let providerCalls = 0;
+      const connections = new ConnectionService(new FixtureStore(dir), {
+        startConnection: async () => ({ providerAccountId: "ca_slack_1", connectLink: "https://connect.composio.dev/link/slack" }),
+        status: async () => "connected",
+        revoke: async () => {},
+        read: async () => [],
+        createDraft: async () => {},
+        proxy: async <T,>() => {
+          providerCalls += 1;
+          return { ok: true, ts: "179769.1", channel: "C01234ABC" } as T;
+        },
+      });
+      await connections.connect("alice", "slack");
+
+      const ungated: WorkflowVersion = {
+        version: 1,
+        name: "Ungated Slack post",
+        createdAt: "2026-12-19T00:00:00.000Z",
+        nodes: [
+          { id: "trigger", kind: "trigger", label: "Start", config: {} },
+          { id: "slack", kind: "action", label: "Slack post", app: "slack", capability: "slack.message.post", config: { channel: "C01234ABC", text: "Hello" } },
+        ],
+        edges: [
+          { id: "e1", from: "trigger", fromOutput: "tick", to: "slack", toInput: "content" },
+        ],
+      };
+
+      // Validation must reject an action with requiresApproval=true that has no direct approval gate ancestor.
+      const check = validateWorkflowGraph(ungated);
+      expect(check.ok).toBe(false);
+
+      // Even a legacy persisted version bypassing create validation must be revalidated at dispatch and make zero provider calls.
+      const state = newOwnerState();
+      state.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      state.workflows = [{ id: "wf-legacy", botId: "b1", status: "draft", currentVersion: 1, createdAt: ungated.createdAt, updatedAt: ungated.createdAt }];
+      state.workflowVersions = { "wf-legacy": [ungated] };
+      state.runs.push({ id: "host-f01", botId: "b1", prompt: "run", status: "running", createdAt: ungated.createdAt });
+
+      await expect(executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "host-f01",
+        workflowId: "wf-legacy", occurrenceId: "occ-f01", save: async () => {},
+      })).rejects.toThrow(/approval/i);
+      expect(providerCalls).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects one gate covering two writes, enforces separate consent per write, and prevents calls on reconnect/cancel/dup", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loomy-f01-multi-"));
+    try {
+      let slackCalls = 0;
+      let notionCalls = 0;
+      let connSeq = 0;
+      const connections = new ConnectionService(new FixtureStore(dir), {
+        startConnection: async (_owner: string, app?: string) => ({ providerAccountId: `ca_${app}_${++connSeq}`, connectLink: "https://connect.composio.dev/link/test" }),
+        status: async () => "connected",
+        revoke: async () => {},
+        read: async () => [],
+        createDraft: async () => {},
+        proxy: async <T,>(_owner: string, _acc: string, app: string) => {
+          if (app === "slack") {
+            slackCalls += 1;
+            return { ok: true, ts: "179769.1", channel: "C01234ABC" } as T;
+          }
+          notionCalls += 1;
+          return { results: [{ id: "blk-1" }] } as T;
+        },
+      });
+      const slackConn = await connections.connect("alice", "slack");
+      await connections.connect("alice", "notion");
+
+      // One gate fanning out to two writes must be rejected.
+      const blanket: WorkflowVersion = {
+        version: 1, name: "Blanket gate", createdAt: "2026-12-19T00:00:00.000Z",
+        nodes: [
+          { id: "t", kind: "trigger", label: "Start", config: {} },
+          { id: "g", kind: "approval", label: "One gate", config: {} },
+          { id: "s", kind: "action", label: "Slack", app: "slack", capability: "slack.message.post", config: { channel: "C01234ABC", text: "Hi" } },
+          { id: "n", kind: "action", label: "Notion", app: "notion", capability: "notion.blocks.append", config: { pageId: "demo-page-1", text: "Hi" } },
+        ],
+        edges: [
+          { id: "e1", from: "t", fromOutput: "tick", to: "g", toInput: "preview" },
+          { id: "e2", from: "g", fromOutput: "approved", to: "s", toInput: "content" },
+          { id: "e3", from: "g", fromOutput: "approved", to: "n", toInput: "content" },
+        ],
+      };
+      expect(validateWorkflowGraph(blanket).ok).toBe(false);
+
+      // Reconnecting Slack under a new connectionId invalidates the pending approval (stale -> 0 calls).
+      const state = newOwnerState();
+      state.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const snap = createWorkflow(state, "b1", {
+        name: "Two writes",
+        nodes: [
+          { id: "t", kind: "trigger", label: "Start", config: {} },
+          { id: "g1", kind: "approval", label: "Approve Slack", config: {} },
+          { id: "s", kind: "action", label: "Slack", app: "slack", capability: "slack.message.post", config: { channel: "C01234ABC", text: "Hi" } },
+          { id: "g2", kind: "approval", label: "Approve Notion", config: {} },
+          { id: "n", kind: "action", label: "Notion", app: "notion", capability: "notion.blocks.append", config: { pageId: "demo-page-1", text: "Hi" } },
+        ],
+        edges: [
+          { id: "e1", from: "t", fromOutput: "tick", to: "g1", toInput: "preview" },
+          { id: "e2", from: "g1", fromOutput: "approved", to: "s", toInput: "content" },
+          { id: "e3", from: "s", fromOutput: "result", to: "g2", toInput: "preview" },
+          { id: "e4", from: "g2", fromOutput: "approved", to: "n", toInput: "content" },
+        ],
+      })!;
+      state.runs.push({ id: "r1", botId: "b1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+      const wfRun1 = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "r1",
+        workflowId: snap.workflow.id, occurrenceId: "occ-reconn", save: async () => {},
+      });
+      const gate1 = wfRun1.steps.find((s) => s.nodeId === "g1")!;
+      // Revoke and reconnect -> new connectionId.
+      await connections.revoke("alice", slackConn.id);
+      const reconnected = await connections.connect("alice", "slack");
+      expect(reconnected.id).not.toBe(slackConn.id);
+      const staleRes = await decideWorkflowGate({
+        state, connections, ownerId: "alice", botId: "b1",
+        workflowId: snap.workflow.id, workflowRunId: wfRun1.id, approvalId: gate1.approvalId!,
+        approved: true, save: async () => {},
+      });
+      expect(staleRes?.status).toBe("stale");
+      expect(slackCalls).toBe(0);
+
+      // Fresh run: approve gate 1 (exactly 1 Slack call across duplicate approval), pauses at gate 2 (0 Notion calls!).
+      state.runs.push({ id: "r2", botId: "b1", prompt: "run2", status: "running", createdAt: new Date().toISOString() });
+      const wfRun2 = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "r2",
+        workflowId: snap.workflow.id, occurrenceId: "occ-two", save: async () => {},
+      });
+      const g1 = wfRun2.steps.find((s) => s.nodeId === "g1")!;
+      expect(state.approvals.find((a) => a.id === g1.approvalId)?.preview).toContain("C01234ABC");
+      // Simultaneous approve + replay after success -> 1 call total.
+      await Promise.all([
+        decideWorkflowGate({ state, connections, ownerId: "alice", botId: "b1", workflowId: snap.workflow.id, workflowRunId: wfRun2.id, approvalId: g1.approvalId!, approved: true, save: async () => {} }),
+        decideWorkflowGate({ state, connections, ownerId: "alice", botId: "b1", workflowId: snap.workflow.id, workflowRunId: wfRun2.id, approvalId: g1.approvalId!, approved: true, save: async () => {} }),
+      ]);
+      expect(slackCalls).toBe(1);
+      expect(notionCalls).toBe(0);
+      expect(wfRun2.status).toBe("waiting");
+      const g2 = wfRun2.steps.find((s) => s.nodeId === "g2")!;
+      expect(g2.status).toBe("waiting_approval");
+      // Replay g1 after success makes zero extra calls.
+      expect(await decideWorkflowGate({ state, connections, ownerId: "alice", botId: "b1", workflowId: snap.workflow.id, workflowRunId: wfRun2.id, approvalId: g1.approvalId!, approved: true, save: async () => {} })).toBeNull();
+      expect(slackCalls).toBe(1);
+      // Approve g2 -> exactly 1 Notion call.
+      const fin = await decideWorkflowGate({ state, connections, ownerId: "alice", botId: "b1", workflowId: snap.workflow.id, workflowRunId: wfRun2.id, approvalId: g2.approvalId!, approved: true, save: async () => {} });
+      expect(fin?.workflowRun.status).toBe("completed");
+      expect(notionCalls).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -16,6 +16,13 @@ export type BoundWriteRequest = {
   operationId: string;
   summary: string;
   preview?: string;
+  binding?: {
+    botId?: string;
+    occurrenceId?: string;
+    workflowId?: string;
+    workflowVersion?: number;
+    nodeId?: string;
+  };
 };
 
 /** Wrap external service output so models treat it strictly as untrusted data. */
@@ -80,6 +87,7 @@ export function bindApprovalDigest(req: BoundWriteRequest): string {
     capability: req.capability,
     destination: req.destination,
     payload: req.payload,
+    ...(req.binding ? { binding: req.binding } : {}),
   });
 }
 
@@ -110,6 +118,7 @@ export async function stageBoundWrite(connections: ConnectionService, req: Bound
     payload: req.payload,
     summary: req.summary,
     preview: req.preview,
+    ...(req.binding ? { binding: req.binding } : {}),
   }, req.runId);
 }
 

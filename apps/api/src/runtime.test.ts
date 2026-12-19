@@ -530,4 +530,15 @@ test("D2/D4/D5: chat creates and updates validated workflows with cross-owner 40
 
   // Pause & list.
   expect((await parsed<{ workflow: { status: string } }>(await request(`${path}/workflows/${wfId}/pause`, "POST"))).workflow.status).toBe("paused");
+
+  // F01: HTTP POST rejects an ungated direct trigger -> Slack write with 400.
+  const ungated = await request(`${path}/workflows`, "POST", {
+    name: "Ungated HTTP",
+    nodes: [
+      { id: "t", kind: "trigger", label: "Start", config: {} },
+      { id: "s", kind: "action", label: "Slack post", app: "slack", capability: "slack.message.post", config: { channel: "C01234ABC", text: "Hi" } },
+    ],
+    edges: [{ id: "e1", from: "t", fromOutput: "tick", to: "s", toInput: "content" }],
+  });
+  expect(ungated.status).toBe(400);
 });

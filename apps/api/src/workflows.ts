@@ -2,8 +2,10 @@
 import { randomUUID } from "node:crypto";
 import type { AppId, CapabilityId, Workflow, WorkflowEdge, WorkflowNode, WorkflowRun, WorkflowSnapshot, WorkflowStatus, WorkflowVersion, StepRun } from "@loomy/contracts";
 import { validateWorkflowGraph } from "@loomy/contracts/workflow";
+import { APP_BY_ID, CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import { describeSchedule, describeTimeZone } from "@loomy/contracts/schedule";
 import { executeCapability, invokeAdapter, ProviderError, type ConnectionService } from "@loomy/providers";
+import { resolveOwnerConnection, stageBoundWrite, validateDestination } from "./tools.js";
 import { emit, type OwnerState, setStatus, validateTimezone } from "./state.js";
 
 export class WorkflowConflictError extends Error {
@@ -305,6 +307,271 @@ function summarizeUpstream(upstream: Record<string, unknown>): string {
   return parts.join("\n") || "No upstream items returned.";
 }
 
+function resolveWriteRequest(node: WorkflowNode, summaryText: string): { destination: string; payload: Record<string, unknown> } {
+  const cap = node.capability!;
+  const app = node.app!;
+  switch (cap) {
+    case "slack.message.post": {
+      const channel = validateDestination(app, String(node.config.channel ?? ""));
+      return { destination: channel, payload: { ...node.config, channel, text: String(node.config.text ?? summaryText) } };
+    }
+    case "notion.blocks.append": {
+      const pageId = validateDestination(app, String(node.config.pageId ?? ""));
+      return { destination: pageId, payload: { ...node.config, pageId, text: String(node.config.text ?? summaryText) } };
+    }
+    case "gmail.draft.create":
+      return { destination: "drafts", payload: { subject: String(node.config.subject ?? node.label), body: String(node.config.body ?? summaryText) } };
+    case "github.issue.create": {
+      const repo = validateDestination(app, String(node.config.repo ?? ""));
+      return { destination: repo, payload: { ...node.config, repo, title: String(node.config.title ?? node.label), body: String(node.config.body ?? summaryText) } };
+    }
+    case "chat.message.create": {
+      const spaceName = validateDestination(app, String(node.config.spaceName ?? ""));
+      return { destination: spaceName, payload: { ...node.config, spaceName, text: String(node.config.text ?? summaryText) } };
+    }
+    default: {
+      const rawDest = String(node.config.spreadsheetId ?? node.config.taskListId ?? node.config.calendarId ?? node.app ?? "default");
+      const destination = validateDestination(app, rawDest === "google-calendar" ? "primary" : rawDest);
+      return { destination, payload: { ...node.config } };
+    }
+  }
+}
+
+function formatApprovalPreview(app: AppId, destination: string, connectionId: string, payload: Record<string, unknown>) {
+  const label = APP_BY_ID.get(app)?.displayName ?? app;
+  const content = typeof payload.text === "string"
+    ? payload.text
+    : typeof payload.body === "string"
+      ? payload.body
+      : JSON.stringify(payload);
+  return `App: ${label}\nAccount: ${connectionId.slice(0, 8)}\nDestination: ${destination}\n\n${content}`;
+}
+
+function markDependentsSkipped(steps: StepRun[], edges: WorkflowEdge[], startNodeId: string) {
+  const stepMap = new Map(steps.map((s) => [s.nodeId, s]));
+  const adj = new Map<string, string[]>();
+  for (const edge of edges) {
+    const list = adj.get(edge.from) ?? [];
+    list.push(edge.to);
+    adj.set(edge.from, list);
+  }
+  const queue = [...(adj.get(startNodeId) ?? [])];
+  while (queue.length) {
+    const id = queue.shift()!;
+    const s = stepMap.get(id);
+    if (s && s.status === "pending") {
+      s.status = "skipped";
+      queue.push(...(adj.get(id) ?? []));
+    }
+  }
+}
+
+async function advanceWorkflowSteps(params: {
+  state: OwnerState;
+  workflow: Workflow;
+  version: WorkflowVersion;
+  wfRun: WorkflowRun;
+  order: string[];
+  connections: ConnectionService | undefined;
+  ownerId: string;
+  botId: string;
+  runId: string;
+  save(): Promise<void>;
+  deadline: number;
+}): Promise<WorkflowRun> {
+  const { state, workflow, version, wfRun, order, connections, ownerId, botId, runId, save, deadline } = params;
+  const nodeMap = new Map(version.nodes.map((n) => [n.id, n]));
+  const stepMap = new Map(wfRun.steps.map((s) => [s.nodeId, s]));
+  const incomingEdges = new Map<string, WorkflowEdge[]>();
+  const outgoingEdges = new Map<string, WorkflowEdge[]>();
+  for (const edge of version.edges) {
+    const inc = incomingEdges.get(edge.to) ?? [];
+    inc.push(edge);
+    incomingEdges.set(edge.to, inc);
+    const out = outgoingEdges.get(edge.from) ?? [];
+    out.push(edge);
+    outgoingEdges.set(edge.from, out);
+  }
+
+  for (const nodeId of order) {
+    const node = nodeMap.get(nodeId)!;
+    const step = stepMap.get(nodeId)!;
+    if (step.status !== "pending") continue;
+    const hostRun = state.runs.find((r) => r.id === runId);
+    if (hostRun?.status === "cancelled") {
+      wfRun.status = "cancelled";
+      wfRun.finishedAt = new Date().toISOString();
+      await save();
+      break;
+    }
+
+    const deps = incomingEdges.get(nodeId) ?? [];
+    const depFailed = deps.some((edge) => stepMap.get(edge.from)?.status !== "completed");
+    if (depFailed) {
+      step.status = "skipped";
+      await save();
+      continue;
+    }
+    if (Date.now() > deadline) {
+      step.status = "failed";
+      step.error = "Workflow runtime limit exceeded.";
+      wfRun.status = "failed";
+      markDependentsSkipped(wfRun.steps, version.edges, nodeId);
+      await save();
+      break;
+    }
+
+    // Collect named upstream outputs into typed input object.
+    const inputObj: Record<string, unknown> = {};
+    for (const edge of deps) {
+      inputObj[edge.toInput] = stepMap.get(edge.from)?.output;
+    }
+    step.input = inputObj;
+    step.startedAt = new Date().toISOString();
+    step.status = "running";
+    step.attempt += 1;
+    await save();
+
+    if (node.kind === "trigger") {
+      step.output = { occurrenceId: wfRun.occurrenceId, cron: version.cron, timezone: version.timezone };
+      step.status = "completed";
+      step.finishedAt = new Date().toISOString();
+      await save();
+      continue;
+    }
+
+    if (node.kind === "summarize") {
+      step.output = { text: summarizeUpstream(inputObj) };
+      step.status = "completed";
+      step.finishedAt = new Date().toISOString();
+      await save();
+      continue;
+    }
+
+    if (node.kind === "approval") {
+      const targetEdge = (outgoingEdges.get(node.id) ?? []).find((edge) => {
+        const target = nodeMap.get(edge.to);
+        return target?.kind === "action" && target.capability && CAPABILITY_BY_ID.get(target.capability)?.requiresApproval;
+      });
+      const targetNode = targetEdge ? nodeMap.get(targetEdge.to) : undefined;
+      const summaryText = typeof (inputObj.preview as { text?: string } | undefined)?.text === "string"
+        ? (inputObj.preview as { text: string }).text
+        : summarizeUpstream(inputObj);
+
+      if (targetNode?.app && targetNode.capability) {
+        if (!connections) {
+          step.status = "failed";
+          step.error = "Connected apps are not configured on the server.";
+          wfRun.status = "failed";
+          markDependentsSkipped(wfRun.steps, version.edges, nodeId);
+          await save();
+          break;
+        }
+        try {
+          const active = await resolveOwnerConnection(connections, ownerId, targetNode.app);
+          const resolved = resolveWriteRequest(targetNode, summaryText);
+          const operationId = `${wfRun.occurrenceId}:${wfRun.workflowId}:v${wfRun.version}:${targetNode.id}`;
+          const preview = formatApprovalPreview(targetNode.app, resolved.destination, active.id, resolved.payload);
+          const summary = `Approve ${targetNode.label} (${resolved.destination})`;
+          const staged = await stageBoundWrite(connections, {
+            ownerId,
+            runId,
+            connectionId: active.id,
+            app: targetNode.app,
+            capability: targetNode.capability,
+            destination: resolved.destination,
+            payload: resolved.payload,
+            operationId,
+            summary,
+            preview,
+            binding: {
+              botId,
+              occurrenceId: wfRun.occurrenceId,
+              workflowId: wfRun.workflowId,
+              workflowVersion: wfRun.version,
+              nodeId: targetNode.id,
+            },
+          });
+          step.status = "waiting_approval";
+          step.approvalId = staged.id;
+          step.connectionId = active.id;
+          step.destination = resolved.destination;
+          step.payloadHash = staged.payloadHash;
+          step.targetNodeId = targetNode.id;
+          step.input = resolved.payload;
+          state.approvals.push({ id: staged.id, runId, summary: staged.summary, preview, status: "pending" });
+          emit(state, runId, { type: "approval", approval: { id: staged.id, runId, summary: staged.summary, preview, status: "pending" } });
+          wfRun.status = "waiting";
+          if (hostRun) setStatus(state, hostRun, "waiting");
+          await save();
+          break;
+        } catch (error) {
+          step.status = error instanceof ProviderError && error.status === 409 ? "stale" : "failed";
+          step.error = error instanceof ProviderError ? error.message : "Could not stage approval.";
+          wfRun.status = step.status === "stale" ? "interrupted" : "failed";
+          markDependentsSkipped(wfRun.steps, version.edges, nodeId);
+          await save();
+          break;
+        }
+      }
+
+      // Non-write standalone approval checkpoint (no downstream mutating capability).
+      const approvalId = randomUUID();
+      step.status = "waiting_approval";
+      step.approvalId = approvalId;
+      state.approvals.push({ id: approvalId, runId, summary: `Approve workflow step: ${node.label}`, preview: summaryText, status: "pending" });
+      emit(state, runId, { type: "approval", approval: { id: approvalId, runId, summary: `Approve workflow step: ${node.label}`, preview: summaryText, status: "pending" } });
+      wfRun.status = "waiting";
+      if (hostRun) setStatus(state, hostRun, "waiting");
+      await save();
+      break;
+    }
+
+    if (node.kind === "action" && node.app && node.capability) {
+      // Defense-in-depth: never dispatch any mutating capability without a bound approval decision.
+      if (CAPABILITY_BY_ID.get(node.capability)?.requiresApproval) {
+        step.status = "failed";
+        step.error = `Mutating action "${node.label}" requires an explicit approval decision before dispatch.`;
+        wfRun.status = "failed";
+        markDependentsSkipped(wfRun.steps, version.edges, nodeId);
+        await save();
+        break;
+      }
+      if (!connections) {
+        step.status = "failed";
+        step.error = "Connected apps are not configured on the server.";
+        wfRun.status = "failed";
+        markDependentsSkipped(wfRun.steps, version.edges, nodeId);
+        await save();
+        break;
+      }
+      try {
+        const result = await executeCapability(connections, ownerId, node.app, node.capability, { ...node.config });
+        step.output = result;
+        step.status = "completed";
+        step.finishedAt = new Date().toISOString();
+        await save();
+      } catch (error) {
+        step.status = "failed";
+        step.error = error instanceof ProviderError ? error.message : "Step execution failed.";
+        step.finishedAt = new Date().toISOString();
+        wfRun.status = "failed";
+        markDependentsSkipped(wfRun.steps, version.edges, nodeId);
+        await save();
+        break;
+      }
+    }
+  }
+
+  if (wfRun.status === "running") {
+    wfRun.status = "completed";
+    wfRun.finishedAt = new Date().toISOString();
+  }
+  emit(state, runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, workflow, version.version), connections, ownerId) });
+  await save();
+  return wfRun;
+}
+
 /** Execute a validated workflow DAG in dependency order, persisting every step before releasing dependents. */
 export async function executeWorkflowRun(params: {
   state: OwnerState;
@@ -325,12 +592,13 @@ export async function executeWorkflowRun(params: {
   const version = (state.workflowVersions![workflowId] ?? []).find((v) => v.version === (params.versionNumber ?? workflow.currentVersion));
   if (!version) throw new WorkflowConflictError(404, "Workflow version not found");
 
+  // Always revalidate persisted versions before admitting or resuming execution.
+  const check = validateWorkflowGraph(version);
+  if (!check.ok) throw new WorkflowConflictError(400, check.errors.join(" "));
+
   // Reuse an existing run for the exact same occurrenceId to prevent duplicate execution.
   const existing = state.workflowRuns!.find((r) => r.workflowId === workflowId && r.version === version.version && r.occurrenceId === occurrenceId);
   if (existing) return existing;
-
-  const check = validateWorkflowGraph(version);
-  if (!check.ok) throw new WorkflowConflictError(400, check.errors.join(" "));
 
   const wfRun: WorkflowRun = {
     id: randomUUID(),
@@ -356,116 +624,22 @@ export async function executeWorkflowRun(params: {
   workflow.lastRunId = wfRun.id;
   await save();
 
-  const nodeMap = new Map(version.nodes.map((n) => [n.id, n]));
-  const stepMap = new Map(wfRun.steps.map((s) => [s.nodeId, s]));
-  const incomingEdges = new Map<string, WorkflowEdge[]>();
-  for (const edge of version.edges) {
-    const list = incomingEdges.get(edge.to) ?? [];
-    list.push(edge);
-    incomingEdges.set(edge.to, list);
-  }
-
-  const deadline = Date.now() + maxRuntimeMs;
-  for (const nodeId of check.order) {
-    const node = nodeMap.get(nodeId)!;
-    const step = stepMap.get(nodeId)!;
-    const deps = incomingEdges.get(nodeId) ?? [];
-    const depFailed = deps.some((edge) => stepMap.get(edge.from)?.status !== "completed");
-    if (depFailed) {
-      step.status = "skipped";
-      await save();
-      continue;
-    }
-    if (Date.now() > deadline) {
-      step.status = "failed";
-      step.error = "Workflow runtime limit exceeded.";
-      wfRun.status = "failed";
-      await save();
-      break;
-    }
-
-    // Collect named upstream outputs into typed input object.
-    const inputObj: Record<string, unknown> = {};
-    for (const edge of deps) {
-      inputObj[edge.toInput] = stepMap.get(edge.from)?.output;
-    }
-    step.input = inputObj;
-    step.startedAt = new Date().toISOString();
-    step.status = "running";
-    step.attempt += 1;
-    await save();
-
-    if (node.kind === "trigger") {
-      step.output = { occurrenceId, cron: version.cron, timezone: version.timezone };
-      step.status = "completed";
-      step.finishedAt = new Date().toISOString();
-      await save();
-      continue;
-    }
-
-    if (node.kind === "summarize") {
-      step.output = { text: summarizeUpstream(inputObj) };
-      step.status = "completed";
-      step.finishedAt = new Date().toISOString();
-      await save();
-      continue;
-    }
-
-    if (node.kind === "approval") {
-      // Stage downstream write approvals or emit a workflow approval gate pausing the branch cleanly.
-      const preview = typeof (inputObj.preview as { text?: string } | undefined)?.text === "string"
-        ? (inputObj.preview as { text: string }).text
-        : summarizeUpstream(inputObj);
-      const approvalId = randomUUID();
-      step.status = "waiting_approval";
-      step.approvalId = approvalId;
-      state.approvals.push({ id: approvalId, runId, summary: `Approve workflow step: ${node.label}`, preview, status: "pending" });
-      emit(state, runId, { type: "approval", approval: { id: approvalId, runId, summary: `Approve workflow step: ${node.label}`, preview, status: "pending" } });
-      wfRun.status = "waiting";
-      const hostRun = state.runs.find((r) => r.id === runId);
-      if (hostRun) setStatus(state, hostRun, "waiting");
-      await save();
-      break;
-    }
-
-    if (node.kind === "action" && node.app && node.capability) {
-      if (!connections) {
-        step.status = "failed";
-        step.error = "Connected apps are not configured on the server.";
-        wfRun.status = "failed";
-        await save();
-        break;
-      }
-      try {
-        const result = await executeCapability(connections, ownerId, node.app, node.capability, { ...node.config });
-        step.output = result;
-        step.status = "completed";
-        step.finishedAt = new Date().toISOString();
-        await save();
-      } catch (error) {
-        step.status = "failed";
-        step.error = error instanceof ProviderError ? error.message : "Step execution failed.";
-        step.finishedAt = new Date().toISOString();
-        wfRun.status = "failed";
-        for (const remaining of wfRun.steps) {
-          if (remaining.status === "pending") remaining.status = "skipped";
-        }
-        await save();
-        break;
-      }
-    }
-  }
-
-  if (wfRun.status === "running") {
-    wfRun.status = "completed";
-    wfRun.finishedAt = new Date().toISOString();
-  }
-  emit(state, runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, workflow, version.version), connections, ownerId) });
-  await save();
-  return wfRun;
+  return advanceWorkflowSteps({
+    state,
+    workflow,
+    version,
+    wfRun,
+    order: check.order,
+    connections,
+    ownerId,
+    botId,
+    runId,
+    save,
+    deadline: Date.now() + maxRuntimeMs,
+  });
 }
 
-/** Resolve a paused workflow approval gate, executing remaining downstream write nodes only on approve. */
+/** Resolve a paused workflow approval gate, executing only its bound write on approve. */
 export async function decideWorkflowGate(params: {
   state: OwnerState;
   connections: ConnectionService | undefined;
@@ -476,8 +650,9 @@ export async function decideWorkflowGate(params: {
   approvalId: string;
   approved: boolean;
   save(): Promise<void>;
+  maxRuntimeMs?: number;
 }): Promise<{ status: StepRun["status"]; workflowRun: WorkflowRun } | null> {
-  const { state, connections, ownerId, botId, workflowId, workflowRunId, approvalId, approved, save } = params;
+  const { state, connections, ownerId, botId, workflowId, workflowRunId, approvalId, approved, save, maxRuntimeMs = 60_000 } = params;
   ensureWorkflowState(state);
   const wf = state.workflows!.find((w) => w.id === workflowId && w.botId === botId);
   const wfRun = state.workflowRuns!.find((r) => r.id === workflowRunId && r.workflowId === workflowId && r.botId === botId);
@@ -485,112 +660,149 @@ export async function decideWorkflowGate(params: {
   const gate = wfRun.steps.find((s) => s.approvalId === approvalId && s.status === "waiting_approval");
   const version = (state.workflowVersions![workflowId] ?? []).find((v) => v.version === wfRun.version);
   const approval = state.approvals.find((a) => a.id === approvalId && a.runId === wfRun.runId);
+  const hostRun = state.runs.find((r) => r.id === wfRun.runId);
   if (!gate || !version || !approval || approval.status !== "pending") return null;
 
+  const check = validateWorkflowGraph(version);
+  if (!check.ok) throw new WorkflowConflictError(400, check.errors.join(" "));
   const nodeMap = new Map(version.nodes.map((n) => [n.id, n]));
-  const stepMap = new Map(wfRun.steps.map((s) => [s.nodeId, s]));
-  const incoming = new Map<string, WorkflowEdge[]>();
-  for (const edge of version.edges) {
-    const list = incoming.get(edge.to) ?? [];
-    list.push(edge);
-    incoming.set(edge.to, list);
-  }
+  const targetStep = gate.targetNodeId ? wfRun.steps.find((s) => s.nodeId === gate.targetNodeId) : undefined;
+  const targetNode = gate.targetNodeId ? nodeMap.get(gate.targetNodeId) : undefined;
 
-  if (!approved) {
+  if (!approved || hostRun?.status === "cancelled") {
     gate.status = "denied";
     gate.finishedAt = new Date().toISOString();
     approval.status = "denied";
-    for (const step of wfRun.steps) {
-      if (step.status === "pending") step.status = "skipped";
+    if (connections && gate.connectionId) {
+      await connections.respondApproval(ownerId, approvalId, "deny", wfRun.runId).catch(() => {});
     }
-    wfRun.status = "completed";
+    markDependentsSkipped(wfRun.steps, version.edges, gate.nodeId);
+    wfRun.status = hostRun?.status === "cancelled" ? "cancelled" : "completed";
     wfRun.finishedAt = new Date().toISOString();
     emit(state, wfRun.runId, { type: "approval", approval: { ...approval } });
     emit(state, wfRun.runId, { type: "text", text: "Workflow step denied; downstream write skipped with zero posts." });
-    const hostRun = state.runs.find((r) => r.id === wfRun.runId);
-    if (hostRun) setStatus(state, hostRun, "completed");
+    if (hostRun && hostRun.status !== "cancelled") setStatus(state, hostRun, "completed");
     emit(state, wfRun.runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, wf, wfRun.version), connections, ownerId) });
     await save();
     return { status: "denied", workflowRun: wfRun };
   }
 
-  gate.status = "completed";
-  gate.output = { approved: true };
-  gate.finishedAt = new Date().toISOString();
-  approval.status = "approved";
-  emit(state, wfRun.runId, { type: "approval", approval: { ...approval } });
-  wfRun.status = "running";
-  await save();
-
-  const summaryText = typeof (gate.input as { preview?: { text?: string } } | undefined)?.preview?.text === "string"
-    ? (gate.input as { preview: { text: string } }).preview.text
-    : summarizeUpstream((gate.input as Record<string, unknown>) ?? {});
-
-  for (const step of wfRun.steps) {
-    if (step.status !== "pending") continue;
-    const node = nodeMap.get(step.nodeId)!;
-    const deps = incoming.get(step.nodeId) ?? [];
-    if (deps.some((edge) => stepMap.get(edge.from)?.status !== "completed")) {
-      step.status = "skipped";
+  // Bound mutating write target: execute strictly through ConnectionService.respondApproval.
+  if (targetNode && targetStep && targetNode.app && targetNode.capability) {
+    if (!connections || !gate.connectionId || !gate.payloadHash || !gate.destination) {
+      gate.status = "stale";
+      gate.error = "Approval binding is incomplete or provider is unavailable.";
+      approval.status = "stale";
+      wfRun.status = "interrupted";
+      markDependentsSkipped(wfRun.steps, version.edges, gate.nodeId);
+      emit(state, wfRun.runId, { type: "approval", approval: { ...approval } });
+      if (hostRun) setStatus(state, hostRun, "interrupted");
       await save();
-      continue;
+      return { status: "stale", workflowRun: wfRun };
     }
-    if (node.kind === "action" && node.app && node.capability) {
-      step.startedAt = new Date().toISOString();
-      step.status = "running";
-      step.attempt += 1;
+
+    // Ensure the account still matches the exact connection identity approved by the user.
+    const active = (await connections.list(ownerId, targetNode.app)).find((item) => item.id === gate.connectionId && item.status === "connected");
+    if (!active) {
+      gate.status = "stale";
+      gate.error = `${targetNode.app} connection changed or was revoked. Reconnect and request fresh approval.`;
+      targetStep.status = "stale";
+      approval.status = "stale";
+      wfRun.status = "interrupted";
+      markDependentsSkipped(wfRun.steps, version.edges, gate.nodeId);
+      emit(state, wfRun.runId, { type: "approval", approval: { ...approval } });
+      emit(state, wfRun.runId, { type: "error", message: gate.error });
+      if (hostRun) setStatus(state, hostRun, "interrupted");
+      emit(state, wfRun.runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, wf, wfRun.version), connections, ownerId) });
       await save();
-      if (!connections) {
-        step.status = "failed";
-        step.error = "Connected apps are not configured on the server.";
-        wfRun.status = "failed";
-        await save();
-        break;
-      }
-      const list = await connections.list(ownerId, node.app);
-      const active = list.find((c) => c.status === "connected");
-      if (!active) {
-        step.status = "stale";
-        step.error = `${node.app} is disconnected. Reconnect before retrying.`;
-        wfRun.status = "interrupted";
-        await save();
-        break;
-      }
-      const payload: Record<string, unknown> = node.capability === "slack.message.post"
-        ? { ...node.config, text: summaryText }
-        : node.capability === "notion.blocks.append"
-          ? { ...node.config, text: summaryText }
-          : { ...node.config };
-      step.input = payload;
-      try {
-        // Persist uncertainty before the non-idempotent upstream call.
-        step.status = "uncertain";
-        await save();
-        const result = await connections.runWithConnection(ownerId, active.id, (account) =>
-          invokeAdapter(connections, ownerId, account, node.capability as CapabilityId, payload));
-        step.output = result;
-        step.status = "completed";
-        step.finishedAt = new Date().toISOString();
-        await save();
-      } catch (error) {
-        step.error = error instanceof ProviderError ? error.message : "Write outcome uncertain; verify destination before retrying.";
-        wfRun.status = "interrupted";
-        await save();
-        break;
-      }
+      return { status: "stale", workflowRun: wfRun };
     }
+
+    const payload = (gate.input ?? {}) as Record<string, unknown>;
+    targetStep.startedAt = new Date().toISOString();
+    targetStep.input = payload;
+    targetStep.attempt += 1;
+    targetStep.status = "uncertain";
+    wfRun.status = "running";
+    await save();
+
+    let adapterResult: unknown;
+    const decision = await connections.respondApproval(
+      ownerId,
+      approvalId,
+      "approve",
+      wfRun.runId,
+      async (stored, account) => {
+        adapterResult = await invokeAdapter(connections, ownerId, account, stored.capability, payload);
+        return adapterResult;
+      },
+      {
+        connectionId: gate.connectionId,
+        payloadHash: gate.payloadHash,
+        destination: gate.destination,
+        capability: targetNode.capability,
+      },
+    );
+
+    approval.status = decision.status;
+    emit(state, wfRun.runId, { type: "approval", approval: { ...approval } });
+
+    if (decision.status === "approved") {
+      gate.status = "completed";
+      gate.output = { approved: true };
+      gate.finishedAt = new Date().toISOString();
+      targetStep.output = adapterResult;
+      targetStep.status = "completed";
+      targetStep.finishedAt = new Date().toISOString();
+      await save();
+    } else if (decision.status === "stale") {
+      gate.status = "stale";
+      targetStep.status = "stale";
+      wfRun.status = "interrupted";
+      markDependentsSkipped(wfRun.steps, version.edges, targetNode.id);
+      if (hostRun) setStatus(state, hostRun, "interrupted");
+      emit(state, wfRun.runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, wf, wfRun.version), connections, ownerId) });
+      await save();
+      return { status: "stale", workflowRun: wfRun };
+    } else {
+      targetStep.status = "uncertain";
+      targetStep.error = "Write outcome uncertain; verify destination before retrying.";
+      wfRun.status = "interrupted";
+      markDependentsSkipped(wfRun.steps, version.edges, targetNode.id);
+      if (hostRun) setStatus(state, hostRun, "interrupted");
+      emit(state, wfRun.runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, wf, wfRun.version), connections, ownerId) });
+      await save();
+      return { status: "uncertain", workflowRun: wfRun };
+    }
+  } else {
+    gate.status = "completed";
+    gate.output = { approved: true };
+    gate.finishedAt = new Date().toISOString();
+    approval.status = "approved";
+    wfRun.status = "running";
+    emit(state, wfRun.runId, { type: "approval", approval: { ...approval } });
+    await save();
   }
 
-  if (wfRun.status === "running") {
-    wfRun.status = "completed";
-    wfRun.finishedAt = new Date().toISOString();
+  // Continue topological steps so any subsequent independent read or second approval gate runs cleanly.
+  const updated = await advanceWorkflowSteps({
+    state,
+    workflow: wf,
+    version,
+    wfRun,
+    order: check.order,
+    connections,
+    ownerId,
+    botId,
+    runId: wfRun.runId,
+    save,
+    deadline: Date.now() + maxRuntimeMs,
+  });
+
+  if (hostRun && updated.status !== "waiting") {
+    emit(state, wfRun.runId, { type: "text", text: updated.status === "completed" ? "Workflow completed." : "Workflow paused for reconciliation." });
+    setStatus(state, hostRun, updated.status === "completed" ? "completed" : "interrupted");
+    await save();
   }
-  const hostRun = state.runs.find((r) => r.id === wfRun.runId);
-  if (hostRun) {
-    emit(state, wfRun.runId, { type: "text", text: wfRun.status === "completed" ? "Workflow completed." : "Workflow paused for reconciliation." });
-    setStatus(state, hostRun, wfRun.status === "completed" ? "completed" : "interrupted");
-  }
-  emit(state, wfRun.runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, wf, wfRun.version), connections, ownerId) });
-  await save();
-  return { status: gate.status, workflowRun: wfRun };
+  return { status: gate.status, workflowRun: updated };
 }

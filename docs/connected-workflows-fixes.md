@@ -22,7 +22,8 @@ Use this evidence format for each item.
 
 ### F01 · Require consent for every mutation · C4, D1, D4
 
-- [ ] Enforce approval policy in graph validation and immediately before provider dispatch.
+- [x] Enforce approval policy in graph validation and immediately before provider dispatch.
+  > 2026-12-19T15:36Z · mock + local Rivet · `vitest run src/workflows.test.ts -t F01` & `src/runtime.test.ts` · Before: `validateWorkflowGraph` returned `true` for direct `trigger -> slack.message.post` with no approval gate. After: catalog-driven `requiresApproval` validation rejects ungated writes and blanket gates (1 gate = max 1 write), `executeWorkflowRun` revalidates persisted versions and blocks mutating actions outside bound `stageBoundWrite`/`respondApproval`, approvals bind owner/bot/run/occurrence/version/node/connectionId/destination/payloadHash and show app/account/destination/payload preview, reconnect invalidates stale approval (0 calls), simultaneous approvals + replay make 1 call, two writes pause separately at each gate, HTTP rejects ungated POST with 400. · `packages/contracts/src/workflow.ts`, `packages/providers/src/connections.ts`, `apps/api/src/tools.ts`, `apps/api/src/workflows.ts`, `apps/api/src/actor.ts` · Live external verification blocked in F11.
 
 **Reproduce.** With a local fixture Slack account, submit a trigger connected directly to a configured Slack post. The reviewed executor called the adapter once and stored zero approvals. A normal gated denial made zero calls.
 

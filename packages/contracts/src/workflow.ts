@@ -66,6 +66,10 @@ export type StepRun = {
   output?: unknown;
   error?: string;
   approvalId?: string;
+  connectionId?: string;
+  destination?: string;
+  payloadHash?: string;
+  targetNodeId?: string;
 };
 
 export type WorkflowRun = {
@@ -142,9 +146,11 @@ export function validateWorkflowGraph(
 
   const edgeIds = new Set<string>();
   const adjacency = new Map<string, string[]>();
+  const incoming = new Map<string, WorkflowEdge[]>();
   const inDegree = new Map<string, number>();
   for (const node of nodes) {
     adjacency.set(node.id, []);
+    incoming.set(node.id, []);
     inDegree.set(node.id, 0);
   }
 
@@ -163,7 +169,34 @@ export function validateWorkflowGraph(
       errors.push(`Edge ${edge.id} must name both output and input ports.`);
     }
     adjacency.get(edge.from)!.push(edge.to);
+    incoming.get(edge.to)!.push(edge);
     inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
+  }
+
+  // Enforce per-write consent policy from the capability catalog: every mutating
+  // action requires a dedicated, directly preceding approval node, and one gate
+  // cannot authorize multiple mutating actions.
+  const gatedByApproval = new Map<string, string[]>();
+  for (const node of nodes) {
+    if (node.kind !== "action" || !node.capability) continue;
+    const cap = CAPABILITY_BY_ID.get(node.capability);
+    if (!cap?.requiresApproval) continue;
+    const directApprovals = (incoming.get(node.id) ?? [])
+      .map((edge) => nodeById.get(edge.from))
+      .filter((source): source is WorkflowNode => source?.kind === "approval");
+    if (directApprovals.length !== 1) {
+      errors.push(`Mutating action "${node.label}" (${node.capability}) requires exactly one direct approval gate before execution.`);
+    } else {
+      const gateId = directApprovals[0].id;
+      const list = gatedByApproval.get(gateId) ?? [];
+      list.push(node.id);
+      gatedByApproval.set(gateId, list);
+    }
+  }
+  for (const [gateId, targets] of gatedByApproval.entries()) {
+    if (targets.length > 1) {
+      errors.push(`Approval gate "${gateId}" cannot authorize multiple mutating actions (${targets.join(", ")}). Add one approval gate per write.`);
+    }
   }
 
   if (options.requireInputs && missingInputs.length) {

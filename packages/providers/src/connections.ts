@@ -15,6 +15,14 @@ type LegacyAccount = {
   drafts: Draft[];
 };
 
+export type ApprovalBinding = {
+  botId?: string;
+  occurrenceId?: string;
+  workflowId?: string;
+  workflowVersion?: number;
+  nodeId?: string;
+};
+
 export type StoredPending = {
   approval: DraftApproval;
   app: AppId;
@@ -25,6 +33,7 @@ export type StoredPending = {
   preview?: string;
   draft?: Draft;
   runId?: string;
+  binding?: ApprovalBinding;
 };
 
 export type StoredAccount = {
@@ -273,7 +282,7 @@ export class ConnectionService {
     });
   }
 
-  /** Stage any write action with a payload hash bound to owner, run, app, capability, and destination. */
+  /** Stage any write action with a payload hash bound to owner, run, app, capability, destination, and optional workflow context. */
   async requestAction(
     ownerId: string,
     connectionId: string,
@@ -284,6 +293,7 @@ export class ConnectionService {
       payload: unknown;
       summary: string;
       preview?: string;
+      binding?: ApprovalBinding;
     },
     runId?: string,
   ): Promise<ActionApproval> {
@@ -300,6 +310,7 @@ export class ConnectionService {
         capability: input.capability,
         destination: input.destination,
         payload: input.payload,
+        ...(input.binding ? { binding: input.binding } : {}),
       });
       const existing = current.pending.find((item) => item.approval.operationId === input.operationId);
       if (existing) {
@@ -332,6 +343,7 @@ export class ConnectionService {
         payload: input.payload,
         preview: input.preview?.slice(0, 4000),
         runId,
+        ...(input.binding ? { binding: input.binding } : {}),
       };
       current.pending.push(stored);
       await this.write(ownerId, record);
@@ -354,6 +366,7 @@ export class ConnectionService {
     decision: "approve" | "deny",
     runId?: string,
     executor?: (pending: StoredPending, account: StoredAccount) => Promise<unknown>,
+    expected?: { connectionId?: string; payloadHash?: string; destination?: string; capability?: CapabilityId },
   ): Promise<DraftApproval> {
     return this.transaction(ownerId, async (record) => {
       let account: StoredAccount | undefined;
@@ -368,6 +381,14 @@ export class ConnectionService {
       }
       if (!account || !pending) throw new ProviderError(404, "Approval not found");
       const approval = pending.approval;
+      if (expected) {
+        if ((expected.connectionId && approval.connectionId !== expected.connectionId) ||
+            (expected.payloadHash && pending.payloadHash !== expected.payloadHash) ||
+            (expected.destination && pending.destination !== expected.destination) ||
+            (expected.capability && pending.capability !== expected.capability)) {
+          throw new ProviderError(409, "Approval binding no longer matches the requested action");
+        }
+      }
       if (approval.status !== "pending") {
         if (runId && (approval.status === "uncertain" || approval.status === "stale" ||
             approval.status === (decision === "approve" ? "approved" : "denied"))) return { ...approval };
