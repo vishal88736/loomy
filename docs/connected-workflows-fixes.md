@@ -1,6 +1,41 @@
 # Loomy connected workflows repair plan
 
-**Release blocked.** Resume with [the implementation prompt](connected-workflows-prompt.md). The independent findings below supersede earlier completion claims. Preserve the older evidence for comparison.
+**Release blocked.** Resume with [the implementation prompt](connected-workflows-prompt.md). Use this section as the current priority list. Older review results below describe earlier revisions.
+
+## Remaining work after b9e47e7
+
+The previous implementation landed in eight commits through `77cd9d1`. On that revision, typecheck, lint, build, deployment checks, all 39 browser tests and 21 extended integration tests passed. Five live tests were skipped. The real local Rivet tests exercised the crash after a fixture write, two restarts, queue recovery, safe reads and genuine unanswered consent. Commit `b9e47e7` fixed the final persistence race, reused the original deadline, forwarded the dispatch guard in the restart harness and resumed already queued messages after editor updates. Focused F01 and F02 tests passed. Full verification of the latest code is pending.
+
+### 1. F09 · Start with the two failing Photos regressions
+
+- [ ] Preserve the local edits in `packages/providers/src/adapters.test.ts` and `packages/providers/src/providers.test.ts`. Both tests failed at handoff. If the checkout lacks them, recreate the behavior below. The draft test uses `service.photos` as a proposed interface. Adapt that reference to the chosen public API while keeping the assertions.
+
+```bash
+mise exec node@24.24.0 pnpm@11.25.0 -- pnpm --filter @loomy/providers exec tsx --test --test-name-pattern 'Google Photos selection|PhotoPickerService polls' src/adapters.test.ts src/providers.test.ts
+```
+
+The first test received an undefined status instead of pending. The second accepted an unrelated HTTPS host. Trace `executeCapability`, `PhotoPickerService` and the HTTP router. Use one owner and connection scoped session lifecycle across Apps, chat and workflow tools. Keep upstream IDs private. Verify a pending selection cannot return items, the owner can retrieve a completed selection, cross-owner requests fail, and cancellation, expiry or revocation blocks retrieval including cached results. Check the destination against verified Google Picker origins before returning or opening a link. Preserve the documented external-tab handoff. See [Google’s session reference](https://developers.google.com/photos/picker/reference/rest/v1/sessions).
+
+### 2. F09 · Finish polling and selection return
+
+- [ ] Bound each poll and honor the session expiry and provider polling guidance. Retry transient failures against the existing session. Stop polling on cancellation, expiry, completion and unmount. Release settled session locks on success and failure. Share the Picker response types through contracts and reuse URL validation. Test delayed automatic completion, a hung request, transient failure, expiry and cancellation in the browser. Exercise opening and retrieving the same selection through registered tools and workflow execution. Assert the actual returned items.
+
+### 3. F01 and F02 · Close the remaining approval coverage gaps
+
+- [ ] The current HTTP test edits with PATCH and sends chat text afterward. Exercise a genuine chat edit during a pending workflow approval. Preserve the order of unrelated messages. Test a payload-only edit and a destination edit during final provider persistence. Verify both decision routes reject stale approvals, no old write occurs, a fresh approval executes once and queued chat proceeds. Recheck restart, expiry, denial and lost-response cases against the final code.
+
+### 4. F06 and F07 · Check boundary conditions
+
+- [ ] Advance fake time across expiry during the awaited status call in `ComposioClient.verifyCallback`. Verify the result is revoked and a previously connected account stays usable. Exercise the production polling path separately.
+- [ ] Test `dayWindowInTimezone` across spring and autumn DST transitions and with fractional seconds. Compute both local calendar boundaries independently. Retain Asia/Kolkata coverage.
+
+### 5. F10 · Finish cleanup and verification
+
+- [ ] Reuse shared draft types and graph limits in contracts, API and planner. Review the final diff from `24584e1` against the original acceptance criteria and AGENTS.md. Run every command in the verification section on the same final code revision, including default and extended integration and the full browser suite. Record counts, skips, commit IDs and remaining failures. Update prior checkboxes only when all their criteria pass.
+
+### 6. F11 · Complete the authorized handoff
+
+- [ ] Record the local results and any remaining blockers by operation. Live acceptance requires explicit deployment authorization, scoped staging access, interactive sign-in and dedicated provider accounts. Follow R2 in [the production handoff](production-handoff.md) for signed-in chat, reconnect, ownership, all 15 apps and destination read-back. Keep F11 open until that evidence exists.
 
 ## Independent verification at 24584e1
 
@@ -8,7 +43,7 @@ The build, unit suites, full Playwright run (38/38) and extended integration run
 
 ### F02 · Restart after the provider returns
 
-- [ ] Add a process-level regression and prove recovery releases the bot queue.
+- [x] Add a process-level regression and prove recovery releases the bot queue.
 
 At [approval dispatch](../apps/api/src/workflows.ts#L946), the workflow becomes running and the write becomes uncertain while the chat run remains waiting. [Actor wake](../apps/api/src/actor.ts#L73) skips that host status. After restart the gate still said waiting for approval and the next prompt stayed queued.
 
@@ -32,9 +67,9 @@ Use fake time or a controlled clock. Cover expiry before approval, during accoun
 
 ### Remaining local follow-ups
 
-- [ ] F04. Hold a same-owner status refresh open and prove ordinary chat can read cached capability metadata independently. Preserve serialized mutations and live authorization checks.
+- [x] F04. Hold a same-owner status refresh open and prove ordinary chat can read cached capability metadata independently. Preserve serialized mutations and live authorization checks.
 - [ ] F05 and F06. Test denial after two minutes of healthy waiting using fake time. Exercise ConnectionService and ComposioClient together for callback identity, expiry during polling and replay.
-- [ ] F08. Test a type-compatible cycle and an incompatible edge separately. Require distinct errors instead of accepting either with one regex.
+- [x] F08. Test a type-compatible cycle and an incompatible edge separately. Require distinct errors instead of accepting either with one regex.
 - [ ] F09. Complete the web Photos Picker handoff, polling, cancellation, expiry and selection return. Test all 15 app workflows against mock providers, including revoked access and write decisions where applicable. Keep live results separate.
 - [ ] F10. Share workflow input schemas through contracts, separate planner and executor responsibilities, and rerun the full verification section on the final revision.
 
