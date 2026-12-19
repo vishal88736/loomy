@@ -6,7 +6,7 @@ import { validateWorkflowGraph } from "@loomy/contracts/workflow";
 import type { WorkflowVersion } from "@loomy/contracts";
 import { ConnectionService, FixtureStore, ProviderError } from "@loomy/providers";
 import { dispatchOccurrence, newOwnerState } from "./state.js";
-import { createWorkflow, decideWorkflowGate, executeWorkflowRun, getWorkflow, listWorkflows, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
+import { createWorkflow, dayWindowInTimezone, decideWorkflowGate, executeWorkflowRun, getWorkflow, listWorkflows, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
 
 function exampleWorkflow(): WorkflowVersion {
   return {
@@ -80,6 +80,124 @@ describe("D1 workflow graph validation", () => {
     const state = newOwnerState();
     expect(state.workflows).toBeUndefined();
     expect(state.workflowVersions).toBeUndefined();
+  });
+
+  test("F07: rejects unknown ports, incompatible types, ambiguous mappings, and missing app identities", () => {
+    const base = exampleWorkflow();
+    const unknownOutput = {
+      ...base,
+      edges: base.edges.map((edge) => edge.id === "e3" ? { ...edge, fromOutput: "nonexistent" } : edge),
+    };
+    expect(validateWorkflowGraph(unknownOutput).ok).toBe(false);
+
+    const unknownInput = {
+      ...base,
+      edges: base.edges.map((edge) => edge.id === "e3" ? { ...edge, toInput: "bogus" } : edge),
+    };
+    expect(validateWorkflowGraph(unknownInput).ok).toBe(false);
+
+    const incompatible = {
+      ...base,
+      edges: base.edges.map((edge) => edge.id === "e3" ? { ...edge, toInput: "files", dataType: "events" as const } : edge),
+    };
+    expect(validateWorkflowGraph(incompatible).ok).toBe(false);
+
+    const ambiguous = {
+      ...base,
+      edges: [...base.edges, { id: "e-dup", from: "drive", fromOutput: "files", to: "summary", toInput: "files", dataType: "files" as const }],
+    };
+    expect(validateWorkflowGraph(ambiguous).ok).toBe(false);
+
+    const missingApp = {
+      ...base,
+      nodes: base.nodes.map((node) => node.id === "calendar" ? { ...node, app: undefined } : node),
+    };
+    expect(validateWorkflowGraph(missingApp).ok).toBe(false);
+
+    // Planner must ask for missing Notion page ID and Drive query instead of inventing defaults.
+    const state = newOwnerState();
+    state.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+    const draft = planWorkflowFromChat(
+      "Every weekday at 9 AM Asia/Kolkata, get today's Calendar meetings, find related files in Drive, summarize them, and ask me before posting to Slack.",
+    );
+    expect(draft?.kind).toBe("create");
+    if (draft?.kind === "create") {
+      expect(draft.reply).toContain("Drive search query");
+      expect(draft.reply).toContain("Slack channel ID");
+      const snap = createWorkflow(state, "b1", draft.draft)!;
+      const notionNoPage = planWorkflowFromChat("replace Slack with Notion", snap);
+      expect(notionNoPage?.kind).toBe("update");
+      if (notionNoPage?.kind === "update") {
+        expect(JSON.stringify(notionNoPage.draft.nodes)).not.toContain("demo-page-1");
+        expect(notionNoPage.reply).toContain("Notion page ID");
+      }
+    }
+  });
+
+  test("F07: Calendar timezone window and Calendar-dependent Drive search pass typed port values", async () => {
+    const win = dayWindowInTimezone("Asia/Kolkata", new Date("2026-12-19T03:30:00.000Z"));
+    expect(win.timeMin).toBe("2026-12-18T18:30:00.000Z");
+    expect(win.timeMax).toBe("2026-12-19T18:29:59.999Z");
+    expect(win.timeZone).toBe("Asia/Kolkata");
+
+    const dir = await mkdtemp(join(tmpdir(), "loomy-f07-"));
+    try {
+      const connections = new ConnectionService(new FixtureStore(dir));
+      await connections.connect("alice", "google-calendar");
+      await connections.connect("alice", "google-drive");
+      await connections.connect("alice", "slack");
+
+      const graph: Omit<WorkflowVersion, "version" | "createdAt"> = {
+        name: "Calendar -> Drive",
+        cron: "0 9 * * 1-5",
+        timezone: "Asia/Kolkata",
+        nodes: [
+          { id: "trigger", kind: "trigger", label: "Daily", config: { cron: "0 9 * * 1-5", timezone: "Asia/Kolkata" } },
+          { id: "calendar", kind: "action", label: "Calendar", app: "google-calendar", capability: "calendar.list", config: {} },
+          { id: "drive", kind: "action", label: "Drive", app: "google-drive", capability: "drive.search", config: {} },
+          { id: "summary", kind: "summarize", label: "Summary", config: {} },
+          { id: "approval", kind: "approval", label: "Approval", config: {} },
+          { id: "slack", kind: "action", label: "Slack", app: "slack", capability: "slack.message.post", config: { channel: "C01234ABC" } },
+        ],
+        edges: [
+          { id: "e1", from: "trigger", fromOutput: "tick", to: "calendar", toInput: "trigger", dataType: "schedule" },
+          { id: "e2", from: "calendar", fromOutput: "events", to: "drive", toInput: "events", dataType: "events" },
+          { id: "e3", from: "calendar", fromOutput: "events", to: "summary", toInput: "meetings", dataType: "events" },
+          { id: "e4", from: "drive", fromOutput: "files", to: "summary", toInput: "files", dataType: "files" },
+          { id: "e5", from: "summary", fromOutput: "text", to: "approval", toInput: "preview", dataType: "text" },
+          { id: "e6", from: "approval", fromOutput: "approved", to: "slack", toInput: "content", dataType: "approval" },
+        ],
+      };
+      expect(validateWorkflowGraph(graph, { requireInputs: true }).ok).toBe(true);
+      const state = newOwnerState();
+      state.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const snap = createWorkflow(state, "b1", graph)!;
+      state.runs.push({ id: "r1", botId: "b1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+      const wfRun = await executeWorkflowRun({
+        state, connections, ownerId: "alice", botId: "b1", runId: "r1",
+        workflowId: snap.workflow.id, occurrenceId: "occ-f07", save: async () => {},
+      });
+      expect(wfRun.status).toBe("waiting");
+      const calStep = wfRun.steps.find((s) => s.nodeId === "calendar")!;
+      expect((calStep.input as { timeZone?: string }).timeZone).toBe("Asia/Kolkata");
+      const driveStep = wfRun.steps.find((s) => s.nodeId === "drive")!;
+      // Drive query is dynamically derived from the first Calendar event title.
+      expect((driveStep.input as { query?: string }).query).toBe("Product roadmap sync");
+      const summaryStep = wfRun.steps.find((s) => s.nodeId === "summary")!;
+      expect(Array.isArray((summaryStep.input as { meetings?: unknown }).meetings)).toBe(true);
+      expect(Array.isArray((summaryStep.input as { files?: unknown }).files)).toBe(true);
+      expect(JSON.stringify(summaryStep.output)).toContain("Product roadmap sync");
+      const gateStep = wfRun.steps.find((s) => s.nodeId === "approval")!;
+      const approved = await decideWorkflowGate({
+        state, connections, ownerId: "alice", botId: "b1",
+        workflowId: snap.workflow.id, workflowRunId: wfRun.id, approvalId: gateStep.approvalId!,
+        approved: true, save: async () => {},
+      });
+      expect(approved?.workflowRun.status).toBe("completed");
+      expect(approved?.workflowRun.steps.find((s) => s.nodeId === "slack")?.status).toBe("completed");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -191,11 +309,13 @@ describe("D4 DAG executor and D5 schedule integration", () => {
         approved: true, save: async () => {},
       })).toBeNull();
 
-      // D5: Schedule referencing workflow version pins trigger metadata and deduplicates deliveries.
+      // D5: Schedule referencing workflow version only fires while active, pins trigger metadata, and deduplicates deliveries.
       state.schedules.push({
         id: "sched-wf", botId: "b1", prompt: "Weekday brief", cron: "0 9 * * 1-5", timezone: "Asia/Kolkata",
         enabled: true, workflowId: snap.workflow.id, workflowVersion: 1,
       });
+      expect(dispatchOccurrence(state, "sched-wf", 1797690000)).toBeNull();
+      setWorkflowStatus(state, "b1", snap.workflow.id, "active");
       const firstFire = dispatchOccurrence(state, "sched-wf", 1797690000);
       const secondFire = dispatchOccurrence(state, "sched-wf", 1797690000);
       expect(secondFire).toEqual(firstFire);
@@ -317,7 +437,7 @@ describe("F01 write consent enforcement", () => {
           { id: "n", kind: "action", label: "Notion", app: "notion", capability: "notion.blocks.append", config: { pageId: "demo-page-1", text: "Hi" } },
         ],
         edges: [
-          { id: "e1", from: "t", fromOutput: "tick", to: "g", toInput: "preview" },
+          { id: "e1", from: "t", fromOutput: "tick", to: "g", toInput: "trigger" },
           { id: "e2", from: "g", fromOutput: "approved", to: "s", toInput: "content" },
           { id: "e3", from: "g", fromOutput: "approved", to: "n", toInput: "content" },
         ],
@@ -337,7 +457,7 @@ describe("F01 write consent enforcement", () => {
           { id: "n", kind: "action", label: "Notion", app: "notion", capability: "notion.blocks.append", config: { pageId: "demo-page-1", text: "Hi" } },
         ],
         edges: [
-          { id: "e1", from: "t", fromOutput: "tick", to: "g1", toInput: "preview" },
+          { id: "e1", from: "t", fromOutput: "tick", to: "g1", toInput: "trigger" },
           { id: "e2", from: "g1", fromOutput: "approved", to: "s", toInput: "content" },
           { id: "e3", from: "s", fromOutput: "result", to: "g2", toInput: "preview" },
           { id: "e4", from: "g2", fromOutput: "approved", to: "n", toInput: "content" },

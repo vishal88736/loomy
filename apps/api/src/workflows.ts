@@ -188,8 +188,34 @@ function extractNotionPage(text: string): string | undefined {
 function extractDriveQuery(text: string): string {
   const quoted = /["']([^"']{2,100})["']/.exec(text);
   if (quoted) return quoted[1];
-  if (/meeting/i.test(text)) return "meeting notes";
   return "";
+}
+
+/** Compute ISO UTC bounds for "today" in the given IANA timezone. */
+export function dayWindowInTimezone(timeZone: string, now = new Date()): { timeMin: string; timeMax: string; timeZone: string } {
+  const safeZone = (() => {
+    try { validateTimezone(timeZone); return timeZone; } catch { return "UTC"; }
+  })();
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: safeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  }).formatToParts(now);
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const localAsUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second"));
+  const offsetMs = localAsUtc - now.getTime();
+  const startUtc = new Date(Date.UTC(get("year"), get("month") - 1, get("day"), 0, 0, 0) - offsetMs);
+  const endUtc = new Date(startUtc.getTime() + 86_400_000 - 1);
+  return { timeMin: startUtc.toISOString(), timeMax: endUtc.toISOString(), timeZone: safeZone };
+}
+
+function extractPortValue(node: WorkflowNode | undefined, rawOutput: unknown, port: string): unknown {
+  if (rawOutput === null || typeof rawOutput !== "object" || Array.isArray(rawOutput)) return rawOutput;
+  const record = rawOutput as Record<string, unknown>;
+  if (port in record) return record[port];
+  if (node?.kind === "trigger" && port === "tick") return rawOutput;
+  if (node?.kind === "approval" && port === "approved") return Boolean(record.approved);
+  if (port === "result" || port === "items" || port === "input") return rawOutput;
+  return undefined;
 }
 
 /** Deterministic planner translating the canonical workflow prompt and follow-up edits into validated graphs. */
@@ -226,7 +252,7 @@ export function planWorkflowFromChat(
 
   // Follow-up edit 2: "replace Slack with a Notion page"
   if (latest && /\breplace\s+slack\s+with\b.*\bnotion\b/i.test(text)) {
-    const pageId = extractNotionPage(text) ?? "demo-page-1";
+    const pageId = extractNotionPage(text);
     const nodes = latest.version.nodes.map((node) =>
       node.app === "slack"
         ? {
@@ -234,21 +260,23 @@ export function planWorkflowFromChat(
             label: "Notion page append",
             app: "notion" as const,
             capability: "notion.blocks.append" as const,
-            config: { pageId },
+            config: pageId ? { pageId } : {},
           }
         : node,
     );
+    const notionId = nodes.find((n) => n.app === "notion")?.id;
     const edges = latest.version.edges.map((edge) =>
-      edge.to === nodes.find((n) => n.app === "notion")?.id
+      edge.to === notionId
         ? { ...edge, toInput: "content" }
         : edge,
     );
+    const missingText = pageId ? "" : " Provide the target Notion page ID before activating or running.";
     return {
       kind: "update",
       workflowId: latest.workflow.id,
       expectedVersion: latest.workflow.currentVersion,
       draft: { name: latest.version.name, cron: latest.version.cron, timezone: latest.version.timezone, nodes, edges },
-      reply: `Replaced Slack with **Notion page append** (${pageId}) in **${latest.version.name}** (v${latest.workflow.currentVersion + 1}).`,
+      reply: `Replaced Slack with **Notion page append**${pageId ? ` (${pageId})` : ""} in **${latest.version.name}** (v${latest.workflow.currentVersion + 1}).${missingText}`,
     };
   }
 
@@ -301,14 +329,24 @@ export function planWorkflowFromChat(
 function summarizeUpstream(upstream: Record<string, unknown>): string {
   const parts: string[] = [];
   for (const [key, value] of Object.entries(upstream)) {
-    if (value && typeof value === "object" && "events" in value && Array.isArray((value as { events: unknown[] }).events)) {
-      const titles = (value as { events: { summary?: string }[] }).events.map((e) => e.summary ?? "Untitled").join(", ");
+    const events = Array.isArray(value) && (key === "meetings" || key === "events")
+      ? value
+      : value && typeof value === "object" && "events" in value && Array.isArray((value as { events: unknown[] }).events)
+        ? (value as { events: unknown[] }).events
+        : undefined;
+    const files = Array.isArray(value) && key === "files"
+      ? value
+      : value && typeof value === "object" && "files" in value && Array.isArray((value as { files: unknown[] }).files)
+        ? (value as { files: unknown[] }).files
+        : undefined;
+    if (events) {
+      const titles = events.map((e) => (e && typeof e === "object" && "summary" in e ? String((e as { summary?: string }).summary ?? "Untitled") : "Untitled")).join(", ");
       parts.push(`Meetings (${key}): ${titles || "None"}`);
-    } else if (value && typeof value === "object" && "files" in value && Array.isArray((value as { files: unknown[] }).files)) {
-      const names = (value as { files: { name?: string }[] }).files.map((f) => f.name ?? "File").join(", ");
+    } else if (files) {
+      const names = files.map((f) => (f && typeof f === "object" && "name" in f ? String((f as { name?: string }).name ?? "File") : "File")).join(", ");
       parts.push(`Files (${key}): ${names || "None"}`);
-    } else {
-      parts.push(`${key}: ${JSON.stringify(value).slice(0, 300)}`);
+    } else if (value !== undefined) {
+      parts.push(`${key}: ${(JSON.stringify(value) ?? "").slice(0, 300)}`);
     }
   }
   return parts.join("\n") || "No upstream items returned.";
@@ -428,10 +466,10 @@ async function advanceWorkflowSteps(params: {
       break;
     }
 
-    // Collect named upstream outputs into typed input object.
+    // Collect explicit named upstream output ports into typed input object.
     const inputObj: Record<string, unknown> = {};
     for (const edge of deps) {
-      inputObj[edge.toInput] = stepMap.get(edge.from)?.output;
+      inputObj[edge.toInput] = extractPortValue(nodeMap.get(edge.from), stepMap.get(edge.from)?.output, edge.fromOutput);
     }
     step.input = inputObj;
     step.startedAt = new Date().toISOString();
@@ -461,9 +499,11 @@ async function advanceWorkflowSteps(params: {
         return target?.kind === "action" && target.capability && CAPABILITY_BY_ID.get(target.capability)?.requiresApproval;
       });
       const targetNode = targetEdge ? nodeMap.get(targetEdge.to) : undefined;
-      const summaryText = typeof (inputObj.preview as { text?: string } | undefined)?.text === "string"
-        ? (inputObj.preview as { text: string }).text
-        : summarizeUpstream(inputObj);
+      const summaryText = typeof inputObj.preview === "string"
+        ? inputObj.preview
+        : typeof (inputObj.preview as { text?: string } | undefined)?.text === "string"
+          ? (inputObj.preview as { text: string }).text
+          : summarizeUpstream(inputObj);
 
       if (targetNode?.app && targetNode.capability) {
         if (!connections) {
@@ -553,13 +593,29 @@ async function advanceWorkflowSteps(params: {
         break;
       }
       try {
+        // Resolve dynamic typed inputs (timezone day window for Calendar; upstream query/events for Drive).
+        const actionArgs: Record<string, unknown> = { ...node.config };
+        if (node.capability === "calendar.list" && (!actionArgs.timeMin || !actionArgs.timeMax)) {
+          Object.assign(actionArgs, dayWindowInTimezone(version.timezone ?? "UTC"));
+        }
+        if (node.capability === "drive.search" && !String(actionArgs.query ?? "").trim()) {
+          if (typeof inputObj.query === "string" && inputObj.query.trim()) {
+            actionArgs.query = inputObj.query.trim().slice(0, 200);
+          } else if (Array.isArray(inputObj.events) && inputObj.events.length > 0) {
+            const first = inputObj.events[0] as { summary?: unknown } | undefined;
+            if (first?.summary && typeof first.summary === "string") {
+              actionArgs.query = first.summary.trim().slice(0, 200);
+            }
+          }
+        }
+        step.input = actionArgs;
         // Bounded retry for safe read-only steps on transient 429/503 responses.
         let result: unknown;
         let lastErr: unknown;
         for (let retry = 0; retry < 2; retry++) {
           if (Date.now() > deadline) throw new ProviderError(408, "Workflow runtime limit exceeded.");
           try {
-            result = await executeCapability(connections, ownerId, node.app, node.capability, { ...node.config });
+            result = await executeCapability(connections, ownerId, node.app, node.capability, actionArgs);
             lastErr = undefined;
             break;
           } catch (err) {

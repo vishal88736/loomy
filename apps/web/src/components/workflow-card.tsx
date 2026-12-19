@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import Image from "next/image";
 import { AlertTriangle, CheckCircle2, Clock, Link2, List, Network, Pause, Play, Plus, Save, Trash2, ZoomIn, ZoomOut } from "lucide-react";
 import type { AppId, Run, StepStatus, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
-import { validateWorkflowGraph } from "@loomy/contracts/workflow";
+import { validateWorkflowGraph, portsForNode } from "@loomy/contracts/workflow";
 import { type ApiClient, botPath, message, patch, post } from "@/lib/api";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -83,9 +83,23 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   function addEdge() {
     if (!selected || !connectTo || connectTo === selected.id) return;
     if (edges.some((e) => e.from === selected.id && e.to === connectTo)) return;
+    const target = nodes.find((n) => n.id === connectTo);
+    if (!target) return;
+    const outPorts = Object.entries(portsForNode(selected).outputs);
+    const inPorts = Object.entries(portsForNode(target).inputs);
+    const usedInputs = new Set(edges.filter((e) => e.to === target.id).map((e) => e.toInput));
+    const match = outPorts.flatMap(([outName, outType]) =>
+      inPorts
+        .filter(([inName, inType]) => !usedInputs.has(inName) && (outType === "any" || inType === "any" || outType === inType))
+        .map(([inName, inType]) => ({ fromOutput: outName, toInput: inName, dataType: outType === "any" ? inType : outType })),
+    )[0];
+    if (!match) {
+      setError(`No compatible free input port on "${target.label}" for "${selected.label}".`);
+      return;
+    }
     const candidate: WorkflowEdge[] = [
       ...edges,
-      { id: `e-${Date.now()}`, from: selected.id, fromOutput: "output", to: connectTo, toInput: "input" },
+      { id: `e-${Date.now()}`, from: selected.id, fromOutput: match.fromOutput, to: connectTo, toInput: match.toInput, dataType: match.dataType },
     ];
     const check = validateWorkflowGraph({ nodes, edges: candidate, cron: snap.version.cron, timezone: snap.version.timezone });
     if (!check.ok) {

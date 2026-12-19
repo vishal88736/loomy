@@ -86,7 +86,8 @@ Use this evidence format for each item.
 
 ### F07 · Validate and execute typed edges · D1, D2, D4, D6
 
-- [ ] Resolve named outputs into validated downstream inputs.
+- [x] Resolve named outputs into validated downstream inputs.
+  > 2026-12-19T16:08Z · fixture + unit · `typecheck`, `@loomy/web typecheck`, `vitest run src/workflows.test.ts` (11/11) · Before: `validateWorkflowGraph` accepted any nonempty port name, `executeWorkflowRun` copied the full upstream object without resolving named ports or timezone windows, and `planWorkflowFromChat` defaulted Notion replacement to `"demo-page-1"` and unquoted Drive queries to `"meeting notes"`. After: `packages/contracts/src/workflow.ts` defines `portsForNode` and rejects missing `app`, unknown ports, incompatible types, and ambiguous duplicate `to:toInput` edges; `apps/api/src/workflows.ts` extracts named output ports (`extractPortValue`), resolves `dayWindowInTimezone` for `calendar.list`, executes Calendar-dependent Drive searches dynamically from upstream events, stops inventing `"demo-page-1"` or `"meeting notes"`, and `workflow-card.tsx` picks compatible ports from `portsForNode` when adding edges. · `packages/contracts/src/workflow.ts`, `packages/contracts/src/index.ts`, `apps/api/src/workflows.ts`, `apps/api/src/workflows.test.ts`, `apps/web/src/components/workflow-card.tsx` · Full browser/E2E D6 Notion check runs in F08/F10.
 
 **Reproduce.** Change an edge to a nonexistent output. Validation accepts nonempty port names, the executor copies the entire source result and actions use static config.
 

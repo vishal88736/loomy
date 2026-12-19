@@ -25,13 +25,66 @@ export type WorkflowNode = {
   position?: { x: number; y: number };
 };
 
+export type WorkflowDataType = "schedule" | "events" | "files" | "items" | "text" | "approval" | "any";
+export type PortMap = Readonly<Record<string, WorkflowDataType>>;
+export type NodePorts = { inputs: PortMap; outputs: PortMap };
+
+/** Canonical input/output port schema for a node kind or capability. */
+export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): NodePorts {
+  if (node.kind === "trigger") {
+    return { inputs: {}, outputs: { tick: "schedule" } };
+  }
+  if (node.kind === "summarize") {
+    return {
+      inputs: { meetings: "events", events: "events", files: "files", items: "items", text: "text", input: "any" },
+      outputs: { text: "text", summary: "text" },
+    };
+  }
+  if (node.kind === "approval") {
+    return {
+      inputs: { trigger: "schedule", preview: "text", text: "text", input: "any" },
+      outputs: { approved: "approval" },
+    };
+  }
+  const cap = node.capability ? CAPABILITY_BY_ID.get(node.capability) : undefined;
+  if (cap?.requiresApproval) {
+    return {
+      inputs: { approved: "approval", content: "approval", gate: "approval" },
+      outputs: { result: "any", ok: "text" },
+    };
+  }
+  switch (node.capability) {
+    case "calendar.list":
+      return { inputs: { trigger: "schedule" }, outputs: { events: "events", result: "any" } };
+    case "drive.search":
+      return { inputs: { trigger: "schedule", events: "events", query: "text", context: "any" }, outputs: { files: "files", result: "any" } };
+    case "docs.read":
+      return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { text: "text", result: "any" } };
+    case "sheets.read":
+    case "slides.read":
+    case "forms.read":
+    case "forms.summarize":
+      return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { items: "items", text: "text", result: "any" } };
+    default:
+      return { inputs: { trigger: "schedule", query: "text", input: "any" }, outputs: { items: "items", result: "any" } };
+  }
+}
+
+function typesCompatible(outType: WorkflowDataType, inType: WorkflowDataType, edgeType?: WorkflowDataType): boolean {
+  if (edgeType && edgeType !== "any") {
+    if (outType !== "any" && outType !== edgeType) return false;
+    if (inType !== "any" && inType !== edgeType) return false;
+  }
+  return outType === "any" || inType === "any" || outType === inType;
+}
+
 export type WorkflowEdge = {
   id: string;
   from: string;
   fromOutput: string;
   to: string;
   toInput: string;
-  dataType?: "schedule" | "events" | "files" | "items" | "text" | "approval" | "any";
+  dataType?: WorkflowDataType;
 };
 
 export type WorkflowVersion = {
@@ -124,11 +177,16 @@ export function validateWorkflowGraph(
         errors.push(`Action node ${node.id} has an unknown capability.`);
       } else {
         const cap = CAPABILITY_BY_ID.get(node.capability)!;
-        if (node.app && node.app !== cap.app) {
+        if (!node.app) {
+          errors.push(`Action node ${node.id} is missing an app identity.`);
+        } else if (node.app !== cap.app) {
           errors.push(`Node ${node.id} capability ${node.capability} does not match app ${node.app}.`);
         }
         // Check explicit parameters before activating scheduled/live runs.
-        if (node.capability === "drive.search" && !String(node.config.query ?? "").trim()) {
+        const hasDynamicDriveInput = node.capability === "drive.search" && edges.some(
+          (edge) => edge.to === node.id && (edge.toInput === "events" || edge.toInput === "query"),
+        );
+        if (node.capability === "drive.search" && !hasDynamicDriveInput && !String(node.config.query ?? "").trim()) {
           missingInputs.push(`Drive search query for "${node.label}"`);
         }
         if (node.capability === "slack.message.post" && !String(node.config.channel ?? "").trim()) {
@@ -136,6 +194,12 @@ export function validateWorkflowGraph(
         }
         if (node.capability === "notion.blocks.append" && !String(node.config.pageId ?? "").trim()) {
           missingInputs.push(`Notion page ID for "${node.label}"`);
+        }
+        if (node.capability === "github.issue.create" && !String(node.config.repo ?? "").trim()) {
+          missingInputs.push(`GitHub repo (owner/repo) for "${node.label}"`);
+        }
+        if (node.capability === "chat.message.create" && !String(node.config.spaceName ?? "").trim()) {
+          missingInputs.push(`Google Chat space ID for "${node.label}"`);
         }
       }
     }
@@ -145,6 +209,7 @@ export function validateWorkflowGraph(
   if (triggers.length !== 1) errors.push(`Workflow must have exactly one trigger node (found ${triggers.length}).`);
 
   const edgeIds = new Set<string>();
+  const targetPorts = new Set<string>();
   const adjacency = new Map<string, string[]>();
   const incoming = new Map<string, WorkflowEdge[]>();
   const inDegree = new Map<string, number>();
@@ -157,7 +222,9 @@ export function validateWorkflowGraph(
   for (const edge of edges) {
     if (!edge.id || edgeIds.has(edge.id)) errors.push(`Duplicate or missing edge id: ${edge.id}`);
     edgeIds.add(edge.id);
-    if (!nodeById.has(edge.from) || !nodeById.has(edge.to)) {
+    const fromNode = nodeById.get(edge.from);
+    const toNode = nodeById.get(edge.to);
+    if (!fromNode || !toNode) {
       errors.push(`Edge ${edge.id} references a missing node.`);
       continue;
     }
@@ -167,6 +234,21 @@ export function validateWorkflowGraph(
     }
     if (!edge.fromOutput?.trim() || !edge.toInput?.trim()) {
       errors.push(`Edge ${edge.id} must name both output and input ports.`);
+    } else {
+      const targetKey = `${edge.to}:${edge.toInput}`;
+      if (targetPorts.has(targetKey)) {
+        errors.push(`Ambiguous mapping: multiple edges target "${edge.to}.${edge.toInput}".`);
+      }
+      targetPorts.add(targetKey);
+      const outType = portsForNode(fromNode).outputs[edge.fromOutput];
+      const inType = portsForNode(toNode).inputs[edge.toInput];
+      if (!outType) {
+        errors.push(`Unknown output port "${edge.fromOutput}" on node "${fromNode.id}".`);
+      } else if (!inType) {
+        errors.push(`Unknown input port "${edge.toInput}" on node "${toNode.id}".`);
+      } else if (!typesCompatible(outType, inType, edge.dataType)) {
+        errors.push(`Incompatible edge type from ${fromNode.id}.${edge.fromOutput} (${outType}) to ${toNode.id}.${edge.toInput} (${inType}).`);
+      }
     }
     adjacency.get(edge.from)!.push(edge.to);
     incoming.get(edge.to)!.push(edge);
