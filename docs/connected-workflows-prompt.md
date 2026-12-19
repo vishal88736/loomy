@@ -1,17 +1,19 @@
-# Continue Loomy release verification
+# Continue Loomy live acceptance
 
-Paste the block below into a coding agent at the repository root.
+Paste this prompt into a coding agent at the repository root.
 
 ```text
-Continue Loomy on fix/connected-workflows-repairs. Determine which release criteria have evidence for the candidate revision. Fix reproducible local defects and leave a redacted decision in docs/connected-workflows-fixes.md.
+Assess F11/R2 on fix/connected-workflows-repairs. Use the existing operation checklist in docs/connected-workflows-fixes.md. Preserve completed work and keep release blocked until live acceptance is evidenced.
 
-1. Read AGENTS.md, PLAN.md and the current checklist at the top of docs/connected-workflows-fixes.md. Inspect git status --short --branch, git log -12 --oneline and git diff. Preserve existing changes. Treat the older repair entries as history. Reopen completed work only with fresh evidence.
+1. Read AGENTS.md, PLAN.md and the current checklist. Inspect git status --short --branch, git log -12 --oneline and git diff. Identify the requested target and candidate SHA. Compare the candidate with the last verified code. Preserve unrelated changes. Treat earlier repair reports as history.
 
-2. Check F08 with the pinned build and Playwright F08 and D3/D6 tests. Confirm a historical save cannot overwrite a newer graph, unsaved edits disable Run and a stale run cannot authorize a write. Check the saved synthetic Notion result against its approved input. Record what the fixture actually proves. For any failure use Matt Pocock’s diagnosing-bugs and tdd skills. Reproduce one behavior through a public interface, demonstrate the failing regression, make the smallest correction, rerun it and refactor only while green. Commit each verified change separately.
+2. Check authorization before external work. This prompt grants no permission to push, merge, deploy, change cloud resources, spend money, send messages or write to external accounts. Verify scoped staging access, configuration names against .env.example and dedicated test accounts without displaying secrets. Leave interactive production OAuth to the user. If prerequisites are missing, mark affected rows blocked and continue independent checks. If no new local work remains, return the specific missing prerequisites.
 
-3. For F11/R2 read B1, C5, C6, D6 and R2 in docs/production-handoff.md and docs/google-service-coverage.md. Build a checklist by operation with the required account, evidence and blocker. Check configuration names against .env.example without printing values. Keep work local unless the user explicitly authorizes the specific external action. Do not push, merge, deploy, change cloud resources, run paid tests or write to external accounts on the strength of this prompt. Leave interactive production OAuth to the user.
+3. For authorized rows follow B1, C5, C6, D6 and R2 in docs/production-handoff.md and the limitations in docs/google-service-coverage.md. Verify the actual deployed SHA, tool and model modes and rollback readiness. Check fresh and existing bot chat, reconnect, connector outages, two-owner isolation and OAuth expiry and revocation. Exercise each of the 15 integrations with dedicated accounts, including Workspace for Meet and Chat. Record Picker selection, cancellation and expiry.
 
-4. Only within granted scope, verify the staging SHA and runtime mode, fresh and existing bot chat, reconnect, two-owner isolation, OAuth expiry and revocation. Exercise all 15 integrations with dedicated accounts, including Workspace for Meet and Chat. Verify Photos selection, cancellation and expiry. For D6 follow the chat example through the Notion edit, approve once and compare the destination artifact with the approved content. Verify denial causes zero writes. Record cleanup and rollback evidence. Mark unavailable checks blocked and continue independent checks.
+4. For authorized D6 writes, use a dedicated Notion page. Capture its initial state. Run the weekday brief from chat on desktop and mobile, edit the schedule and destination, reload and check the version. Verify denial causes no change. Compare the approved content against a fresh read from Notion. Verify one append per approval and record authorized cleanup. A local fixture account, workflow journal or receipt cannot establish delivery.
 
-5. Apply the code-review skill to new changes against AGENTS.md and the acceptance criteria. Run the ledger’s verification commands on the final code revision. Report branch, HEAD, changes, exact results by revision, skipped checks, blockers and release decision. Distinguish local fixtures, mocks and live evidence. Keep release blocked until the required live checks pass. If no local defect remains and access is missing, return the precise prerequisites without repeating completed repairs.
+5. For new defects use Matt Pocock’s diagnosing-bugs and tdd skills. Reproduce one failure at a time through a public interface, write a failing regression, fix it and rerun. Apply the code-review skill to new changes. Commit verified changes separately and run the ledger’s verification commands on the final code revision. For workflow changes include Playwright F08 and D3/D6 plus runtime F01 and F08. Keep paid checks separately gated.
+
+6. Update the same ledger with redacted evidence by operation, UTC time, revision, test totals, skipped checks, cleanup, blockers and release decision. Distinguish local fixtures, mocks and live verification.
 ```
