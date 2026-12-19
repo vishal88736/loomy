@@ -13,8 +13,8 @@ import { hasAllowance, usageMeter, usageSnapshot, limitMessage, noPlanMessage, s
 import { classifyTurnError, runPiTurn, recoverUsage } from "./pi.js";
 import { configuredConnections, configuredGmailConnections, executeCapability, invokeAdapter, ProviderError } from "@loomy/providers";
 import { resolveOwnerConnection, stageBoundWrite } from "./tools.js";
-import { createWorkflow, decideWorkflowGate, draftAndEmitWorkflow, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, missingAppsForNodes, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
-import type { AppId, CapabilityId, WorkflowStatus, WorkflowVersion } from "@loomy/contracts";
+import { createWorkflow, decideWorkflowGate, draftAndEmitWorkflow, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, missingAppsForNodes, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
+import type { AppId, CapabilityId, WorkflowDraftBody, WorkflowDraftInput, WorkflowStatus } from "@loomy/contracts";
 
 const configuredEngine = (): "fixture" | "sarvam" | "bedrock" =>
   process.env.LOOMY_MODEL_PROVIDER === "bedrock" ? "bedrock"
@@ -195,6 +195,42 @@ export const owner = actor({
       if (target && !replyTo) return null;
       const run = enqueue(c.state, botId, prompt, imageIds, replyTo);
       c.log.info({msg:"Run admitted",runId:run.id,status:"queued"});
+      // Allow a workflow edit sent in chat to supersede a waiting workflow approval without reordering unrelated queued turns.
+      const waitingWf = !imageIds?.length && !replyTo && c.state.botEngines[botId] === "fixture"
+        ? c.state.workflowRuns?.find((item) => item.botId === botId && item.status === "waiting" &&
+            c.state.runs.some((other) => other.id === item.runId && other.status === "waiting"))
+        : undefined;
+      const waitingSnap = waitingWf ? getWorkflow(c.state, botId, waitingWf.workflowId) : undefined;
+      const waitingPlan = waitingSnap ? planWorkflowFromChat(prompt, waitingSnap) : undefined;
+      if (waitingWf && waitingSnap && waitingPlan?.kind === "update" && waitingPlan.workflowId === waitingWf.workflowId) {
+        setStatus(c.state, run, "running");
+        try {
+          if (waitingSnap.workflow.status === "active") {
+            const missing = await missingAppsForNodes(waitingPlan.draft.nodes, configuredConnections(), c.key[0]);
+            if (missing.length) {
+              throw new WorkflowConflictError(409, `Connect ${missing.join(", ")} before updating an active workflow to use them.`);
+            }
+          }
+          const saved = updateWorkflow(c.state, botId, waitingPlan.workflowId, waitingPlan.expectedVersion, waitingPlan.draft);
+          if (saved) {
+            const hydrated = await hydrateConnections(saved, configuredConnections(), c.key[0]);
+            await syncWorkflowSchedule(c, hydrated);
+            emit(c.state, run.id, { type: "workflow", workflow: hydrated });
+            emit(c.state, run.id, { type: "text", text: waitingPlan.reply });
+            setStatus(c.state, run, "completed");
+          } else {
+            emit(c.state, run.id, { type: "error", code: "provider_error", message: "Workflow not found." });
+            setStatus(c.state, run, "failed");
+          }
+        } catch (error) {
+          const message = error instanceof WorkflowConflictError ? error.message : "Could not update workflow.";
+          emit(c.state, run.id, { type: "error", code: "provider_error", message });
+          setStatus(c.state, run, "failed");
+        }
+        await c.saveState({ immediate: true });
+        if (c.state.runs.some((item) => item.status === "queued")) await c.schedule.after(10, "pump");
+        return run;
+      }
       await c.saveState({ immediate: true });
       await c.schedule.after(10, "pump");
       return run;
@@ -355,7 +391,7 @@ export const owner = actor({
       if (!snap) return null;
       return hydrateConnections(snap, configuredConnections(), c.key[0]);
     },
-    createWorkflow: async (c, botId: string, input: Omit<WorkflowVersion, "version" | "createdAt"> & { status?: "draft" | "active" }) => {
+    createWorkflow: async (c, botId: string, input: WorkflowDraftInput) => {
       try {
         if (!c.state.bots.some((bot) => bot.id === botId)) return null;
         if (input.status === "active") {
@@ -375,7 +411,7 @@ export const owner = actor({
         throw error;
       }
     },
-    updateWorkflow: async (c, botId: string, workflowId: string, expectedVersion: number, input: Omit<WorkflowVersion, "version" | "createdAt">) => {
+    updateWorkflow: async (c, botId: string, workflowId: string, expectedVersion: number, input: WorkflowDraftBody) => {
       try {
         const existing = getWorkflow(c.state, botId, workflowId);
         if (!existing) return null;

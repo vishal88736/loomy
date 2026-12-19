@@ -740,29 +740,38 @@ test("F01: chat edit invalidates pending approval across both chat and workflow 
   const approvalEv = (await alice.events(bot.id, wfRun1Host.id, 0))?.events.find((e) => e.type === "approval");
   if (approvalEv?.type !== "approval" || !snap1?.latestRun) throw new Error("Missing approval or workflow run");
 
-  // Queue a follow-up before editing, and let the pump observe the waiting run.
-  const queuedFollowUp = await parsed<Run>(await request(`${path}/runs`, "POST", { prompt: "Queued follow-up" }));
+  // Queue two unrelated follow-ups before the chat edit; their relative order must be preserved.
+  const queuedFollowUp1 = await parsed<Run>(await request(`${path}/runs`, "POST", { prompt: "Queued follow-up 1" }));
+  const queuedFollowUp2 = await parsed<Run>(await request(`${path}/runs`, "POST", { prompt: "Queued follow-up 2" }));
   await wait(150);
-  expect((await alice.events(bot.id, queuedFollowUp.id, 0))?.run.status).toBe("queued");
+  expect((await alice.events(bot.id, queuedFollowUp1.id, 0))?.run.status).toBe("queued");
+  expect((await alice.events(bot.id, queuedFollowUp2.id, 0))?.run.status).toBe("queued");
 
-  // Edit via PATCH (chat edit would wait behind the active waiting run on the same bot).
-  await parsed(await request(`${path}/workflows/${wfId}`, "PATCH", {
-    expectedVersion: 1,
-    name: snap1.version.name,
-    cron: snap1.version.cron,
-    timezone: snap1.version.timezone,
-    nodes: snap1.version.nodes.map((n) => n.id === "output" ? { ...n, config: { channel: "C01234BBB" } } : n),
-    edges: snap1.version.edges,
-  }));
+  // Genuine chat edit while v1 approval is pending must supersede v1 immediately without PATCH.
+  const chatEdit = await parsed<Run>(await request(`${path}/runs`, "POST", { prompt: "replace Slack with a Notion page demo-page-9" }));
+  await expect.poll(async () => (await alice.events(bot.id, chatEdit.id, 0))?.run.status, { timeout: 5000 }).toBe("completed");
+  const chatEv = await events(await request(`${path}/runs/${chatEdit.id}/events`));
+  expect(chatEv.at(-1)).toMatchObject({ type: "status", status: "completed" });
+  expect((await alice.getWorkflow(bot.id, wfId))?.workflow.currentVersion).toBe(2);
 
-  // Old approval is already durably stale and rejected on BOTH decision routes.
+  // Old v1 approval is already durably stale and rejected on BOTH decision routes.
   expect((await request(`${path}/runs/${wfRun1Host.id}/approvals/${approvalEv.approval.id}`, "POST", { approved: true })).status).toBe(404);
   expect((await request(`${path}/workflows/${wfId}/runs/${snap1.latestRun.id}/approvals/${approvalEv.approval.id}`, "POST", { approved: true })).status).toBe(404);
   expect((await alice.events(bot.id, wfRun1Host.id, 0))?.run.status).toBe("interrupted");
 
-  await expect.poll(async () => (await alice.events(bot.id, queuedFollowUp.id, 0))?.run.status, { timeout: 5000 }).toBe("completed");
-  // Bot queue is released so a chat follow-up edit succeeds immediately.
-  const chatEdit = await parsed<Run>(await request(`${path}/runs`, "POST", { prompt: "replace Slack with a Notion page demo-page-9" }));
-  const chatEv = await events(await request(`${path}/runs/${chatEdit.id}/events`));
-  expect(chatEv.at(-1)).toMatchObject({ type: "status", status: "completed" });
+  // Both unrelated queued messages proceed in their exact original FIFO order.
+  await expect.poll(async () => (await alice.events(bot.id, queuedFollowUp1.id, 0))?.run.status, { timeout: 5000 }).toBe("completed");
+  await expect.poll(async () => (await alice.events(bot.id, queuedFollowUp2.id, 0))?.run.status, { timeout: 5000 }).toBe("completed");
+  const ev1 = (await alice.events(bot.id, queuedFollowUp1.id, 0))?.events.find((e) => e.type === "status" && e.status === "completed");
+  const ev2 = (await alice.events(bot.id, queuedFollowUp2.id, 0))?.events.find((e) => e.type === "status" && e.status === "completed");
+  expect(ev1 && ev2 && ev1.id < ev2.id).toBe(true);
+
+  // Running and approving the freshly updated v2 workflow succeeds against Notion demo-page-9 once.
+  const wfRun2Host = await parsed<Run>(await request(`${path}/workflows/${wfId}/run`, "POST", { version: 2 }));
+  await expect.poll(async () => (await alice.events(bot.id, wfRun2Host.id, 0))?.run.status, { timeout: 5000 }).toBe("waiting");
+  const v2Approval = (await alice.events(bot.id, wfRun2Host.id, 0))?.events.find((e) => e.type === "approval");
+  if (v2Approval?.type !== "approval") throw new Error("Missing v2 approval");
+  expect(v2Approval.approval.preview).toContain("demo-page-9");
+  expect((await request(`${path}/runs/${wfRun2Host.id}/approvals/${v2Approval.approval.id}`, "POST", { approved: true })).status).toBe(200);
+  await expect.poll(async () => (await alice.events(bot.id, wfRun2Host.id, 0))?.run.status, { timeout: 5000 }).toBe("completed");
 });
