@@ -4,9 +4,10 @@ import { FIXTURE_INBOX_APP, REAL_APPS, isAppId } from "@loomy/contracts/apps";
 import { visualRecordingEvents } from "./agentcore-recording.js";
 import { createAgentCoreBrowser } from "./agentcore-browser.js";
 import { BrowserService } from "./browser.js";
-import { configuredGmailConnections, ConnectionService } from "./connections.js";
+import { configuredGmailConnections, ConnectionService, hashPayload } from "./connections.js";
+import { ComposioClient, TOOLKIT_ALLOWLIST } from "./composio.js";
 import { FixtureStore, ProviderError } from "./store.js";
-export { BrowserService, configuredGmailConnections, ConnectionService, FixtureStore, ProviderError };
+export { BrowserService, ComposioClient, configuredGmailConnections, ConnectionService, FixtureStore, hashPayload, ProviderError, TOOLKIT_ALLOWLIST };
 export type { Connection, DraftApproval } from "@loomy/contracts";
 
 function json(payload: unknown, status = 200) {
