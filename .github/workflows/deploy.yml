@@ -1,0 +1,50 @@
+name: Deploy Loomy
+on: workflow_call
+permissions: {}
+jobs:
+  deploy:
+    name: Deploy production
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'vishal88736/loomy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      id-token: write
+    environment:
+      name: production
+      url: https://loomy.example.com
+    steps:
+      - name: Assume the production deployment role
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-duration-seconds: 2700
+          role-session-name: loomy-${{ github.run_id }}
+          aws-region: ap-south-1
+      - name: Deploy the tested SHA and wait for public smoke checks
+        env:
+          STATUS_BUCKET: ${{ vars.LOOMY_STATUS_BUCKET }}
+          TARGET: ${{ vars.LOOMY_INSTANCE_ID }}
+          DOCUMENT: ${{ vars.LOOMY_DEPLOY_DOCUMENT }}
+        run: |
+          set -euo pipefail
+          run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          command=$(aws ssm send-command --document-name "$DOCUMENT" --instance-ids "$TARGET" \
+            --parameters "Commit=$GITHUB_SHA,Run=$run" --timeout-seconds 120 --query Command.CommandId --output text)
+          echo "SSM command $command for $GITHUB_SHA"
+          # Match both identifiers so a retry cannot reuse a prior success.
+          for attempt in {1..252}; do
+            sleep 10
+            result=$(aws s3api get-object --bucket "$STATUS_BUCKET" --key loomy/artifacts/deployment/status \
+              "$RUNNER_TEMP/status" --output json 2>&1) || {
+              # S3 returns 403 for a missing key when the caller cannot list the bucket.
+              if [[ "$result" == *AccessDenied* || "$result" == *NoSuchKey* ]]; then continue; fi
+              echo "Could not read deployment status" >&2
+              exit 1
+            }
+            case "$(cat "$RUNNER_TEMP/status")" in
+              "$run $GITHUB_SHA passed") echo "Production verified at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+              "$run $GITHUB_SHA failed") echo "Deployment failed. Inspect SSM command $command." >&2; exit 1 ;;
+            esac
+          done
+          echo "Timed out waiting for the deployment result" >&2
+          exit 1

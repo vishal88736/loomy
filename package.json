@@ -1,0 +1,26 @@
+{
+  "name": "loomy",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @loomy/api --filter @loomy/web dev",
+    "test": "pnpm run test:prototype && pnpm -r --if-present test && node --test deploy/validate-env.test.mjs",
+    "check-types": "tsc --noEmit",
+    "test:prototype": "tsx --test src/*.test.ts",
+    "typecheck": "pnpm run check-types && pnpm -r --if-present typecheck",
+    "build": "pnpm -r --if-present build",
+    "lint": "pnpm -r --if-present lint",
+    "test:integration": "pnpm -r --if-present test:integration",
+    "test:browser": "pnpm -r --if-present test:browser",
+    "dev:fixture": "LOOMY_PUBLIC_ORIGIN=http://localhost:3000 LOOMY_AUTH_MODE=fixture LOOMY_MODEL_PROVIDER=fixture LOOMY_BROWSER_PROVIDER=local LOOMY_TOOL_PROVIDER=fixture pnpm dev"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "tsx": "4.20.6",
+    "typescript": "5.9.3"
+  },
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": "24.x"
+  }
+}

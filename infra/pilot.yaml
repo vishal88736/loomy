@@ -1,0 +1,423 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Loomy private AgentCore recording resources and optional single-host EC2 pilot.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+Parameters:
+  DeployHost:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Leave false for the early Browser-only smoke gate.
+  BrowserName:
+    Type: String
+    Default: loomy_pilot
+    AllowedPattern: '[A-Za-z][A-Za-z0-9_]{0,47}'
+  ExpiryDate:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([0-9]{4}-[0-9]{2}-[0-9]{2})?$'
+    Description: Optional staging review date (YYYY-MM-DD). Leave blank for persistent deployments.
+  AppSecretArn:
+    Type: String
+    Default: arn:aws:secretsmanager:ap-south-1:000000000000:secret:UNCONFIGURED
+    AllowedPattern: 'arn:[a-z-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+'
+    Description: ARN of an existing Secrets Manager JSON secret (required only with DeployHost=true).
+  InstanceType:
+    Type: String
+    Default: t3.large
+    AllowedValues: [t3.large, t3.xlarge, t3.2xlarge]
+  HostPrivateIp:
+    Type: String
+    Default: 10.77.1.10
+    AllowedValues: [10.77.1.10, 10.77.1.11]
+    Description: Switch addresses to replace a stopped host while preserving the stack and buckets.
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  StateVolumeSizeGiB:
+    Type: Number
+    Default: 64
+    MinValue: 64
+  RestoreSnapshotId:
+    Type: String
+    Default: ''
+    Description: Optional EBS snapshot from an existing pilot (same region).
+Rules:
+  RequireHostSecret:
+    RuleCondition: !Equals [!Ref DeployHost, 'true']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AppSecretArn, 'arn:aws:secretsmanager:ap-south-1:000000000000:secret:UNCONFIGURED']]
+        AssertDescription: AppSecretArn is required when DeployHost is true.
+Conditions:
+  CreateHost: !Equals [!Ref DeployHost, 'true']
+  RestoreState: !Not [!Equals [!Ref RestoreSnapshotId, '']]
+  HasExpiry: !Not [!Equals [!Ref ExpiryDate, '']]
+Resources:
+  Artifacts:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      VersioningConfiguration: {Status: Enabled}
+      Tags:
+        - {Key: Application, Value: loomy}
+        - !If [HasExpiry, {Key: ExpiresOn, Value: !Ref ExpiryDate}, !Ref 'AWS::NoValue']
+  ArtifactsPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Artifacts
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt Artifacts.Arn, !Sub '${Artifacts.Arn}/*']
+            Condition:
+              Bool: {'aws:SecureTransport': 'false'}
+  RecordingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: bedrock-agentcore.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}
+              ArnLike:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:browser-custom/*'
+      Policies:
+        - PolicyName: RecordBrowserSessions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:ListBucket]
+                Resource: !GetAtt Artifacts.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+                Resource: !Sub '${Artifacts.Arn}/loomy/recordings/*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:DescribeLogStreams]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/browser/*'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/browser/*:log-stream:*'
+  Browser:
+    Type: AWS::BedrockAgentCore::BrowserCustom
+    Properties:
+      Name: !Ref BrowserName
+      Description: Loomy pilot Browser with private recording storage.
+      NetworkConfiguration: {NetworkMode: PUBLIC}
+      ExecutionRoleArn: !GetAtt RecordingRole.Arn
+      RecordingConfig:
+        Enabled: true
+        S3Location:
+          Bucket: !Ref Artifacts
+          Prefix: loomy/recordings/
+      Tags:
+        Application: loomy
+        ExpiresOn: !If [HasExpiry, !Ref ExpiryDate, !Ref 'AWS::NoValue']
+  BrowserAccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Attach only to a staging smoke role; host receives this policy automatically.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: BrowserSession
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:StartBrowserSession
+              - bedrock-agentcore:GetBrowserSession
+              - bedrock-agentcore:StopBrowserSession
+              - bedrock-agentcore:UpdateBrowserStream
+              - bedrock-agentcore:ConnectBrowserAutomationStream
+              - bedrock-agentcore:ConnectBrowserLiveViewStream
+              - bedrock-agentcore:SaveBrowserSessionProfile
+            Resource: !GetAtt Browser.BrowserArn
+          - Sid: BrowserProfiles
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:GetBrowserProfile
+              - bedrock-agentcore:DeleteBrowserProfile
+              - bedrock-agentcore:StartBrowserSession
+              - bedrock-agentcore:SaveBrowserSessionProfile
+            # AgentCore also authorizes profile access when a session loads or saves one.
+            Resource: !Sub 'arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:browser-profile/loomy_*'
+          - Sid: ProvisionProfiles
+            Effect: Allow
+            Action: [bedrock-agentcore:CreateBrowserProfile, bedrock-agentcore:ListBrowserProfiles]
+            Resource: '*'
+          - Sid: ReadRecordings
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub '${Artifacts.Arn}/loomy/recordings/*'
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt Artifacts.Arn
+            Condition:
+              StringLike: {'s3:prefix': ['loomy/recordings/*']}
+  RivetObjects:
+    Type: AWS::S3::Bucket
+    Condition: CreateHost
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      VersioningConfiguration: {Status: Enabled}
+      Tags:
+        - {Key: Application, Value: loomy}
+        - !If [HasExpiry, {Key: ExpiresOn, Value: !Ref ExpiryDate}, !Ref 'AWS::NoValue']
+  RivetObjectsPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateHost
+    Properties:
+      Bucket: !Ref RivetObjects
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt RivetObjects.Arn, !Sub '${RivetObjects.Arn}/*']
+            Condition:
+              Bool: {'aws:SecureTransport': 'false'}
+  Vpc:
+    Type: AWS::EC2::VPC
+    Condition: CreateHost
+    Properties:
+      CidrBlock: 10.77.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub '${AWS::StackName}-vpc'}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Condition: CreateHost
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Condition: CreateHost
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Condition: CreateHost
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.77.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: CreateHost
+    Properties:
+      VpcId: !Ref Vpc
+  InternetRoute:
+    Type: AWS::EC2::Route
+    Condition: CreateHost
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  SubnetRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateHost
+    Properties:
+      RouteTableId: !Ref RouteTable
+      SubnetId: !Ref Subnet
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateHost
+    Properties:
+      VpcId: !Ref Vpc
+      GroupDescription: Public Caddy HTTP and HTTPS only; administration through SSM.
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Condition: CreateHost
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      RetentionInDays: 30
+      Tags: [{Key: Application, Value: loomy}]
+  HostRole:
+    Type: AWS::IAM::Role
+    Condition: CreateHost
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+        - !Ref BrowserAccessPolicy
+      Policies:
+        - PolicyName: LoomyRuntime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecretArn
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: [!GetAtt RivetObjects.Arn, !GetAtt Artifacts.Arn]
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+                Resource:
+                  - !Sub '${RivetObjects.Arn}/rivet/*'
+                  - !Sub '${Artifacts.Arn}/loomy/artifacts/*'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt Logs.Arn
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: CreateHost
+    Properties:
+      Roles: [!Ref HostRole]
+  StateVolume:
+    Type: AWS::EC2::Volume
+    Condition: CreateHost
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      AvailabilityZone: !GetAtt Subnet.AvailabilityZone
+      Size: !Ref StateVolumeSizeGiB
+      VolumeType: gp3
+      Encrypted: true
+      SnapshotId: !If [RestoreState, !Ref RestoreSnapshotId, !Ref 'AWS::NoValue']
+      Tags:
+        - {Key: Name, Value: !Sub '${AWS::StackName}-state'}
+        - !If [HasExpiry, {Key: ExpiresOn, Value: !Ref ExpiryDate}, !Ref 'AWS::NoValue']
+  Instance:
+    Type: AWS::EC2::Instance
+    Condition: CreateHost
+    DependsOn: [InternetRoute, SubnetRouteTable]
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SubnetId: !Ref Subnet
+      PrivateIpAddress: !Ref HostPrivateIp
+      SecurityGroupIds: [!Ref SecurityGroup]
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+        # Only the app's trusted containers run on this host and need the role.
+        HttpPutResponseHopLimit: 2
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {Encrypted: true, VolumeSize: 40, VolumeType: gp3, DeleteOnTermination: true}
+      Tags:
+        - {Key: Name, Value: !Sub '${AWS::StackName}-host'}
+        - !If [HasExpiry, {Key: ExpiresOn, Value: !Ref ExpiryDate}, !Ref 'AWS::NoValue']
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          dnf install -y docker git jq
+          install -d /usr/local/lib/docker/cli-plugins
+          curl --fail --silent --show-error --location \
+            https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64 \
+            --output /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod 755 /usr/local/lib/docker/cli-plugins/docker-compose
+          systemctl enable --now amazon-ssm-agent
+
+          # The attachment resource completes after EC2 starts. Identify it by
+          # its volume ID instead of trusting unpredictable NVMe enumeration.
+          volume_id='${StateVolume}'
+          device="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$(printf %s "$volume_id" | tr -d -)"
+          for _ in $(seq 1 180); do
+            test -b "$device" && break
+            sleep 5
+          done
+          test -b "$device"
+          if ! blkid "$device" >/dev/null 2>&1; then
+            # Only fresh, signature-free storage may be formatted.
+            test -z "$(wipefs --noheadings --output TYPE "$device")"
+            mkfs.ext4 "$device"
+          fi
+          install -d /srv/loomy/state
+          uuid=$(blkid -s UUID -o value "$device")
+          echo "UUID=$uuid /srv/loomy/state ext4 defaults 0 2" >> /etc/fstab
+          mount /srv/loomy/state
+          install -d -m 0700 -o 1000 -g 1000 /srv/loomy/state/api
+          install -d -m 0700 /srv/loomy/state/rivet/logs /srv/loomy/state/rivet/cache /srv/loomy/state/caddy/data /srv/loomy/state/caddy/config
+          mkdir -p /etc/systemd/system/docker.service.d
+          printf '[Unit]\nRequiresMountsFor=/srv/loomy/state\n' > /etc/systemd/system/docker.service.d/loomy-state.conf
+          systemctl daemon-reload
+          systemctl enable --now docker
+      PropagateTagsToVolumeOnCreation: true
+  Attachment:
+    Type: AWS::EC2::VolumeAttachment
+    Condition: CreateHost
+    Properties:
+      InstanceId: !Ref Instance
+      VolumeId: !Ref StateVolume
+      Device: /dev/sdf
+  ElasticIp:
+    Type: AWS::EC2::EIP
+    Condition: CreateHost
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+  Association:
+    Type: AWS::EC2::EIPAssociation
+    Condition: CreateHost
+    Properties:
+      AllocationId: !GetAtt ElasticIp.AllocationId
+      InstanceId: !Ref Instance
+Outputs:
+  AgentCoreBrowserIdentifier:
+    Value: !GetAtt Browser.BrowserId
+  BrowserSmokePolicyArn:
+    Value: !Ref BrowserAccessPolicy
+  ArtifactsBucket:
+    Value: !Ref Artifacts
+  RivetBucket:
+    Condition: CreateHost
+    Value: !Ref RivetObjects
+  InstanceId:
+    Condition: CreateHost
+    Value: !Ref Instance
+  ElasticIp:
+    Condition: CreateHost
+    Value: !Ref ElasticIp
+  StateVolumeId:
+    Condition: CreateHost
+    Value: !Ref StateVolume
+  LogGroup:
+    Condition: CreateHost
+    Value: !Ref Logs
+  AppSecretArn:
+    Condition: CreateHost
+    Value: !Ref AppSecretArn

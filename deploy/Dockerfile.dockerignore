@@ -1,0 +1,14 @@
+.git
+.agents
+**/.rivet
+**/node_modules
+**/.next
+**/coverage
+**/playwright-report
+**/test-results
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+apps/web/public/nice-dcv-web-client-sdk
+apps/web/public/recording-player/vendor

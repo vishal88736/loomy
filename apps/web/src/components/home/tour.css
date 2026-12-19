@@ -1,0 +1,273 @@
+/* Hallmark · playful Doodle product tour · ink blue on paper.
+ * Embedded chat, a perforated cinema ticket and a notebook of prompts. */
+.tour {
+  width: min(100% - 2 * var(--gutter), 74rem);
+  margin-inline: auto;
+  padding: var(--space-section) 0 var(--space-xl);
+  scroll-margin-top: calc(1rem - var(--space-section));
+}
+.tour > h2, .tour > p { text-align: center; margin-inline: auto; }
+.tour > h2 + p { max-width: 60ch; text-wrap: balance; color: var(--color-body); }
+.tour-frame {
+  margin-top: var(--space-2xl);
+  background: var(--color-sky);
+  padding: 0 clamp(.875rem, 3.5vw, 3rem) clamp(.875rem, 3.5vw, 3rem);
+  border-radius: 2rem;
+}
+.tour-caption, .tour-bar, .tour-status, .tour-compose, .cinema-stub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+}
+.tour-caption { font-size: .9375rem; font-weight: 600; min-height: 4rem; }
+.tour button, .prompt-book button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  min-height: 44px;
+  white-space: normal;
+}
+.tour button:disabled { cursor: default; }
+.tour-caption > button:hover, .tour-status button:hover, .prompt-page button:hover { text-decoration: underline; text-underline-offset: .22em; }
+.tour-window {
+  display: flex;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  height: 38rem;
+  background: var(--color-sheet);
+  border: 1.75px solid var(--pencil);
+  border-radius: 1.5rem;
+  box-shadow: 0 5px 0 var(--pencil);
+  --paper: var(--color-sheet);
+  --ink: var(--color-pen);
+  --bubble: var(--color-page);
+  --tint: 16%;
+  --card: var(--paper);
+  --background: var(--paper);
+  --primary: var(--ink);
+  --primary-foreground: var(--paper);
+  --muted: var(--color-page);
+  --muted-foreground: var(--color-body);
+  --input: var(--color-rule);
+  --border: var(--color-rule);
+  --ring: var(--color-blue);
+  --portrait-ink: var(--pencil);
+  --composer-shadow: 0 3px 0 var(--pencil);
+}
+.tour-window button:focus-visible { outline-offset: -3px; }
+.tour-list, .tour-chat, .tour-details { display: flex; flex-direction: column; min-width: 0; padding: .75rem; }
+.tour-list { width: 24%; background: var(--color-page); gap: .25rem; }
+.tour-bar { min-height: 3.5rem; position: relative; }
+.tour-list .tour-apps {
+  display: flex;
+  gap: .5rem;
+  align-items: center;
+  align-self: center;
+  background: var(--paper);
+  border: 1px solid var(--color-rule);
+  border-radius: 2rem;
+  padding-inline: 1.25rem;
+  min-height: 44px;
+  font-size: .9rem;
+  font-weight: 600;
+}
+.tour-list .tour-apps:hover { background: var(--color-sky); }
+.tour-list .tour-bar { padding-inline: .75rem; }
+.tour-list > button {
+  width: 100%;
+  text-align: left;
+  padding: .5rem;
+  border-radius: 1rem;
+  font-size: .9375rem;
+}
+.tour-list > button > span { flex: 1; min-width: 0; }
+.tour-list > button span span {
+  display: block;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  color: var(--color-body);
+  font-size: .875rem;
+}
+.tour-list > button:hover { background: var(--color-shadow); }
+.tour-list > button[aria-pressed=true] { background: color-mix(in srgb, var(--pencil) 8%, var(--color-page)); }
+.tour-window .tour-mobile { display: none; }
+.dark[data-style="doodle"] .tour-list .landscape { filter: none; }
+.tour-chat { flex: 1; padding: .75rem clamp(.875rem, 1.8vw, 2rem) 1.25rem; }
+.tour-chat .tour-bar { justify-content: center; }
+.tour-chat .bot-title { padding-inline: .65rem .95rem; border-radius: var(--radius-pill); font-weight: 650; font-size: .94rem; }
+.tour-messages {
+  max-width: 40rem;
+  width: 100%;
+  margin: .875rem auto;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  gap: 1rem;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 3px;
+  overflow-wrap: anywhere;
+}
+.tour-messages > * { flex: none; }
+.tour-messages .chat-bubble { width: fit-content; max-width: 94%; font-size: .95rem; white-space: pre-line; }
+.tour-messages .is-user .chat-bubble { margin-left: auto; }
+.tour-messages [aria-label="Approval required"] h3 {
+  font: 650 1rem/1.4 var(--font-body);
+  letter-spacing: normal;
+  text-wrap: wrap;
+}
+.tour-messages [aria-label="Approval required"] h3 + p { font-size: .9rem; margin-block: .625rem; }
+.tour-messages [aria-label="Approval required"] pre { font-family: var(--font-body); }
+.tour-messages button[aria-pressed] { justify-content: flex-start; gap: .75rem; }
+.tour-messages fieldset button[type=button] { justify-content: flex-start; }
+.tour-messages button[type=submit] { min-width: 44px; }
+.tour-results { display: grid; gap: .875rem; }
+.tour-results label { display: flex; gap: .5rem; align-items: center; min-height: 2.75rem; cursor: pointer; }
+.tour-results label:has(:checked) { text-decoration: line-through; }
+.tour-status, .tour-compose { width: 100%; max-width: 40rem; margin-inline: auto; font-size: .875rem; }
+.tour-status span { color: var(--color-body); }
+.tour-status button { flex: none; font-weight: 600; color: var(--color-blue); }
+.tour-chat .tour-compose { border: 1px solid; justify-content: space-between; padding: .375rem .375rem .375rem 1rem; text-align: left; font-size: .94rem; }
+.tour-compose span { display: grid; place-items: center; background: var(--color-pen); color: var(--color-sheet); width: 2.25rem; height: 2.25rem; border-radius: 50%; flex: none; }
+.tour-compose:hover span { background: var(--color-blue); }
+.tour-details {
+  position: relative; width: 26%; padding: 2rem 1.125rem; font-size: .875rem;
+  border-left: 1px solid var(--color-rule); background: var(--color-sheet);
+}
+.tour-details > button:first-child, .tour-mobile { min-width: 44px; }
+.tour-details > button:first-child { position: absolute; right: .5rem; top: .5rem; }
+.tour-details > strong { text-align: center; font-size: 1.125rem; }
+.tour-details > h4 { margin: 2rem 0 .5rem; font-weight: 650; font-size: 1rem; }
+.tour-details > p, .tour-schedule span { display: block; color: var(--color-body); }
+.tour-schedule { display: flex; align-items: center; gap: .5rem; border: 1px solid var(--color-rule); border-radius: 1rem; padding: 1rem .625rem; margin-top: 1rem; }
+.tour-schedule > svg { align-self: flex-start; margin-top: .125rem; flex: none; }
+.tour-schedule [role=switch] { min-height: 0; justify-content: flex-start; margin-left: auto; }
+.tour-schedule [role=switch]::before { content: ""; position: absolute; width: 44px; height: 44px; }
+.tour-window[data-panel=chat] .tour-details { display: none; }
+
+/* Match the app’s full-screen view within the bounds of the demo. */
+.tour-window:has(.tour-screen) > :not(.tour-screen) { visibility: hidden; }
+.tour-screen {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  background: var(--paper);
+}
+.tour-screen header { position: relative; padding: var(--space-sm) var(--space-2xl) var(--space-sm) var(--space-lg); }
+.tour-screen header button { position: absolute; top: .25rem; right: .25rem; width: 44px; }
+.tour-screen header h2 { font: 650 1.125rem/1.3 var(--font-body); letter-spacing: -.02em; }
+.tour-screen header h2 + p { margin: .25rem 0 0; font-size: .875rem; color: var(--color-body); max-width: none; }
+.tour-screen footer { display: flex; align-items: center; justify-content: center; gap: var(--space-sm); padding: var(--space-md); }
+.tour-screen footer span { font-size: .8125rem; color: var(--color-body); }
+.cinema {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  padding: var(--space-sm);
+  background: var(--color-pink);
+}
+.cinema-window {
+  width: min(100%, 30rem);
+  margin: auto;
+  background: var(--color-page);
+  text-align: center;
+  border: 2px solid;
+  border-radius: 1.35rem;
+  box-shadow: 3px 5px 0 var(--pencil);
+}
+.cinema-show { padding: 1.75rem .5rem 1.25rem; }
+.cinema-show strong { display: block; font: 550 clamp(1.375rem, 2.2vw, 2rem)/1.15 var(--font-display); letter-spacing: -.045em; }
+.cinema-show > span { font-size: .875rem; color: var(--color-body); }
+.cinema-show > svg { width: min(86%, 19rem); margin: 1.25rem auto .5rem; }
+.cinema-seats { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); max-width: 19rem; margin: auto; }
+.cinema-seats button span {
+  border: 1.5px solid;
+  border-radius: .55rem .55rem .25rem .25rem;
+  width: 2.05rem;
+  height: 1.9rem;
+  display: grid;
+  place-items: center;
+  font-size: .8rem;
+  font-weight: 620;
+  box-shadow: 0 3px 0 var(--pencil);
+}
+.cinema-seats button[aria-pressed=true] span { color: var(--color-sheet); background: var(--color-blue); border-color: var(--pencil); }
+.cinema-seats button[data-taken=true] span { box-shadow: none; background: var(--color-shadow); border-color: transparent; }
+.cinema-seats button:enabled:hover span { transform: translateY(-2px); }
+.cinema-stub { border-top: 2px dashed var(--color-rule); padding: var(--space-md); font-size: .875rem; }
+.cinema-stub strong { font-size: 1rem; }
+
+.prompt-book { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0,1.1fr); gap: clamp(2rem,6vw,6rem); }
+.prompt-book > div:first-child { position: sticky; top: 3rem; align-self: start; }
+.prompt-tabs { display: flex; flex-wrap: wrap; gap: .375rem; }
+.prompt-tabs button { border: 1px solid var(--color-rule); border-radius: 2rem; padding: .5rem 1rem; font-weight: 550; }
+.prompt-tabs [aria-pressed=true] { background: var(--color-pen); color: var(--color-page); }
+.prompt-tabs button:hover:not([aria-pressed=true]) { background: var(--color-sky); }
+.prompt-page > div { display: flex; align-items: center; gap: .75rem; font-size: 1.25rem; font-weight: 650; padding-bottom: 1rem; }
+.prompt-page article { border-top: 1px solid var(--color-rule); padding: 1.4rem 0 1rem; }
+.prompt-page article h3 { font: 660 1.25rem/1.25 var(--font-body); letter-spacing: -.025em; }
+.prompt-page article h3 + p { font-size: 1rem; line-height: 1.6; color: var(--color-body); margin: .75rem 0 .25rem; }
+.prompt-page button { color: var(--color-blue); font-size: .94rem; font-weight: 600; }
+
+@media (max-width: 72rem) {
+  .tour-details { position: absolute; inset: 0 0 0 auto; z-index: 2; width: 18rem; box-shadow: -5px 0 20px var(--color-shadow); }
+  .tour-window:not([data-panel=details]) .tour-details { display: none; }
+  .tour-list { width: 32%; }
+}
+@media (max-width: 52rem) {
+  .prompt-book { grid-template-columns: minmax(0,1fr); gap: 2rem; }
+  .tour-screen header { padding: var(--space-xs) var(--space-2xl) var(--space-xs) var(--space-md); }
+  .tour-screen header h2 { font-size: 1rem; }
+  .tour-screen header h2 + p { font-size: .8125rem; line-height: 1.3; }
+  .tour-screen footer { flex-wrap: wrap; padding: var(--space-xs); gap: .25rem var(--space-xs); }
+  .tour-screen footer span { width: 100%; text-align: center; }
+  .cinema { padding: var(--space-xs); }
+  .cinema-stub { padding: var(--space-xs) var(--space-sm); }
+  .cinema-show { padding: .75rem .25rem; }
+  .cinema-show > svg { margin-block: .5rem .25rem; }
+  .cinema-show strong { font-size: 1.2rem; }
+  .prompt-book > div:first-child { position: static; }
+  .tour { width: min(100% - 2rem, 34rem); }
+  .tour-frame { margin-top: 1.75rem; padding: 0 .75rem 1.125rem; border-radius: 1.5rem; }
+  .tour-caption { min-height: 3.25rem; padding-inline: .25rem; font-size: .8rem; }
+  .tour-window { height: auto; border-radius: 1rem; }
+  .tour-window .tour-mobile { display: inline-flex; }
+  .tour-list, .tour-window[data-panel=list] .tour-chat, .tour-window[data-panel=details] .tour-chat { display: none; }
+  .tour-window[data-panel=list] .tour-list, .tour-details { position: relative; width: 100%; display: flex; box-shadow: none; }
+  .tour-chat .tour-mobile { position: absolute; left: -.5rem; }
+  .tour-list, .tour-details, .tour-chat { height: 36rem; max-height: max(30rem, 80svh); overflow-y: auto; }
+  .tour-messages { margin: .5rem 0; gap: .75rem; }
+  .tour-messages .chat-bubble { font-size: .9rem; max-width: 100%; padding: .75rem; }
+  .tour-messages form { padding: .5rem; }
+  .tour-list > .landscape { width: min(100%, 15rem); align-self: center; }
+  .tour-list > button { padding-block: .375rem; }
+  .tour-status { font-size: .8125rem; }
+  .tour-chat { padding: .375rem .625rem .75rem; }
+  .tour-chat .bot-title { font-size: .875rem; gap: .3rem; padding-inline: .5rem; }
+}
+@media (max-width: 30rem) {
+  .tour { width: 100%; }
+  .tour > h2, .tour > p { padding-inline: var(--gutter); }
+  .tour-frame { border-radius: 0; }
+  .prompt-tabs button { font-size: .875rem; padding-inline: .75rem; }
+}
+@media (max-width: 23rem) {
+  .tour-chat .tour-bar { justify-content: flex-end; }
+  .tour-chat .bot-title { margin-right: 6%; }
+}
+@media (max-width: 52rem) and (max-height: 41rem) {
+  .cinema-show { padding-block: .5rem .25rem; }
+  .cinema-show > svg { margin-block: .25rem 0; max-width: 12rem; }
+  .cinema-stub { padding-block: .25rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cinema-seats button:enabled:hover span { transform: none; }
+}

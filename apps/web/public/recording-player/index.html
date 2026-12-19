@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; form-action 'none'; base-uri 'none'; frame-src about:">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Browser replay</title>
+  <link rel="stylesheet" href="/recording-player/vendor/replay.css">
+  <link rel="stylesheet" href="/recording-player/player.css">
+  <script defer src="/recording-player/vendor/replay.js"></script>
+  <script defer src="/recording-player/player.js"></script>
+</head>
+<body>
+  <div id="viewer" aria-label="Recorded browser screen"></div>
+  <div class="controls">
+    <button id="toggle" disabled>Play</button>
+    <input id="seek" type="range" min="0" max="1" value="0" aria-label="Replay position" disabled>
+    <output id="status" role="status">Loading recording…</output>
+  </div>
+</body>
+</html>

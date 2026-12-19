@@ -1,0 +1,55 @@
+[
+  {
+    "date": "2026-12-18",
+    "macrostructure": "Bento Grid",
+    "theme": "Hum",
+    "nav": "N1b",
+    "footer": "Ft5",
+    "enrichment": "E5 Custom Illustration Centerpiece",
+    "brief": "Loomy’s always-on assistant with illustrated tasks and an inline browser demo"
+  },
+  {
+    "date": "2026-12-18",
+    "macrostructure": "Manifesto",
+    "theme": "custom",
+    "theme_axes": "light / heavy sans / sunflower yellow",
+    "vibe": "Playful poster with a blinking cast",
+    "nav": "N5",
+    "footer": "Ft1",
+    "enrichment": "E6 Animated Loop",
+    "brief": "Roll Call lets visitors choose a Doodle bot and try its job"
+  },
+  {
+    "date": "2026-12-18",
+    "macrostructure": "Split Studio",
+    "theme": "custom",
+    "theme_axes": "mid / roman serif / cobalt blue",
+    "vibe": "Bright travel stationery in ink blue",
+    "nav": "N9",
+    "footer": "Ft6",
+    "enrichment": "E4 Floating example chat",
+    "brief": "Postcard follows one weekend trip from a chat request through browser handoff"
+  },
+  {
+    "date": "2026-12-18",
+    "macrostructure": "Narrative Workflow",
+    "theme": "custom",
+    "theme_axes": "light / roman serif / warm yellow",
+    "vibe": "A quiet morning in pencil",
+    "nav": "N1b",
+    "footer": "Ft5",
+    "enrichment": "E5 Custom Illustration Centerpiece",
+    "brief": "Meadow introduces Loomy through three moments in a day before sign-in"
+  },
+  {
+    "date": "2026-12-14",
+    "macrostructure": "Workbench",
+    "theme": "custom",
+    "theme_axes": "light / serif and humanist sans / ink blue",
+    "vibe": "Calm chat with playful illustrated details",
+    "nav": "N3",
+    "footer": "Ft2",
+    "enrichment": "Original landscapes and SVG bot portraits",
+    "brief": "Loomy chat with Halftone, Brush and Doodle styles"
+  }
+]

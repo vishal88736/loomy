@@ -1,0 +1,7 @@
+html, body { height: 100%; }
+body { display: grid; grid-template-rows: minmax(0, 1fr) auto; margin: 0; background: #14141a; color: #f4f4f8; font: 14px system-ui, sans-serif; }
+#viewer { position: relative; overflow: hidden; }
+.replayer-wrapper { position: absolute; left: 50%; top: 50%; transform-origin: center; }
+.controls { display: flex; align-items: center; gap: 12px; padding: 10px; }
+#seek { flex: 1; }
+#toggle { min-width: 60px; }

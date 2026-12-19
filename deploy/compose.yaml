@@ -1,0 +1,66 @@
+# Credential-free local stack; production must use the explicit override.
+name: loomy
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: api
+    environment:
+      LOOMY_PUBLIC_ORIGIN: "http://localhost:${LOOMY_HTTP_PORT:-3000}"
+      LOOMY_AUTH_MODE: fixture
+      LOOMY_MODEL_PROVIDER: fixture
+      LOOMY_BROWSER_PROVIDER: local
+      LOOMY_TOOL_PROVIDER: fixture
+      LOOMY_VAPID_PRIVATE_KEY: ${LOOMY_VAPID_PRIVATE_KEY:-}
+      LOOMY_API_PORT: "3001"
+      RIVETKIT_STORAGE_PATH: /var/lib/loomy/rivet
+      LOOMY_PROVIDER_DATA_DIR: /var/lib/loomy/providers
+    volumes:
+      - api-data:/var/lib/loomy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    stop_grace_period: 45s
+    restart: unless-stopped
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: web
+    environment:
+      LOOMY_PUBLIC_ORIGIN: "http://localhost:${LOOMY_HTTP_PORT:-3000}"
+      LOOMY_AUTH_MODE: fixture
+      LOOMY_API_ORIGIN: http://api:3001
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+  caddy:
+    image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    environment:
+      LOOMY_HOST: http://localhost
+      # Private Docker service names must never be sent to an outbound HTTP proxy.
+      NO_PROXY: api,web,localhost,127.0.0.1,::1
+      no_proxy: api,web,localhost,127.0.0.1,::1
+    ports:
+      - "127.0.0.1:${LOOMY_HTTP_PORT:-3000}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+volumes:
+  api-data:
+  caddy-data:
+  caddy-config:

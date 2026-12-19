@@ -1,0 +1,94 @@
+# Production-only overlay. The state directory must be a mounted EBS volume.
+services:
+  api:
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ${AWS_REGION:?Required}
+        awslogs-group: ${LOOMY_LOG_GROUP:?Required}
+        awslogs-stream: api
+    environment:
+      LOOMY_PUBLIC_ORIGIN: https://loomy.example.com
+      LOOMY_AUTH_MODE: oauth
+      LOOMY_PASSWORD_TEST_ACCOUNT: ${LOOMY_PASSWORD_TEST_ACCOUNT:-}
+      NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:?Required}
+      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY:?Required}
+      LOOMY_MODEL_PROVIDER: sarvam
+      LOOMY_WEEKLY_TOKEN_LIMIT: ${LOOMY_WEEKLY_TOKEN_LIMIT:-4000000}
+      SARVAM_API_KEY: ${SARVAM_API_KEY:?Required}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      LOOMY_BROWSER_PROVIDER: agentcore
+      AWS_REGION: ${AWS_REGION:?Required}
+      LOOMY_AGENTCORE_BROWSER_IDENTIFIER: ${LOOMY_AGENTCORE_BROWSER_IDENTIFIER:?Required}
+      LOOMY_ARTIFACTS_BUCKET: ${LOOMY_ARTIFACTS_BUCKET:?Required}
+      LOOMY_ARTIFACTS_PREFIX: loomy/artifacts/
+      LOOMY_TOOL_PROVIDER: composio
+      COMPOSIO_API_KEY: ${COMPOSIO_API_KEY:?Required}
+      RIVET_ENDPOINT: http://rivet:6420
+      RIVET_TOKEN: ${RIVET_TOKEN:?Required}
+    depends_on:
+      rivet:
+        condition: service_healthy
+    volumes:
+      - ${LOOMY_STATE_DIR:?Required}/api:/var/lib/loomy
+  web:
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ${AWS_REGION:?Required}
+        awslogs-group: ${LOOMY_LOG_GROUP:?Required}
+        awslogs-stream: web
+    environment:
+      LOOMY_PUBLIC_ORIGIN: https://loomy.example.com
+      LOOMY_AUTH_MODE: oauth
+      LOOMY_PASSWORD_TEST_ACCOUNT: ${LOOMY_PASSWORD_TEST_ACCOUNT:-}
+      NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:?Required}
+      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY:?Required}
+  caddy:
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ${AWS_REGION:?Required}
+        awslogs-group: ${LOOMY_LOG_GROUP:?Required}
+        awslogs-stream: caddy
+    environment:
+      LOOMY_HOST: loomy.example.com
+    ports: !override
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ${LOOMY_STATE_DIR:?Required}/caddy/data:/data
+      - ${LOOMY_STATE_DIR:?Required}/caddy/config:/config
+  rivet:
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ${AWS_REGION:?Required}
+        awslogs-group: ${LOOMY_LOG_GROUP:?Required}
+        awslogs-stream: rivet
+    image: rivetdev/engine:3.1.1@sha256:55cdfe9a92c0ee2f7d3ce5f388dab2ef8e0be1bab8e3f1adb7ba972f862e25d4
+    environment:
+      RIVET__AUTH__ADMIN_TOKEN: ${RIVET_TOKEN:?Required}
+      RIVET__OBJECT_STORAGE__PRIMARY__S3__BUCKET: ${RIVET_BUCKET:?Required}
+      RIVET__OBJECT_STORAGE__PRIMARY__S3__REGION: ${AWS_REGION:?Required}
+      RIVET__OBJECT_STORAGE__PRIMARY__S3__PREFIX: rivet
+      RIVET__STORAGE__LOG_DIRECTORY: /var/lib/rivet/logs
+      RIVET__STORAGE__AUTO_PROVISION_PARTITIONS: "1"
+      RIVET__STORAGE__BALANCING__ENABLED: "false"
+      RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES: "21474836480"
+      RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES: "4294967296"
+      RIVET__STORAGE__COLD_STORE__DISK_CACHE_DIRECTORY: /var/lib/rivet/cache
+      RIVET__TELEMETRY__ENABLED: "false"
+      RIVET__STORAGE__WRITE_TO_COLD_AFTER_MS: "5000"
+      RIVET__GUARD__HOST: 0.0.0.0
+      RIVET__GUARD__PORT: "6420"
+      AWS_REGION: ${AWS_REGION:?Required}
+    volumes:
+      - ${LOOMY_STATE_DIR:?Required}/rivet:/var/lib/rivet
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:6420/metadata"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    stop_grace_period: 60s
+    restart: unless-stopped

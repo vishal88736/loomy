@@ -1,0 +1,1100 @@
+/** Product assertions for the durable Loomy chat API. */
+import { expect, test, type CDPSession, type Locator, type Page } from "@playwright/test";
+import { avatarColors } from "@loomy/contracts/avatar";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+
+async function capture(target: Page | Locator, name: string) {
+  const directory = process.env.LOOMY_SCREENSHOT_DIR;
+  if (!directory) return;
+  await mkdir(directory, { recursive: true });
+  await target.screenshot({ path: join(directory, name), animations: "disabled" });
+}
+
+async function signIn(page: Page, user = "Alice") {
+  await page.goto("/sign-in");
+  await page.getByRole("button", { name: `Continue as ${user}` }).click();
+  await expect(page.getByRole("navigation", { name: "Bots" })).toBeVisible();
+}
+async function createBot(page: Page, name: string, color?: string) {
+  await expect(page.getByRole("button", { name: /^(New bot|Create a bot)$/i })).toHaveCount(1);
+  await page.getByRole("navigation", { name: "Bots" }).getByRole("button", { name: "New bot", exact: true }).click();
+  await page.getByLabel("Name", { exact: true }).fill(name);
+  if (color) await page.getByRole("radio", { name: color, exact: true }).click();
+  await page.getByRole("button", { name: "Create bot", exact: true }).click();
+  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/\/bots\//);
+}
+async function send(page: Page, prompt: string) {
+  await page.getByRole("textbox", { name: "Message" }).fill(prompt);
+  await page.getByRole("button", { name: "Send message" }).click();
+}
+
+async function editBot(page: Page, name: string) {
+  await page.getByRole("link", { name: new RegExp(name) }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Edit bot" }).click();
+}
+
+test("streams and reconnects without duplicates; persists by bot and account", async ({ page, browser, request }) => {
+  await signIn(page);
+  const name = "Reader";
+  await createBot(page, name);
+  const firstBotUrl = page.url();
+  let cut = false;
+  let resumed = false;
+  // Simulate a transport failure after the first complete event. The next
+  // request must carry that cursor and replay without repeating the prompt.
+  await page.route("**/api/loomy/bots/*/runs/*/events?cursor=*", async (route) => {
+    const cursor = route.request().headers()["last-event-id"];
+    if (cut) { if (Number(cursor) > 0) resumed = true; return route.continue(); }
+    cut = true;
+    const response = await route.fetch();
+    const body = await response.text();
+    const first = body.slice(0, body.indexOf("\n\n") + 2);
+    await route.fulfill({ status: 200, contentType: "text/event-stream", body: first });
+  });
+  await send(page, "Hello, Loomy!");
+  await expect(page.getByTestId("assistant-reply")).toHaveText("I received your message: Hello, Loomy!");
+  expect(resumed).toBe(true);
+  await capture(page, "streamed-chat.png");
+  await page.unroute("**/api/loomy/bots/*/runs/*/events?cursor=*");
+  await page.reload();
+  await expect(page.getByTestId("assistant-reply")).toHaveText("I received your message: Hello, Loomy!");
+  await createBot(page, "Writer");
+  await expect(page.getByRole("log").getByText("Hello, Loomy!", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("navigation").getByText("Hello, Loomy!", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: new RegExp(name) }).click();
+  await expect(page.getByTestId("assistant-reply")).toHaveText("I received your message: Hello, Loomy!");
+  const second = await browser.newContext({ baseURL: new URL(firstBotUrl).origin, reducedMotion: "reduce" });
+  const bob = await second.newPage();
+  await signIn(bob, "Bob");
+  await bob.goto(firstBotUrl);
+  await expect(bob.getByRole("heading", { name: "Bot not found" })).toBeVisible();
+  const unauthenticated = await request.get(`http://127.0.0.1:3001/api/loomy/bots`);
+  expect(unauthenticated.status()).toBe(401);
+  await second.close();
+});
+
+test("copy and reply apply to a single message and preserve the draft", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await signIn(page);
+  await createBot(page, "Notebook");
+  await send(page, "Keep the blue cover");
+  const log = page.getByRole("log");
+  const user = log.locator(".is-user").first();
+  const assistant = log.locator(".is-assistant").first();
+  const answer = "I received your message: Keep the blue cover";
+  await expect(assistant.getByTestId("assistant-reply")).toHaveText(answer);
+  await expect(assistant.locator(".message-actions")).toHaveCSS("opacity", "0");
+  await assistant.getByTestId("assistant-reply").hover();
+  await expect(assistant.locator(".message-actions")).toHaveCSS("opacity", "1");
+  await assistant.getByRole("button", { name:"More message options" }).click();
+  const menu = page.getByRole("menu");
+  await expect(menu.locator("time")).toContainText("Today");
+  await expect(menu.getByRole("menuitem")).toHaveCount(1);
+  await capture(page, "message-options.png");
+  await menu.getByRole("menuitem", {name:"Copy"}).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(answer);
+
+  const input = page.getByRole("textbox", {name:"Message"});
+  const preview = page.getByRole("region", {name:"Replying to"});
+  await input.fill("What about the back?");
+  await user.locator(".chat-bubble").hover();
+  await user.getByRole("button", {name:"Reply"}).click();
+  await expect(preview).toContainText("You");
+  await expect(input).toBeFocused();
+  await assistant.getByTestId("assistant-reply").hover();
+  await assistant.getByRole("button", {name:"Reply"}).click();
+  await expect(preview).toHaveCount(1);
+  await expect(preview).toContainText(answer);
+  await expect(preview).not.toContainText("You");
+  await expect(assistant.getByRole("status")).toHaveCount(0);
+  await capture(page, "reply-preview.png");
+  await page.getByRole("button", {name:"Cancel reply"}).click();
+  await expect(preview).toHaveCount(0);
+  await expect(input).toHaveValue("What about the back?");
+
+  await page.setViewportSize({width:390, height:750});
+  await assistant.getByTestId("assistant-reply").hover();
+  await assistant.getByRole("button", {name:"More message options"}).click();
+  await menu.getByRole("menuitem", {name:"Reply"}).click();
+  await expect(input).toBeFocused();
+  await input.press("Enter");
+  await expect(preview).toHaveCount(0);
+  await expect(log.locator(".is-user")).toHaveCount(2);
+  await page.reload();
+  const sent = log.locator(".is-user").last();
+  await expect(sent).toContainText(answer);
+  await expect(sent).toContainText("What about the back?");
+  await expect(log.locator("article > time")).toHaveCount(1);
+  await capture(page, "reply-mobile.png");
+});
+
+test("switching bots keeps navigation mounted across clicks and browser history", async ({ page }) => {
+  await signIn(page);
+  await createBot(page, "North");
+  const north = page.url();
+  await createBot(page, "South");
+  const south = page.url();
+  const nav = page.getByRole("navigation", { name: "Bots" });
+  const canvas = await nav.getByRole("link", { name: /North/ }).locator("canvas").elementHandle();
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/loomy/bots") requests.push(request.url());
+  });
+  await nav.getByRole("link", { name: /North/ }).click();
+  await expect(page).toHaveURL(north);
+  await expect(page.getByRole("heading", { name: "North", exact: true })).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(south);
+  await expect(page.getByRole("heading", { name: "South", exact: true })).toBeVisible();
+  await page.goForward();
+  await expect(nav.getByRole("link", { name: /North/ })).toHaveAttribute("aria-current", "page");
+  expect(await canvas.evaluate((element) => element.isConnected)).toBe(true);
+  expect(requests).toEqual([]);
+
+  // Editing another row must leave this bot's conversation and draft in place.
+  const draft = page.getByRole("textbox", { name: "Message" });
+  await draft.fill("For North");
+  await editBot(page, "South");
+  await expect(page.getByLabel("Name", { exact: true })).toHaveValue("South");
+  await page.getByLabel("Name", { exact: true }).fill("South pole");
+  await page.getByRole("button", { name: "Save settings" }).click();
+  const renamed = nav.getByRole("link", { name: "South pole" });
+  await expect(renamed).toBeVisible();
+  await expect(page).toHaveURL(north);
+  await expect(draft).toHaveValue("For North");
+  await renamed.press("Shift+F10");
+  await expect(page.getByLabel("Name", { exact: true })).toHaveValue("South pole");
+  await page.keyboard.press("Escape");
+});
+
+test("renders Markdown in assistant replies after streaming and reload", async ({ page }) => {
+  await signIn(page);
+  await createBot(page, "Markdown assistant");
+  await send(page, [
+    "Markdown sample",
+    "",
+    "## Checklist",
+    "",
+    "- **Read** the [guide](https://example.com/guide)",
+    "",
+    "| Item | Status |",
+    "| --- | --- |",
+    "| Draft | Ready |",
+    "",
+    "```js",
+    "const ready = true;",
+    "```",
+    "",
+    "![Remote image](https://example.com/image.png)",
+  ].join("\n"));
+
+  const reply = page.getByTestId("assistant-reply");
+  await expect(reply.getByRole("heading", { name: "Checklist" })).toBeVisible();
+  await expect(reply.getByRole("listitem").locator('[data-streamdown="strong"]')).toHaveText("Read");
+  await expect(reply.getByRole("button", { name: "guide", exact: true })).toBeVisible();
+  await expect(reply.getByRole("cell", { name: "Ready" })).toBeVisible();
+  await expect(reply.locator("pre")).toContainText("const ready = true;");
+  await expect(page.getByTestId("turn-activity")).toHaveCount(0);
+  await expect(reply.locator("img")).toHaveCount(0);
+  await page.reload();
+  await expect(reply.getByRole("heading", { name: "Checklist" })).toBeVisible();
+  await expect(reply.getByRole("cell", { name: "Ready" })).toBeVisible();
+  await capture(reply, "markdown-chat.png");
+});
+
+test("schedule panel, approvals and browser artifacts", async ({ page, request }) => {
+  await signIn(page);
+  const name = "Morning assistant";
+  await createBot(page, name);
+  await send(page, "Send me a morning brief every day at 9 AM India time.");
+  await page.getByRole("button", { name: `Schedules for ${name}` }).click();
+  const panel = page.getByRole("complementary", { name: "Schedules" });
+  await expect(panel.getByText("Send me a morning brief", { exact: true })).toBeVisible();
+  await panel.getByRole("switch", { name: "Disable Send me a morning brief" }).click();
+  await expect(panel.getByRole("switch", { name: "Enable Send me a morning brief" })).not.toBeChecked();
+  await panel.getByRole("switch", { name: "Enable Send me a morning brief" }).click();
+  await expect(panel.getByRole("switch", { name: "Disable Send me a morning brief" })).toBeChecked();
+  await expect(panel.getByText(/09:00 AM, every day/i)).toBeVisible();
+  await expect(panel.getByText("0 9 * * *",{exact:false})).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"See bot’s screen"})).toBeVisible();
+  await capture(page, "schedule-panel.png");
+  await panel.getByRole("button", { name: "Close schedules" }).click();
+  await send(page, "/approve Write a demo draft");
+  const approval = page.getByRole("region", { name: "Approval required" });
+  await approval.getByRole("button", { name: "Deny" }).click();
+  await expect(page.getByText("Action denied; nothing was executed.")).toBeVisible();
+  await send(page,"Open the browser");
+  await expect(page.getByTestId("assistant-reply").last()).toHaveText("I received your message: Open the browser");
+  await expect(page.getByRole("button",{name:"Open browser"})).toHaveCount(0);
+  await page.getByRole("button",{name:`Schedules for ${name}`}).click();
+  await panel.getByRole("button",{name:"See bot’s screen"}).click();
+  const screen = page.getByRole("dialog");
+  await expect(screen).toBeVisible();
+  await screen.getByRole("button",{name:"Open browser"}).click();
+  const opened = screen.getByRole("region",{name:"Browser session"});
+  await expect(opened.getByRole("img", { name: "Browser live view" })).toBeVisible();
+  await expect(screen.getByRole("combobox")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await panel.getByRole("button", { name: "Close schedules" }).click();
+  await send(page, "A text-only follow-up");
+  await expect(page.getByTestId("assistant-reply").last()).toContainText("A text-only follow-up");
+  await page.getByRole("button", { name: `Schedules for ${name}` }).click();
+  await panel.getByRole("button", { name: "See bot’s screen" }).click();
+  await expect(opened.getByRole("img", { name: "Browser live view" })).toBeVisible();
+  const control = opened.getByRole("button", { name: "Take control" });
+  const dialogBox = await screen.boundingBox();
+  const controlBox = await control.boundingBox();
+  expect(dialogBox?.width).toBeGreaterThanOrEqual((page.viewportSize()?.width ?? 0)-2);
+  expect(controlBox!.y + controlBox!.height).toBeGreaterThan(dialogBox!.y + dialogBox!.height - 85);
+  await capture(page,"browser-screen.png");
+  await control.click();
+  await expect(opened.getByText("You have control")).toBeVisible();
+  await opened.getByRole("button", { name: "Sign in to demo account" }).click();
+  await opened.getByRole("button", { name: "Hand back" }).click();
+  const screenshot = page.waitForResponse((response) => response.url().endsWith("/screenshot") && response.request().method() === "POST");
+  await opened.getByRole("button", { name: "Screenshot" }).click();
+  const artifact = await (await screenshot).json() as { id: string };
+  await expect(opened.getByRole("img", { name: "Browser screenshot" })).toBeVisible();
+  await opened.getByRole("button", { name: "Close browser" }).click();
+  await opened.getByRole("button", { name: "Open replay" }).click();
+  await expect(opened.getByRole("img", { name: "Browser replay frame" })).toBeVisible();
+  await capture(page, "browser-replay.png");
+  const denied = await request.get(`http://127.0.0.1:3001/api/loomy/artifacts/${artifact.id}`, { headers: { Authorization: "Bearer fixture-bob" } });
+  expect(denied.status()).toBe(404);
+  await page.reload();
+  await page.getByRole("button",{name:`Schedules for ${name}`}).click();
+  await page.getByRole("button",{name:"See bot’s screen"}).click();
+  await expect(page.getByRole("dialog").getByRole("img", { name: "Browser screenshot" })).toBeVisible();
+});
+
+test("fixture inbox connection persists, and sign-out protects the conversation route", async ({ page }) => {
+  await signIn(page);
+  await createBot(page, "Inbox assistant");
+  const address = page.url();
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "Connect apps" });
+  await panel.getByRole("button", { name: "Connect demo inbox" }).click();
+  await expect(panel.getByText("Demo inbox · connected", {exact:true})).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await expect(panel.getByText("Demo inbox · connected", {exact:true})).toBeVisible();
+  await panel.getByRole("button", { name: "Read inbox" }).click();
+  await expect(panel.getByText("Welcome to the demo inbox")).toBeVisible();
+  await panel.getByRole("button", { name: "Close connections" }).click();
+  await page.getByRole("button", { name: "Profile" }).click();
+  await page.getByRole("menuitem", { name: "Sign out" }).click();
+  await expect(page.getByRole("link", { name: "Get started" }).first()).toBeVisible();
+  await page.goto(address);
+  await expect(page.getByRole("button", { name: "Continue as Alice" })).toBeVisible();
+});
+
+test("reload and bot switches show the complete history at the bottom on the first frame", async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 650 });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await signIn(page);
+  const names = ["Notes archive", "Travel archive"];
+  for (const name of names) {
+    await createBot(page, name);
+    await send(page, Array.from({ length: 28 }, (_, i) => `Line ${i + 1}`).join("\n"));
+    await expect(page.getByTestId("assistant-reply")).toHaveCount(1);
+    await expect(page.getByTestId("turn-activity")).toHaveCount(0);
+    await send(page, `Latest in ${name}`);
+    await expect(page.getByTestId("assistant-reply")).toHaveCount(2);
+    await expect(page.getByTestId("turn-activity")).toHaveCount(0);
+  }
+
+  // Capture the first visible frame of each transcript, before late replies can move it.
+  await page.addInitScript(() => {
+    function measureHistory() {
+      const log = document.querySelector<HTMLElement>('[role="log"] > div');
+      if (log && !log.dataset.openingGap && log.querySelector("article") && log.checkVisibility({ visibilityProperty: true })) {
+        log.dataset.openingGap = String(log.scrollHeight - log.clientHeight - log.scrollTop);
+        log.dataset.openingHeight = String(log.scrollHeight);
+        log.dataset.openingReplies = String(log.querySelectorAll('[data-testid="assistant-reply"]').length);
+      }
+      requestAnimationFrame(measureHistory);
+    }
+    requestAnimationFrame(measureHistory);
+  });
+  async function checkOpening(name: string) {
+    const chat = page.getByRole("region", { name: `Chat with ${name}` });
+    const scroller = chat.getByRole("log").locator(":scope > div").first();
+    await expect(chat.getByTestId("assistant-reply").last()).toHaveText(`I received your message: Latest in ${name}`);
+    await expect(scroller).toHaveAttribute("data-opening-gap", /^[01]$/);
+    await expect(scroller).toHaveAttribute("data-opening-replies", "2");
+    expect(await scroller.evaluate(el => el.scrollHeight - Number(el.dataset.openingHeight))).toBe(0);
+  }
+  await page.reload();
+  await checkOpening(names[1]);
+  for (const name of names) {
+    await page.getByRole("link", { name: new RegExp(name) }).click();
+    await checkOpening(name);
+  }
+});
+
+test("older pages keep the visible message steady and cached bot switches work before refresh", async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 650 });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await signIn(page);
+  await createBot(page, "Other notebook");
+  await createBot(page, "Paged notebook");
+  const botId = new URL(page.url()).pathname.split("/").at(-1)!;
+  const history = Array.from({ length: 45 }, (_, i) => ({
+    id: String(i), botId, prompt: `Note ${i}`, status: "completed", createdAt: new Date(i).toISOString(),
+    events: [{ id: i + 1, runId: String(i), type: "text", text: `Reply ${i}. ${"A line of text. ".repeat(i % 7)}` }],
+  }));
+  const older: string[] = [];
+  let releaseOlder!: () => void;
+  const waitOlder = new Promise<void>(resolve => { releaseOlder = resolve; });
+  let releaseRefresh!: () => void;
+  const waitRefresh = new Promise<void>(resolve => { releaseRefresh = resolve; });
+  let holdRefresh = false;
+  let openings = 0;
+  await page.route(`**/bots/${botId}/history*`, async route => {
+    const query = new URL(route.request().url()).searchParams;
+    if (query.has("after")) {
+      if (holdRefresh) await waitRefresh;
+      return route.fulfill({ json: { runs: history.slice(Number(query.get("after")) + 1) } });
+    }
+    const before = query.get("before");
+    if (before) {
+      older.push(before);
+      await waitOlder;
+    } else openings++;
+    const end = Number(before ?? history.length);
+    const runs = history.slice(Math.max(0, end - 20), end);
+    return route.fulfill({ json: { runs, before: end > 20 ? runs[0].id : undefined, previousCreatedAt: history[end - 21]?.createdAt } });
+  });
+  await page.reload();
+  const log = page.getByRole("log");
+  const scroller = log.locator(":scope > div").first();
+  const rows = log.getByRole("article");
+  await expect(rows).toHaveCount(20);
+  await expect(rows.first()).toHaveId("run-25");
+  await expect(rows.last()).toHaveId("run-44");
+  await scroller.evaluate(el => { el.scrollTop = 330; });
+  await expect.poll(() => older).toEqual(["25"]);
+  // Keep reading while the request is pending. Sample every frame including the prepend.
+  await scroller.evaluate(el => { el.scrollTop = 130; });
+  const anchor = log.locator("#run-26");
+  const top = await anchor.evaluate(el => {
+    const start = el.getBoundingClientRect().top;
+    let frames = 0;
+    function sample() {
+      if (!el.isConnected) return;
+      if (Math.abs(el.getBoundingClientRect().top - start) > 1) el.setAttribute("data-jumped", "true");
+      if (document.getElementById("run-5") && ++frames === 4) el.setAttribute("data-sampled", "true");
+      else requestAnimationFrame(sample);
+    }
+    requestAnimationFrame(sample);
+    return start;
+  });
+  releaseOlder();
+  await expect(rows).toHaveCount(40);
+  await expect(anchor).toHaveAttribute("data-sampled", "true");
+  await expect(anchor).not.toHaveAttribute("data-jumped", "true");
+
+  await page.getByRole("link", { name: /Other notebook/ }).click();
+  await expect(page.getByRole("heading", { name: "Say hello to Other notebook" })).toBeVisible();
+  holdRefresh = true;
+  await page.getByRole("link", { name: /Paged notebook/ }).click();
+  await expect(rows).toHaveCount(40);
+  expect(Math.abs(await anchor.evaluate(el => el.getBoundingClientRect().top) - top)).toBeLessThanOrEqual(1);
+  expect(openings).toBe(1);
+  history.push({ ...history[44], id: "45", prompt: "Scheduled note", events: [
+    { id: 46, runId: "45", type: "text", text: "New while away" },
+  ] });
+  releaseRefresh();
+  await expect(rows.last()).toContainText("New while away");
+  expect(Math.abs(await anchor.evaluate(el => el.getBoundingClientRect().top) - top)).toBeLessThanOrEqual(1);
+
+  await page.setViewportSize({ width: 390, height: 740 });
+  await scroller.evaluate(el => { el.scrollTop = 100; });
+  await expect(rows).toHaveCount(46);
+  await expect(rows.first()).toHaveId("run-0");
+  await scroller.evaluate(el => { el.scrollTop = 0; });
+  await expect(rows.first()).toBeInViewport();
+  expect(older).toEqual(["25", "5"]);
+  await page.reload();
+  await expect(rows).toHaveCount(20);
+  expect(openings).toBe(2);
+});
+
+test("long chat bubbles stay separated and the hidden transcript scrollbar still scrolls", async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 650 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await signIn(page);
+  await createBot(page, "Transcript assistant", "Blue");
+  const lines = Array.from({ length: 18 }, (_, index) => `Message line ${index + 1}`);
+  const prompt = [...lines, "LongUnbrokenText".repeat(15)].join("\n");
+  await send(page, prompt);
+
+  const transcript = page.getByRole("log");
+  const firstRun = transcript.locator("article").first();
+  const reply = firstRun.getByTestId("assistant-reply");
+  const user = firstRun.locator(".is-user > div");
+  await expect(reply).toBeVisible();
+  await expect(transcript.getByTestId("turn-activity")).toHaveCount(0);
+  await expect(transcript.locator("article [data-shape]")).toHaveCount(0);
+  await expect(page.locator("html")).toHaveClass(/\bdark\b/);
+  await expect(user).toHaveCSS("--chat-avatar-color", "#1f7cf2");
+  const blueTint = await user.evaluate((bubble) => getComputedStyle(bubble).backgroundColor);
+  const replyColor = await reply.evaluate((bubble) => getComputedStyle(bubble).backgroundColor);
+
+  const scroller = transcript.locator(":scope > div").first();
+  await expect(scroller).toHaveCSS("scrollbar-width", "none");
+  const distanceFromBottom = () => scroller.evaluate((element) => element.scrollHeight - element.clientHeight - element.scrollTop);
+  await expect.poll(distanceFromBottom).toBeLessThan(2);
+  await expect(user).toHaveCSS("font-size", "15px");
+  await expect(reply).toHaveCSS("font-size", "15px");
+  await transcript.hover();
+  await page.mouse.wheel(0, -400);
+  const latest = page.getByRole("button", { name: "Scroll to latest message" });
+  await expect(latest).toBeVisible();
+  await expect.poll(distanceFromBottom).toBeGreaterThan(50);
+  await latest.click();
+  await expect.poll(distanceFromBottom).toBeLessThan(2);
+  await expect(latest).toHaveCount(0);
+
+  await send(page, "Could you summarize that in a sentence?");
+  const followUp = transcript.locator(".is-user > div").last();
+  await expect(transcript.getByTestId("assistant-reply")).toHaveCount(2);
+  await expect(transcript.getByTestId("turn-activity")).toHaveCount(0);
+
+  async function checkBubbleLayout(widthFraction: number) {
+    // Read all positions in one frame while the transcript may still be scrolling.
+    const { row, right, left, next } = await firstRun.evaluate((article) => ({
+      row: article.getBoundingClientRect().toJSON(),
+      right: article.querySelector(".is-user > div")!.getBoundingClientRect().toJSON(),
+      left: article.querySelector('[data-testid="assistant-reply"]')!.getBoundingClientRect().toJSON(),
+      next: article.nextElementSibling!.querySelector(".is-user > div")!.getBoundingClientRect().toJSON(),
+    }));
+    const widthLimit = row.width * widthFraction;
+    expect(right.width).toBeCloseTo(widthLimit, 0);
+    expect(left.width).toBeCloseTo(widthLimit, 0);
+    expect(right.x).toBeGreaterThan(left.x + 20);
+    expect(left.x).toBeCloseTo(row.x, 0);
+    expect(right.x + right.width).toBeCloseTo(row.x + row.width, 0);
+    expect(left.y - (right.y + right.height)).toBeGreaterThanOrEqual(16);
+    expect(next.y - (left.y + left.height)).toBeGreaterThanOrEqual(16);
+    expect(await scroller.evaluate((element) => element.scrollWidth)).toBe(await scroller.evaluate((element) => element.clientWidth));
+  }
+
+  await checkBubbleLayout(0.82);
+  await editBot(page, "Transcript assistant");
+  const settings = page.getByRole("dialog");
+  await settings.getByRole("radio", { name: "Orange", exact: true }).click();
+  await settings.getByRole("button", { name: "Save settings" }).click();
+  await expect(user).toHaveCSS("--chat-avatar-color", "#ff6a1a");
+  await expect(user).not.toHaveCSS("background-color", blueTint);
+  await expect(user).not.toHaveCSS("background-color", "rgb(255, 106, 26)");
+  const orangeTint = await user.evaluate((bubble) => getComputedStyle(bubble).backgroundColor);
+  await expect(followUp).toHaveCSS("background-color", orangeTint);
+  await expect(reply).toHaveCSS("background-color", replyColor);
+  await page.setViewportSize({ width: 1420, height: 760 });
+  await expect(firstRun).toHaveCSS("width", "864px");
+  await checkBubbleLayout(0.82);
+  await capture(page, "chat-bubbles-wide.png");
+  const title = page.getByRole("button", { name: "Schedules for Transcript assistant" });
+  async function checkFloatingTitle() {
+    const box = (await title.boundingBox())!;
+    const log = (await transcript.boundingBox())!;
+    expect(box.x + box.width / 2).toBeCloseTo(log.x + log.width / 2, 0);
+    expect(box.y).toBeGreaterThanOrEqual(log.y);
+    expect(box.y + box.height).toBeLessThan(log.y + 80);
+  }
+  await expect(page.getByRole("button", { name: "Bot settings" })).toHaveCount(0);
+  await checkFloatingTitle();
+  await title.click();
+  await expect(page.getByRole("complementary", { name: "Schedules" }).getByText("No schedules")).toBeVisible();
+  await checkFloatingTitle();
+  await scroller.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+
+  async function checkPaletteContrast() {
+    const contrasts = await user.evaluate((bubble, colors) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const context = canvas.getContext("2d", { willReadFrequently: true })!;
+      const weights = [0.2126, 0.7152, 0.0722];
+      function luminance(color: string) {
+        context.clearRect(0, 0, 1, 1);
+        context.fillStyle = color;
+        context.fillRect(0, 0, 1, 1);
+        const rgb = context.getImageData(0, 0, 1, 1).data.slice(0, 3);
+        return Array.from(rgb, (value) => value / 255).reduce((total, channel, index) =>
+          total + weights[index] * (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4), 0);
+      }
+
+      // Exercise the rendered theme styles for each avatar color without changing the saved bot.
+      const style = (bubble as HTMLElement).style;
+      try {
+        return colors.map(({ name, value }) => {
+          style.setProperty("--chat-avatar-color", value);
+          const { backgroundColor, color } = getComputedStyle(bubble);
+          const background = luminance(backgroundColor);
+          const foreground = luminance(color);
+          const ratio = (Math.max(background, foreground) + 0.05) / (Math.min(background, foreground) + 0.05);
+          return { name, ratio };
+        });
+      } finally {
+        style.removeProperty("--chat-avatar-color");
+      }
+    }, avatarColors);
+    for (const { name, ratio } of contrasts) expect(ratio, name).toBeGreaterThanOrEqual(4.5);
+  }
+
+  await checkPaletteContrast();
+  await capture(page, "chat-bubbles.png");
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(page.locator("html")).not.toHaveClass(/\bdark\b/);
+  await expect(user).not.toHaveCSS("background-color", orangeTint);
+  await checkPaletteContrast();
+  await capture(page, "chat-bubbles-light.png");
+  await page.getByRole("button", { name: "Close schedules" }).click();
+  await page.setViewportSize({ width: 360, height: 720 });
+  await checkBubbleLayout(0.9);
+  await capture(page, "chat-bubbles-mobile.png");
+});
+
+test("only the hovered avatar reacts across sign-in, bot list, chat and schedules", async ({ page }) => {
+  // Disable idle bobbing and blinking so only a targeted gaze changes the bitmap.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto("/sign-in");
+  const signInAvatars = page.locator("main [data-shape]");
+  await expect(page.locator(".loomy-mark")).toHaveCSS("background-image", /loomy\.svg/);
+  await expect(signInAvatars).toHaveCount(2);
+  await expect(signInAvatars.first()).toHaveAttribute("data-shape", "cat");
+  await expect(signInAvatars.last()).toHaveAttribute("data-shape", "barbell");
+  await expect(signInAvatars.last().locator("canvas")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+
+  async function checkMovement(avatar: Locator, neighbors: Locator[] = []) {
+    await avatar.scrollIntoViewIfNeeded();
+    const frame = (item: Locator) => item.locator("canvas").evaluate((canvas: HTMLCanvasElement) => canvas.toDataURL());
+    const others = () => Promise.all(neighbors.map(frame));
+    const box = (await avatar.boundingBox())!;
+    const y = box.y + box.height / 2;
+    const idle = await frame(avatar);
+    const before = await others();
+    await page.mouse.move(box.x + 2, y);
+    await expect.poll(() => frame(avatar)).not.toBe(idle);
+    const left = await frame(avatar);
+    await page.mouse.move(box.x + box.width - 2, y);
+    await expect.poll(() => frame(avatar)).not.toBe(left);
+    await expect(avatar.locator(":scope > div")).toHaveCSS("transform", "none");
+    expect(await others()).toEqual(before);
+    await page.mouse.move(1, 1);
+    await expect.poll(() => frame(avatar)).toBe(idle);
+    expect(await others()).toEqual(before);
+  }
+
+  await checkMovement(signInAvatars.first(), [signInAvatars.last()]);
+  await page.setViewportSize({ width: 1100, height: 700 });
+  await capture(page, "sign-in-avatars.png");
+  await signIn(page);
+  await createBot(page, "Neighbor");
+  const name = "Pointer assistant";
+  await createBot(page, name, "Blue");
+  const listAvatar = page.getByRole("navigation", { name: "Bots" }).getByRole("link", { name: new RegExp(name) }).locator("[data-shape]");
+  await expect(listAvatar).toHaveCSS("width", "48px");
+  const neighbor = page.getByRole("link", { name: /Neighbor/ }).locator("[data-shape]");
+  const header = page.getByRole("button", { name: `Schedules for ${name}` });
+  await header.click();
+  const panelAvatar = page.getByRole("complementary", { name: "Schedules" }).locator("[data-shape]");
+  await expect(panelAvatar).toHaveCSS("width", "88px");
+  const center = page.getByRole("log").locator("[data-shape]");
+  await checkMovement(listAvatar, [neighbor, center, panelAvatar]);
+  await checkMovement(panelAvatar, [neighbor, center, listAvatar]);
+  await checkMovement(center, [neighbor, listAvatar, panelAvatar]);
+  await expect(header.locator("[data-shape] > div")).toHaveCSS("transform", "none");
+  await capture(page, "sidebar-avatar.png");
+
+  // With normal motion the face should turn horizontally and vertically inside its fixed box.
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const box = (await panelAvatar.boundingBox())!;
+  const eyes = () => panelAvatar.locator("canvas").evaluate((canvas: HTMLCanvasElement) => {
+    const { width, height } = canvas;
+    const { data } = canvas.getContext("2d")!.getImageData(0, 0, width, height);
+    let x = 0, y = 0, count = 0;
+    // The default bot has dark eyes on a blue body.
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 200 || data[i + 2] > 60) continue;
+      x += (i / 4) % width;
+      y += Math.floor(i / 4 / width);
+      count++;
+    }
+    return { x: x / count + canvas.offsetLeft, y: y / count + canvas.offsetTop };
+  });
+  await page.mouse.move(box.x + 3, box.y + 3);
+  await page.waitForTimeout(900); // Let the turn settle before sampling the first pose.
+  const upperLeft = await eyes();
+  await page.mouse.move(box.x + box.width - 3, box.y + box.height - 3);
+  await expect.poll(async () => (await eyes()).x - upperLeft.x).toBeGreaterThan(5);
+  await expect.poll(async () => (await eyes()).y - upperLeft.y).toBeGreaterThan(3);
+  await expect(panelAvatar.locator(":scope > div")).toHaveCSS("transform", "none");
+});
+
+test("animated avatar materials, persistence, pointer gaze and run states", async ({ page }) => {
+  test.setTimeout(240_000); // Software WebGL can be slower than a user’s GPU.
+  await signIn(page);
+  const name = "Research assistant";
+  const nav = page.getByRole("navigation", { name: "Bots" });
+  await nav.getByRole("button", {name:"New bot",exact:true}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Name", {exact:true}).fill(name);
+  await dialog.getByLabel("Instructions", {exact:false}).fill("Summarize information clearly and cite sources.");
+  await dialog.getByRole("radio", {name:"Pink",exact:true}).click();
+  await dialog.getByRole("radio", {name:"Cat",exact:true}).click();
+  const preview = dialog.getByTestId("avatar-preview");
+  const frame = () => preview.locator("canvas, svg").first().evaluate((element) => element instanceof HTMLCanvasElement ? element.toDataURL() : element.outerHTML);
+  // Reduced motion removes idle bobbing, making the change from pointer gaze observable.
+  async function checkPointer() {
+    const box = (await preview.locator("[data-shape]").boundingBox())!;
+    await page.mouse.move(box.x + 2, box.y + box.height / 2);
+    await page.waitForTimeout(120); // Allow the material to paint the first gaze.
+    const firstFrame = await frame();
+    await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2);
+    await expect.poll(frame).not.toBe(firstFrame);
+  }
+  await checkPointer();
+  await dialog.getByRole("radio", {name:"Fluffy",exact:true}).click();
+  await expect(dialog.getByRole("radio", {name:"Fluffy",exact:true})).toBeChecked();
+  await expect(preview.locator('[data-shape="cat"][data-material="fluffy"] canvas')).toBeVisible();
+  await checkPointer();
+  await capture(page,"avatar-create.png");
+  await dialog.getByRole("button",{name:"Create bot",exact:true}).click();
+  await expect(page.getByRole("heading",{name,exact:true})).toBeVisible();
+  await expect(nav.getByRole("link",{name:new RegExp(name)}).locator('[data-shape="cat"][data-material="fluffy"]')).toBeVisible();
+  await createBot(page,"Daily planner");
+  await nav.getByRole("link",{name:new RegExp(name)}).click();
+  await expect(page.getByRole("heading",{name,exact:true})).toBeVisible();
+  await capture(page,"avatar-picker.png");
+  await editBot(page, name);
+  await expect(dialog.getByRole("radio",{name:"Cat",exact:true})).toBeChecked();
+  await expect(dialog.getByRole("radio",{name:"Pink",exact:true})).toBeChecked();
+  await expect(dialog.getByRole("radio",{name:"Fluffy",exact:true})).toBeChecked();
+  await dialog.getByRole("radio",{name:"Teal",exact:true}).click();
+  await dialog.getByRole("radio",{name:"Rocket",exact:true}).click();
+  await dialog.getByRole("radio",{name:"Glass",exact:true}).click();
+  await expect(preview.locator('[data-shape="rocket"][data-material="glass"] canvas')).toBeVisible();
+  await checkPointer();
+  await capture(page,"avatar-editor.png");
+  await dialog.getByRole("button",{name:"Save settings",exact:true}).click();
+  await page.reload();
+  await expect(nav.getByRole("link",{name:new RegExp(name)}).locator('[data-shape="rocket"][data-color="#14b3a5"][data-material="glass"]')).toBeVisible();
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await send(page,"Hello, Loomy!");
+  const thinking = page.locator('[data-testid="turn-activity"][data-activity-state="thinking"] [data-shape="rocket"][data-material="glass"]').locator("canvas, svg").first();
+  await expect(thinking).toBeVisible();
+  await expect(page.getByTestId("turn-activity")).toContainText(/Thinking|Getting ready/);
+  await capture(page,"avatar-thinking.png");
+  const working = page.locator('[data-shape="rocket"][data-state="working"][data-material="glass"]').locator("canvas, svg").first();
+  await expect(working).toBeVisible();
+  await expect(page.getByTestId("assistant-reply")).toHaveText("I received your message: Hello, Loomy!");
+  await expect(page.getByTestId("turn-activity")).toHaveCount(0);
+  await send(page,"/approve Review the demo draft");
+  const approval=page.getByRole("region",{name:"Approval required"});
+  await expect(approval).toBeVisible();
+  await expect(page.locator('[data-shape="rocket"][data-state="waiting"]')).toBeVisible();
+  const activity = page.getByTestId("turn-activity");
+  const initialLook = await activity.getAttribute("data-look");
+  await expect.poll(() => activity.getAttribute("data-look")).not.toBe(initialLook);
+  await approval.getByRole("button",{name:"Deny"}).click();
+  await expect(page.locator('[data-shape="rocket"][data-state="waiting"]')).toHaveCount(0);
+});
+
+test("desktop search shares the header with New bot and clears on Escape", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await signIn(page);
+  await createBot(page, "Desktop assistant");
+  const nav = page.getByRole("navigation", { name: "Bots" });
+  const toggle = nav.getByRole("button", { name: "Search bots" });
+  const add = nav.getByRole("button", { name: "New bot" });
+  const search = nav.getByRole("searchbox");
+  await expect(search).toBeHidden();
+  const box = (await toggle.boundingBox())!;
+  expect(box.y).toBeLessThan(30);
+  expect(await add.boundingBox()).toMatchObject({ y: box.y, width: box.width, height: box.height });
+  await capture(nav, "desktop-bots.png");
+  await toggle.click();
+  await expect(search).toBeFocused();
+  await search.fill("missing-bot");
+  await expect(nav.getByText("No matching bots")).toBeVisible();
+  await search.press("Escape");
+  await expect(toggle).toBeFocused();
+  await expect(search).toBeHidden();
+  await expect(nav.getByRole("link", { name: /Desktop assistant/ }).and(nav.locator('[aria-current="page"]'))).toBeVisible();
+});
+
+test.describe("mobile navigation", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  async function swipe(client: CDPSession, x: number, y: number, dx: number, dy: number) {
+    await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    for (let i = 1; i <= 5; i++) {
+      await client.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + dx * i / 5, y: y + dy * i / 5 }] });
+    }
+    await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+  test("swiping a message inward replies without opening the sidebar or schedules", async ({page}) => {
+    await signIn(page);
+    await createBot(page, "Gesture assistant");
+    await send(page, "Choose a notebook");
+    const assistant = page.getByTestId("assistant-reply");
+    await expect(assistant).toHaveText("I received your message: Choose a notebook");
+    const client = await page.context().newCDPSession(page);
+    const draft = page.getByRole("textbox", {name:"Message"});
+    const preview = page.getByRole("region", {name:"Replying to"});
+    await draft.fill("Unsent draft");
+    await draft.blur();
+    const box = (await assistant.boundingBox())!;
+    const x = box.x + 70, y = box.y + box.height / 2;
+    await swipe(client, x, y, 30, 0);
+    await swipe(client, x, y, 10, 100);
+    await expect(preview).toHaveCount(0);
+    await swipe(client, x, y, 110, 4);
+    await expect(preview).toContainText("Gesture assistant");
+    await expect(page.getByRole("navigation", { name:"Bots" })).toBeHidden();
+    await expect(draft).toBeFocused();
+    await expect(draft).toHaveValue("Unsent draft");
+    await capture(page, "swipe-reply.png");
+
+    const user = (await page.locator(".is-user .chat-bubble").boundingBox())!;
+    await swipe(client, user.x + user.width / 2, user.y + user.height / 2, -110, 0);
+    await expect(preview).toContainText("You");
+    await expect(preview).not.toContainText("Gesture assistant");
+    await expect(page.getByRole("complementary", {name:"Schedules"})).toBeHidden();
+    await page.getByRole("button", {name:"Cancel reply"}).tap();
+    await expect(draft).toHaveValue("Unsent draft");
+  });
+
+  test("swipe between chat and bot search, then dismiss apps", async ({ page }) => {
+    const client = await page.context().newCDPSession(page);
+    await signIn(page);
+    await createBot(page, "Pocket assistant");
+    const chatUrl = page.url();
+    const nav = page.getByRole("navigation", { name: "Bots" });
+    const draft = page.getByRole("textbox", { name: "Message" });
+    await draft.fill("Unsent draft");
+    await page.evaluate(() => {
+      navigator.vibrate = (pattern) => {
+        if (pattern !== 0) document.body.dataset.vibrated = "true";
+        return true;
+      };
+    });
+    await swipe(client, 70, 300, 5, 140);
+    await expect(nav).toBeHidden();
+    const details = page.getByRole("complementary", { name: "Schedules" });
+    await swipe(client, 310, 300, -190, 0);
+    await expect(details).toBeVisible();
+    expect(await details.boundingBox()).toEqual({ x: 0, y: 0, width: 390, height: 844 });
+    await expect(draft).toBeHidden();
+    await swipe(client, 40, 300, 200, 5);
+    await expect(details).toBeHidden();
+    await expect(nav).toBeHidden();
+    await expect(draft).toHaveValue("Unsent draft");
+    await page.getByRole("button", { name: "Schedules for Pocket assistant" }).tap();
+    await details.getByRole("button", { name: "Close schedules" }).tap();
+    await expect(draft).toHaveValue("Unsent draft");
+    await swipe(client, 40, 300, 200, 5);
+    await expect(nav).toBeVisible();
+    await expect(page.locator("body")).toHaveAttribute("data-vibrated", "true");
+    await expect(page).toHaveURL(chatUrl);
+    expect((await nav.boundingBox())?.width).toBe(390);
+    await expect(draft).toBeHidden();
+    await capture(page, "mobile-bots.png");
+    const pocket = nav.getByRole("link", { name: /Pocket assistant/ });
+    await pocket.scrollIntoViewIfNeeded();
+    const row = (await pocket.boundingBox())!;
+    await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: row.x + 80, y: row.y + 20 }] });
+    const edit = page.getByRole("menuitem", { name: "Edit bot" });
+    await expect(edit).toBeVisible();
+    await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await edit.tap();
+    await expect(page.getByLabel("Name", { exact: true })).toHaveValue("Pocket assistant");
+    await page.keyboard.press("Escape");
+    await expect(nav).toBeVisible();
+    const search = nav.getByRole("searchbox");
+    const profile = nav.getByRole("button", { name: "Profile" });
+    const add = nav.getByRole("button", { name: "New bot" });
+    expect(await profile.boundingBox()).toMatchObject({ x: 12, y: 12 });
+    await expect(nav.getByRole("button", { name: "Close navigation" })).toHaveCount(0);
+    expect(await add.boundingBox()).toMatchObject({ x: 334, y: 12 });
+    const bottom = (await search.boundingBox())!;
+    expect(bottom.y + bottom.height).toBeGreaterThan(820);
+    expect((await nav.getByRole("button", { name: "Connections" }).boundingBox())?.y).toBe(bottom.y);
+    await profile.click();
+    await expect(page.getByRole("menuitem", { name: "Sign out" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await search.fill("missing-bot");
+    await expect(nav.getByText("No matching bots")).toBeVisible();
+    await search.fill("POCKET");
+    await nav.getByRole("link", { name: /Pocket assistant/ }).and(nav.locator('[aria-current="page"]')).click();
+    await expect(draft).toHaveValue("Unsent draft");
+    await page.getByRole("button", { name: "Open navigation" }).click();
+    await nav.getByRole("button", { name: "Connections" }).click();
+    const dialog = page.getByRole("dialog", { name: "Connect apps" });
+    await expect(dialog.getByText(/Demo inbox/)).toBeVisible();
+    await expect(dialog).toHaveCSS("transform", "none");
+    await capture(page, "mobile-apps.png");
+    const bounds = (await dialog.boundingBox())!;
+    expect(bounds.width).toBe(390);
+    expect(bounds.y + bounds.height).toBeCloseTo(844, 0);
+    await swipe(client, 185, bounds.y + 20, 0, 125);
+    await expect(dialog).toBeHidden();
+    await swipe(client, 300, 340, -180, 0);
+    await expect(draft).toHaveValue("Unsent draft");
+  });
+});
+
+test("Gmail authorization, refresh and disconnect in the app dialog", async ({ page }) => {
+  const gmail = { id: "test-gmail", app: "gmail" };
+  const connectLink = "https://example.com/authorize";
+  let pending = true;
+  await page.route("**/api/loomy/connections", (route) => route.fulfill({
+    json: [pending ? { ...gmail, status: "pending", connectLink } : { ...gmail, status: "connected" }],
+  }));
+  await page.route("**/api/loomy/connections/test-gmail/revoke", (route) =>
+    route.fulfill({ json: { ...gmail, status: "revoked" } }));
+  await signIn(page);
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect apps" });
+  await expect(dialog.getByRole("link", { name: "Authorize Gmail" })).toHaveAttribute("href", connectLink);
+  pending = false;
+  await dialog.getByRole("button", { name: "Check connection" }).click();
+  await expect(dialog.getByText("1 connected")).toBeVisible();
+  await dialog.getByRole("button", { name: "Disconnect" }).click();
+  await expect(dialog.getByRole("button", { name: "Connect Gmail" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+});
+
+test("attach, paste, drop and reopen private chat images", async ({page}) => {
+  await signIn(page);
+  await createBot(page, "Photos");
+  const input = page.locator('input[type="file"]');
+  const image = {name:"sample.png",mimeType:"image/png",buffer:await page.screenshot()};
+  await input.setInputFiles(Array(11).fill(image));
+  await expect(page.getByRole("region", {name:"Chat with Photos"}).getByRole("alert")).toContainText("10 images");
+  await input.setInputFiles(image);
+  const box = page.getByRole("textbox",{name:"Message"});
+  await box.evaluate((element,bytes) => {
+    const data = new DataTransfer();
+    data.items.add(new File([new Uint8Array(bytes)],"paste.png",{type:"image/png"}));
+    element.dispatchEvent(new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true}));
+  }, [...image.buffer]);
+  await expect(page.getByLabel("Remove image 2")).toBeVisible();
+  await box.evaluate((element,bytes) => {
+    const data = new DataTransfer();
+    data.items.add(new File([new Uint8Array(bytes)],"drop.png",{type:"image/png"}));
+    element.dispatchEvent(new DragEvent("drop",{dataTransfer:data,bubbles:true,cancelable:true}));
+  }, [...image.buffer]);
+  await page.getByLabel("Remove image 3").click();
+  await page.getByRole("button",{name:"Send message"}).click();
+  await expect(page.getByRole("img",{name:"Attachment 2"})).toBeVisible();
+  await page.reload();
+  await page.getByLabel("Open image 1").click();
+  await expect(page.getByRole("dialog").getByRole("img",{name:"Attached image"})).toBeVisible();
+});
+
+test("profile settings show rolling usage on desktop and mobile", async ({page}) => {
+  await signIn(page);
+  await page.getByRole("button", {name:"Profile"}).click();
+  await page.getByRole("menuitem", {name:"Settings"}).click();
+  await expect(page.getByText("No usage in the last 7 days.")).toBeVisible();
+  await page.keyboard.press("Escape");
+  const now = Date.now();
+  await page.route("**/api/loomy/usage", route => route.fulfill({json:{
+    percent:25, nextRecovery:now + 3600000,
+    days:[8, 10, 24, 6, 30, 18, 4].map((weight, i) => ({end:now-(6-i)*86400000, percent:weight/4})),
+    bots:[{id:"one", name:"Research", percent:18}, {id:"two", name:"Writer", percent:7}],
+  }}));
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({width, height:800});
+    await page.getByRole("button", {name:"Profile"}).click();
+    await page.getByRole("menuitem", {name:"Settings"}).click();
+    const dialog = page.getByRole("dialog", {name:"Settings"});
+    await expect(dialog.getByRole("tab", { name: "Usage" })).toHaveAttribute("aria-selected", "true");
+    await dialog.getByRole("tab", { name: "Notifications" }).click();
+    await expect(dialog.getByText(/Get alerts when/)).toBeVisible();
+    await dialog.getByRole("tab", { name: "Usage" }).click();
+    const progress = dialog.getByRole("progressbar", {name:"Weekly usage"});
+    await expect(progress).toHaveAttribute("aria-valuenow", "25");
+    await expect(progress).toHaveAttribute("aria-valuemax", "100");
+    await expect(dialog.getByText(/More usage available in 1h/)).toBeVisible();
+    await expect(dialog.getByText("7.5%", {exact:true})).toBeVisible();
+    expect(await dialog.ariaSnapshot()).not.toMatch(/tokens|4,000,000/i);
+    await capture(dialog, "usage-" + width + ".png");
+    await dialog.getByRole("button", {name:"By bot"}).click();
+    await expect(dialog.getByText("Research")).toBeVisible();
+    await expect(dialog.getByText("18%", {exact:true})).toBeVisible();
+    await dialog.getByRole("button", {name:"By day"}).click();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+  }
+});
+
+test("answer a pending question after reload and keep the response in the same turn", async ({ page }) => {
+  await signIn(page);
+  await createBot(page, "Questions");
+  await send(page, "/ask Would you like a shorter summary?");
+  const card = page.getByRole("form", { name: "Answer question" });
+  await expect(card).toBeVisible();
+  const resumed = page.waitForRequest("**/runs/*/events?cursor=*");
+  await page.reload();
+  await expect(card.getByText("Would you like a shorter summary?")).toBeVisible();
+  expect(Number((await resumed).headers()["last-event-id"])).toBeGreaterThan(0);
+  await capture(card, "question.png");
+  const draft = page.getByRole("textbox", { name:"Message" });
+  await draft.fill("Unsent draft");
+  const yes = card.getByRole("button", { name:"Yes", exact:true });
+  await yes.focus();
+  await yes.press("ArrowDown");
+  await expect(card.getByRole("button", { name:"No", exact:true })).toBeFocused();
+  await page.keyboard.press("2");
+  await expect(page.getByTestId("assistant-reply")).toHaveText("You chose No");
+  await expect(draft).toHaveValue("Unsent draft");
+  await page.reload();
+  await expect(page.getByTestId("assistant-reply")).toHaveText("You chose No");
+  await expect(page.getByRole("article")).toHaveCount(1);
+  await expect(card).toHaveCount(0);
+  await expect(page.getByRole("article").getByText("No", { exact:true })).toBeVisible();
+});
+
+test("multiple choices and typed answers work on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await signIn(page);
+  await createBot(page, "Choices");
+  const card = page.getByRole("form", { name:"Answer question" });
+  await send(page, "/ask many What should the daily briefing include?");
+  const submit = card.getByRole("button", { name:"Submit answer" });
+  await expect(submit).toBeDisabled();
+  for (const name of ["Email","Calendar"]) {
+    const choice = card.getByRole("button", { name });
+    await choice.click();
+    await expect(choice).toHaveAttribute("aria-pressed", "true");
+  }
+  await card.getByLabel("Custom answer").fill("Weather");
+  await capture(card, "question-multiple.png");
+  await submit.click();
+  await expect(page.getByTestId("assistant-reply")).toHaveText("You chose Email, Calendar, Weather");
+  await send(page, "/ask Continue?");
+  await card.getByLabel("Custom answer").pressSequentially("Ask in 2 days");
+  await card.getByLabel("Custom answer").press("Enter");
+  await expect(page.getByTestId("assistant-reply").last()).toHaveText("You chose Ask in 2 days");
+});
+
+test("dictation inserts after stop, cancels locally and never sends", async ({page}) => {
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      const context = new AudioContext();
+      const source = context.createOscillator();
+      const output = context.createMediaStreamDestination();
+      const gain = context.createGain();
+      gain.gain.value = 0.12;
+      source.connect(gain).connect(output);
+      source.start();
+      return output.stream;
+    };
+  });
+  await signIn(page);
+  await createBot(page, "Dictation");
+  const input = page.getByRole("textbox", {name:"Message"});
+  const start = page.getByRole("button", {name:"Start dictation"});
+  const stop = page.getByRole("button", {name:"Stop dictation"});
+  let uploads = 0;
+  page.on("request", req => { if (req.url().endsWith("/dictate")) uploads++; });
+  await input.fill("Tomorrow");
+  await capture(page.locator("form").filter({has:input}), "mic.png");
+  await start.click();
+  await expect(stop).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(start).toBeVisible();
+  await expect(input).toHaveValue("Tomorrow");
+  await input.evaluate((element: HTMLTextAreaElement) => element.setSelectionRange(0, 0));
+  await start.click();
+  await expect(stop).toBeVisible();
+  await expect(page.getByRole("button", {name:"Send message"})).toBeDisabled();
+  await expect(input).toHaveValue("Tomorrow");
+  await page.waitForTimeout(850); // Capture several frames with the real MediaRecorder.
+  await capture(page.locator("form").filter({has:stop}), "recording.png");
+  expect(uploads).toBe(0);
+  await stop.click();
+  await expect(input).toHaveValue("Check my calendar Tomorrow");
+  expect(uploads).toBe(1);
+  await expect(input).toBeEditable();
+  await expect(page.locator("article")).toHaveCount(0);
+  await page.setViewportSize({width:360, height:780});
+  await input.fill("");
+  await start.click();
+  await expect(stop).toBeInViewport();
+  const cancel = page.getByRole("button", {name:"Cancel dictation"});
+  await expect(cancel).toBeInViewport();
+  expect(await stop.evaluate(button => button.closest("form")!.scrollWidth <= button.closest("form")!.clientWidth)).toBe(true);
+  await cancel.click();
+  await expect(input).toHaveValue("");
+  expect(uploads).toBe(1);
+  await input.fill("Keep my draft");
+  await page.evaluate(() => {
+    navigator.mediaDevices.getUserMedia = async () => { throw new DOMException("", "NotAllowedError"); };
+  });
+  await start.click();
+  await expect(page.getByText("Allow microphone access to dictate.")).toBeVisible();
+  await expect(input).toHaveValue("Keep my draft");
+});
+
+test("Doodle ignores old artwork preferences and keeps the appearance control on mobile", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("loomy-style", "brush"));
+  await signIn(page, "Bob");
+  await createBot(page, "Notebook");
+  const selected = page.getByRole("link", { name: /Notebook/ });
+  await expect(selected).toHaveAttribute("aria-current", "page");
+  await expect(selected).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(page.locator("html")).toHaveAttribute("data-style", "doodle");
+  await expect(page.locator("nav .loomy-mark")).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Loomy", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Fly the paper plane" })).toBeHidden();
+  await expect(page.locator("nav .landscape")).toHaveCSS("background-image", /doodle\.webp/);
+  const draft = page.getByRole("textbox", { name: "Message" });
+  const picker = page.getByRole("button", { name: /^Appearance:/ });
+  await draft.fill("Keep this draft");
+  for (const width of [1280, 768, 414, 375, 320]) {
+    await page.setViewportSize({ width, height: 740 });
+    await expect(draft).toBeInViewport();
+    await expect(picker).toBeInViewport();
+    await expect(page.getByRole("button", { name: "Send message" })).toBeInViewport();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+  }
+  await picker.click();
+  await expect(page.getByRole("menuitemradio")).toHaveText(["Light", "Dark", "System"]);
+  await page.getByRole("menuitemradio", { name: "Dark" }).click();
+  await expect(draft).toHaveValue("Keep this draft");
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-style", "doodle");
+  await expect(page.locator("html")).toHaveClass(/\bdark\b/);
+  await expect(picker).toHaveAccessibleName("Appearance: Dark");
+});
+
+test("the paper plane follows the dotted loop and returns without changing chats", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 920 });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await signIn(page, "Bob");
+  await createBot(page, "Air mail");
+  const url = page.url();
+  const flight = page.getByRole("button", { name: "Fly the paper plane" });
+  const plane = flight.locator("svg > g");
+  await flight.scrollIntoViewIfNeeded();
+  const rest = (await plane.boundingBox())!;
+  await flight.hover();
+  await expect.poll(async () => (await plane.boundingBox())!.x).toBeLessThan(rest.x - 15);
+  await expect(plane).toHaveCSS("offset-distance", "100%");
+  await flight.press("Enter");
+  await expect.poll(async () => (await plane.boundingBox())!.x).toBeLessThan(rest.x - 15);
+  await expect(page).toHaveURL(url);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(flight).toBeHidden();
+  await expect(page.locator("nav .landscape")).toHaveCSS("background-image", /doodle\.webp/);
+});

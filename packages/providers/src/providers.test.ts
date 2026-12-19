@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { BrowserService, ConnectionService, FixtureStore, createProviderRouter, ProviderError } from "./index.js";
+
+function status(code: number) {
+  return (error: unknown) => error instanceof ProviderError && error.status === code;
+}
+
+test("local Chromium takeover, exclusive profile, persisted sign-in and private artifacts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-browser-"));
+  const store = new FixtureStore(dir);
+  const service = new BrowserService(store);
+  let reopened: BrowserService | undefined;
+  try {
+    const [one, two] = await Promise.allSettled([service.start("alice", "run-1"), service.start("alice", "run-2")]);
+    assert.equal(one.status, "fulfilled");
+    assert.equal(two.status, "rejected");
+    if (one.status !== "fulfilled" || two.status !== "rejected") throw new Error("Unexpected reservation state");
+    assert.ok(status(409)(two.reason));
+    const id = one.value.id;
+    assert.match(await service.readFixture("alice", id), /local test account/);
+    await assert.rejects(service.get("bob", id), status(404));
+    await assert.rejects(service.signIn("alice", id), status(409));
+    // Enqueued automation after takeover must not touch the page.
+    const [takeover, automation] = await Promise.allSettled([service.takeOver("alice", id), service.readFixture("alice", id)]);
+    assert.equal(takeover.status, "fulfilled");
+    assert.equal(automation.status, "rejected");
+    if (automation.status === "rejected") assert.ok(status(409)(automation.reason));
+    await assert.rejects(service.screenshot("alice", id), status(409));
+    await assert.rejects(service.liveView("bob", id), status(404));
+    assert.ok((await service.liveView("alice", id)).length > 100);
+    await service.signIn("alice", id);
+    await service.handBack("alice", id);
+    assert.match(await service.readFixture("alice", id), /Signed in/);
+    const shot = await service.screenshot("alice", id);
+    const bytes = await service.readArtifact("alice", shot.id);
+    assert.equal(Buffer.from(bytes.bytes).subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+    await assert.rejects(service.readArtifact("bob", shot.id), status(404));
+    const { replay, session } = await service.close("alice", id);
+    assert.equal(session.status, "closed");
+    const frames = JSON.parse(Buffer.from((await service.readArtifact("alice", replay.id)).bytes).toString("utf8")).frames;
+    assert.ok(frames.length >= 3);
+    assert.ok(frames.every((frame: {image: string}) => frame.image.startsWith("iVBOR")));
+    await assert.rejects(service.readArtifact("bob", replay.id), status(404));
+    await service.shutdown();
+    // A previous process may leave an active status on disk after an abrupt stop.
+    await store.write("sessions", "orphan", { ownerId: "alice", session: { id: "orphan", runId: "run-3", status: "taken-over" } });
+    reopened = new BrowserService(store);
+    assert.equal((await reopened.get("alice", "orphan")).status, "expired");
+    await assert.rejects(reopened.get("bob", "orphan"), status(404));
+    await assert.rejects(reopened.handBack("alice", "orphan"), status(409));
+    const second = await reopened.start("alice", "run-3");
+    assert.match(await reopened.readFixture("alice", second.id), /Signed in/);
+    const differentOwner = await reopened.start("bob", "run-4");
+    assert.match(await reopened.readFixture("bob", differentOwner.id), /local test account/);
+    await reopened.takeOver("bob", differentOwner.id);
+    await reopened.signIn("bob", differentOwner.id);
+    // A timeout before the explicit save must not persist a partial login.
+    await reopened.expire("bob", differentOwner.id);
+    const newBob = await reopened.start("bob", "run-6");
+    assert.match(await reopened.readFixture("bob", newBob.id), /local test account/);
+    await reopened.expire("alice", second.id);
+    assert.equal((await reopened.get("alice", second.id)).status, "expired");
+    await assert.rejects(reopened.readFixture("alice", second.id), status(409));
+    const third = await reopened.start("alice", "run-5");
+    assert.match(await reopened.readFixture("alice", third.id), /Signed in/);
+  } finally {
+    await service.shutdown().catch(() => {});
+    await reopened?.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("connection identity persists across restart, denies writes, rejects stale approvals and deduplicates", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-connection-"));
+  try {
+    const store = new FixtureStore(dir);
+    const first = new ConnectionService(store);
+    const { id } = await first.connect("alice");
+    const denied = await first.requestDraft("alice", id, { operationId: "one", subject: "Test", body: "Denied draft" });
+    await assert.rejects(first.respondApproval("bob", denied.id, "approve"), status(404));
+    await first.respondApproval("alice", denied.id, "deny");
+    assert.equal((await first.read("alice", id)).drafts.length, 0);
+    const second = new ConnectionService(store);
+    assert.equal((await second.list("alice"))[0]?.id, id);
+    await assert.rejects(second.read("bob", id), status(404));
+    const payload = { operationId: "two", subject: "Test draft", body: "Approved draft" };
+    const approval = await second.requestDraft("alice", id, payload);
+    assert.equal((await second.requestDraft("alice", id, payload)).id, approval.id);
+    await assert.rejects(second.requestDraft("alice", id, { ...payload, body: "Changed" }), status(409));
+    await second.respondApproval("alice", approval.id, "approve");
+    await assert.rejects(second.respondApproval("alice", approval.id, "approve"), status(409));
+    assert.deepEqual((await second.read("alice", id)).drafts, [payload]);
+    const stale = await second.requestDraft("alice", id, { ...payload, operationId: "three" });
+    await second.revoke("alice", id);
+    await assert.rejects(second.read("alice", id), status(409));
+    await assert.rejects(second.respondApproval("alice", stale.id, "approve"), status(409));
+    const renewed = await second.connect("alice");
+    assert.notEqual(renewed.id, id);
+    await assert.rejects(second.respondApproval("alice", stale.id, "approve"), status(409));
+    assert.equal((await second.read("alice", renewed.id)).drafts.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("router refuses unverified run starts and invalid approvals", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-router-"));
+  const router = createProviderRouter({ dataDir: dir, browserProvider: "local", toolProvider: "fixture" });
+  try {
+    const runUrl = "http://localhost/api/loomy/bots/bot/runs/run/browser";
+    assert.equal((await router.handle("bob", new Request(runUrl, { method: "POST" })))?.status, 404);
+    assert.equal((await router.handle("bob", new Request(runUrl, { method: "POST" }), { runId: "other" }))?.status, 404);
+    assert.equal((await router.handle("bob", new Request("http://localhost/api/loomy/artifacts/unknown")))?.status, 404);
+    assert.equal(await router.handle("bob", new Request("http://localhost/api/loomy/bots")), null);
+    const start = await router.handle("alice", new Request(runUrl, { method: "POST" }), { runId: "run" });
+    assert.equal(start?.status, 201);
+    const session = await start!.json() as { id: string };
+    const base = "http://localhost/api/loomy/browser/" + session.id;
+    assert.equal((await router.handle("bob", new Request(base + "/live-view")))?.status, 404);
+    const image = await router.handle("alice", new Request(base + "/live-view"));
+    assert.equal(image?.headers.get("Content-Type"), "image/png");
+    assert.equal(image?.headers.get("Cache-Control"), "private, no-store");
+    const response = await router.handle("alice", new Request(base + "/screenshot", { method: "POST" }));
+    assert.equal(response?.status, 201);
+    const artifact = await response!.json() as { id: string };
+    const url = "http://localhost/api/loomy/artifacts/" + artifact.id;
+    assert.equal((await router.handle("bob", new Request(url)))?.status, 404);
+    assert.equal((await router.handle("alice", new Request(url)))?.status, 200);
+    assert.equal((await router.handle("alice", new Request("http://localhost/api/loomy/connections/approvals/unknown", {
+      method: "POST", body: JSON.stringify({decision:"unexpected"})
+    })))?.status, 400);
+  } finally {
+    await router.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

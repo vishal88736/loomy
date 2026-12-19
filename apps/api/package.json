@@ -1,0 +1,33 @@
+{
+  "name": "@loomy/api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --exclude src/runtime.test.ts",
+    "start": "tsx src/server.ts",
+    "smoke:harness": "tsx scripts/harness-gate.ts",
+    "test:integration": "vitest run src/runtime.test.ts"
+  },
+  "dependencies": {
+    "cron-parser": "5.10.7",
+    "rivetkit": "3.1.1",
+    "sharp": "0.35.6",
+    "zod": "4.1.13",
+    "@loomy/providers": "workspace:*",
+    "@loomy/contracts": "workspace:*",
+    "@earendil-works/pi-durable": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/chord": "1.7.0",
+    "@earendil-works/pi-schema": "1.7.0",
+    "web-push": "4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "tsx": "4.20.6",
+    "typescript": "5.9.3",
+    "vitest": "4.0.15",
+    "@types/web-push": "3.6.4"
+  }
+}

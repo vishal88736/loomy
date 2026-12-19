@@ -1,0 +1,115 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: GitHub production deployment access for the existing Loomy pilot
+Parameters:
+  InstanceId:
+    Type: AWS::EC2::Instance::Id
+  ExistingProviderArn:
+    Type: String
+    Default: ''
+    Description: Supply the GitHub OIDC provider ARN if already registered in this account.
+  AppSecretArn:
+    Type: String
+  AgentCoreBrowserIdentifier:
+    Type: String
+  ArtifactsBucket:
+    Type: String
+  RivetBucket:
+    Type: String
+  LogGroup:
+    Type: String
+Conditions:
+  CreateProvider: !Equals [!Ref ExistingProviderArn, '']
+Resources:
+  GitHub:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+  Rollout:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Command
+      UpdateMethod: NewVersion
+      Content:
+        schemaVersion: '2.2'
+        description: Run the deployment script from the exact current main commit.
+        parameters:
+          Commit:
+            type: String
+            allowedPattern: '^[0-9a-f]{40}$'
+          Run:
+            type: String
+            allowedPattern: '^[0-9]+-[0-9]+$'
+        mainSteps:
+          - action: aws:runShellScript
+            name: deploy
+            inputs:
+              timeoutSeconds: '2400'
+              runCommand:
+                - !Sub |
+                  #!/bin/bash
+                  set -euo pipefail
+                  umask 077
+                  report() {
+                    printf '%s %s %s\n' '{{ Run }}' '{{ Commit }}' "$1" |
+                      aws s3 cp - 's3://${ArtifactsBucket}/loomy/artifacts/deployment/status' --region '${AWS::Region}' --only-show-errors
+                  }
+                  trap 'report failed' EXIT
+                  exec 9>/run/loomy-deploy.lock
+                  flock -n 9
+                  cd /opt/loomy/source
+                  mountpoint -q /srv/loomy/state
+                  test -z "$(git status --porcelain)"
+                  test "$(git remote get-url origin)" = https://github.com/vishal88736/loomy.git
+                  git fetch --no-tags --depth=1 origin refs/heads/main
+                  test "$(git rev-parse FETCH_HEAD)" = '{{ Commit }}'
+                  script=$(mktemp)
+                  trap 'rm -f "$script"; report failed' EXIT
+                  git show 'FETCH_HEAD:deploy/rollout.sh' > "$script"
+                  bash "$script" '{{ Commit }}' \
+                    --region '${AWS::Region}' --secret-arn '${AppSecretArn}' \
+                    --browser-id '${AgentCoreBrowserIdentifier}' --artifacts-bucket '${ArtifactsBucket}' \
+                    --rivet-bucket '${RivetBucket}' --log-group '${LogGroup}'
+                  rm -f "$script"
+                  report passed
+                  trap - EXIT
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateProvider, !Ref GitHub, !Ref ExistingProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:ref: refs/heads/main
+                token.actions.githubusercontent.com:workflow: Verify pilot
+                token.actions.githubusercontent.com:job_workflow_ref: vishal88736/loomy/.github/workflows/deploy.yml@refs/heads/main
+                token.actions.githubusercontent.com:sub: repo:vishal88736/loomy:environment:production
+      Policies:
+        - PolicyName: DeployLoomy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${Rollout}'
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ArtifactsBucket}/loomy/artifacts/deployment/status'
+Outputs:
+  StatusBucket:
+    Value: !Ref ArtifactsBucket
+  RoleArn:
+    Value: !GetAtt DeployRole.Arn
+  Document:
+    Value: !Ref Rollout
+  Target:
+    Value: !Ref InstanceId

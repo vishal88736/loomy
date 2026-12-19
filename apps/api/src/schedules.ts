@@ -1,0 +1,117 @@
+import { randomUUID } from "node:crypto";
+import { CronExpressionParser } from "cron-parser";
+import type { ActorCron } from "rivetkit";
+import { z } from "zod";
+import type { Schedule } from "../../../packages/contracts/src/index.js";
+import { describeSchedule, describeTimeZone } from "@loomy/contracts/schedule";
+import { parseDemoSchedule } from "./schedule-language.js";
+import { type OwnerState, validateTimezone } from "./state.js";
+
+export const scheduleInput = z.object({
+  prompt: z.string().trim().min(1).max(20_000),
+  cron: z.string().trim().min(1).max(120).refine((expression) => {
+    try { return expression.split(/\s+/).length === 5 && Boolean(CronExpressionParser.parse(expression)); }
+    catch { return false; }
+  }, "Invalid five-field cron expression"),
+  timezone: z.string().trim().min(1).max(100).refine((timezone) => {
+    try { validateTimezone(timezone); return true; }
+    catch { return false; }
+  }, "Invalid timezone"),
+  enabled: z.boolean().optional(),
+}).strict();
+
+type ScheduleInput = z.infer<typeof scheduleInput>;
+type Scheduler = { state: OwnerState; cron: ActorCron };
+
+/** Rivet owns next occurrence, DST, overlap behavior and the wake-up. */
+export async function createSchedule(c: Scheduler, botId: string, input: ScheduleInput) {
+  if (!c.state.bots.some((bot) => bot.id === botId)) return null;
+  const schedule: Schedule = { ...scheduleInput.parse(input), botId, id: randomUUID(), enabled: input.enabled ?? true };
+  if (schedule.enabled) await register(c, schedule);
+  c.state.schedules.push(schedule);
+  return withNextOccurrence(c, schedule);
+}
+
+async function register(c: Scheduler, schedule: Schedule) {
+  await c.cron.set({ name: schedule.id, expression: schedule.cron, timezone: schedule.timezone, action: "fire", args: [schedule.id] });
+}
+
+/** Recover a crash between native cron registration and persisted schedule state. */
+export async function reconcileSchedules(c: Scheduler) {
+  const expected = new Map(c.state.schedules.filter(schedule=>schedule.enabled).map(schedule=>[schedule.id,schedule]));
+  const native = await c.cron.list();
+  for (const job of native) {
+    const schedule = expected.get(job.name);
+    if (!schedule) await c.cron.delete(job.name);
+    else {
+      if (job.kind!=="cron" || job.expression!==schedule.cron || job.timezone!==schedule.timezone) await register(c,schedule);
+      expected.delete(job.name);
+    }
+  }
+  for (const schedule of expected.values()) await register(c,schedule);
+}
+
+export async function updateSchedule(c: Scheduler, botId: string, id: string, input: Partial<ScheduleInput>) {
+  const schedule = c.state.schedules.find((item) => item.botId === botId && item.id === id);
+  if (!schedule) return null;
+  const updated = { ...schedule, ...scheduleInput.partial().parse(input) };
+  if (updated.enabled) {
+    if (!schedule.enabled || updated.cron !== schedule.cron || updated.timezone !== schedule.timezone) await register(c, updated);
+  } else if (schedule.enabled) await c.cron.delete(schedule.id);
+  Object.assign(schedule, updated);
+  return withNextOccurrence(c, schedule);
+}
+
+/** Read the authoritative next due time from native cron, not an app clock. */
+async function withNextOccurrence(c: Scheduler, schedule: Schedule): Promise<Schedule> {
+  const cron = schedule.enabled ? await c.cron.get(schedule.id) : undefined;
+  return { ...schedule, nextRunAt: cron?.nextRunAt === undefined ? undefined : new Date(cron.nextRunAt).toISOString() };
+}
+
+export async function listSchedules(c: Scheduler, botId: string) {
+  if (!c.state.bots.some((bot) => bot.id === botId)) return null;
+  return Promise.all(c.state.schedules.filter(schedule => schedule.botId === botId).map(schedule => withNextOccurrence(c, schedule)));
+}
+
+export async function deleteSchedule(c: Scheduler, botId: string, id: string) {
+  const index = c.state.schedules.findIndex((item) => item.botId === botId && item.id === id);
+  if (index === -1) return false;
+  await c.cron.delete(id);
+  c.state.schedules.splice(index, 1);
+  return true;
+}
+
+/** Fixture chat command exercises the same schedule capability a selected model harness will call. */
+export async function scheduleCommand(c: Scheduler, botId: string, prompt: string): Promise<string | undefined> {
+  if (!/^\/schedule(?:\s|$)/.test(prompt)) return undefined;
+  const [, command, rest = ""] = /^\/schedule\s+(\S+)(?:\s+([\s\S]+))?$/.exec(prompt) ?? [];
+  const list = () => listSchedules(c, botId);
+  try {
+    switch (command) {
+      case "list": return JSON.stringify(await list());
+      case "create": return "Schedule created: " + JSON.stringify(await createSchedule(c, botId, scheduleInput.parse(JSON.parse(rest))));
+      case "update": {
+        const [id, input] = /^([^\s]+)\s+([\s\S]+)$/.exec(rest)?.slice(1) ?? [];
+        return "Schedule updated: " + JSON.stringify(await updateSchedule(c, botId, id, scheduleInput.partial().parse(JSON.parse(input))));
+      }
+      case "pause": case "resume": {
+        const result = await updateSchedule(c, botId, rest.trim(), { enabled: command === "resume" });
+        return result ? `Schedule ${command === "pause" ? "paused" : "resumed"}: ${result.id}` : "Schedule not found";
+      }
+      case "delete": return await deleteSchedule(c, botId, rest.trim()) ? "Schedule deleted" : "Schedule not found";
+      default: return "Use /schedule list, create, update, pause, resume or delete.";
+    }
+  } catch {
+    return "Invalid schedule command. Use /schedule create {\\\"cron\\\":\\\"0 9 * * *\\\",\\\"timezone\\\":\\\"Asia/Kolkata\\\",\\\"prompt\\\":\\\"Morning brief\\\"}.";
+  }
+}
+
+
+/** The demo accepts common explicit recurring requests rather than making users type JSON. */
+export async function demoSchedule(c: Scheduler, botId: string, input: string): Promise<string | undefined> {
+  const parsed = parseDemoSchedule(input);
+  if (!parsed) return undefined;
+  if ("question" in parsed) return parsed.question;
+  const created = await createSchedule(c, botId, parsed);
+  return created ? `All set! I’ll do this ${describeSchedule(created.cron).replace(/^At /, "at ")} (${describeTimeZone(created.timezone)}).` : "I couldn’t create that schedule.";
+}

@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.env
+.rivet/
+*.log
+
+.next/
+playwright-report/
+test-results/
+*.tsbuildinfo
+.env.*
+!.env.example
+
+apps/web/public/nice-dcv-web-client-sdk/
+apps/web/public/recording-player/vendor/

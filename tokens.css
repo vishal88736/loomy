@@ -1,0 +1,111 @@
+/* Hallmark · macrostructure: Workbench · tone: calm with a playful detail · anchor hue: ink blue
+ * Hallmark · pre-emit critique: P5 H4 E4 S5 R4 V4
+ * custom: illustrated personal bot inbox · N3 side rail · Ft2 account row
+ * Doodle / warm paper and DM Sans · Fraunces reserved for Brush
+ * paper oklch(100% 0 0) · accent oklch(49% 0.19 266)
+ * Personal bot owners reading and replying quickly. Original landscape and avatar art.
+ */
+:root {
+  --font-body: "DM Sans Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Fraunces Variable", Georgia, serif;
+  --space-xs: 0.5rem;
+  --space-sm: 0.75rem;
+  --space-md: 1rem;
+  --space-lg: 1.5rem;
+  --text-chat: 0.9375rem;
+  --text-greeting: clamp(1.65rem, 2.6vw, 2.125rem);
+  --radius-compose: 1.875rem;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-short: 140ms;
+
+  --paper: oklch(100% 0 0);
+  --ink: oklch(23% 0.014 258);
+  --ink-soft: oklch(48% 0.018 258);
+  --tint: 14%;
+  --shade: oklch(23% 0.018 258 / 8%);
+}
+
+:root.dark {
+  --paper: oklch(18.5% 0.009 258);
+  --ink: oklch(96% 0.004 258);
+  --ink-soft: oklch(74% 0.013 258);
+  --tint: 32%;
+  --shade: oklch(0% 0 0 / 18%);
+}
+
+/* Brush stays available to the design team via the root data-style attribute. */
+:root[data-style="brush"] {
+  --font-greeting: var(--font-display);
+  --composer-shadow: 0 3px 16px var(--shade), 0 1px 3px var(--shade);
+  --paper: oklch(99% 0.007 85);
+  --ink: oklch(24% 0.014 66);
+  --ink-soft: oklch(46% 0.02 66);
+  --wash: oklch(96.5% 0.013 85);
+  --bubble: oklch(95.5% 0.014 85);
+  --print: oklch(47% 0.13 39);
+  --sun: oklch(71% 0.15 54);
+  --artwork: url("/art/brush.webp");
+  --radius-bubble: 0.875rem;
+  --radius-compose: 1.125rem;
+}
+
+:root.dark[data-style="brush"] {
+  --paper: oklch(19.5% 0.008 65);
+  --ink: oklch(96% 0.012 80);
+  --ink-soft: oklch(76% 0.019 85);
+  --wash: oklch(17% 0.008 65);
+  --bubble: oklch(26% 0.012 65);
+  --print: oklch(78% 0.12 55);
+}
+
+:root[data-style="doodle"] {
+  --font-greeting: var(--font-body);
+  --print: oklch(49% 0.19 266);
+  --sun: oklch(84% 0.165 85);
+  --wash: oklch(98% 0.01 92);
+  --bubble: oklch(96.5% 0.009 92);
+  --artwork: url("/art/doodle.webp");
+  --radius-bubble: 1.5rem;
+  --composer-shadow: 0 3px 0 var(--ink);
+}
+
+:root.dark[data-style="doodle"] {
+  --print: oklch(78% 0.11 266);
+  --wash: oklch(16% 0.006 305);
+  --bubble: oklch(26% 0.012 305);
+  --composer-shadow: 0 3px 0 var(--ink-soft);
+}
+
+/* Doodle illustrations use a fixed set of pencil colors on light paper, even in dark mode. */
+.loomy-home {
+  --color-page: oklch(98.9% 0.011 92);
+  --color-sheet: oklch(99.8% 0.003 87);
+  --color-pen: oklch(20% 0.012 265);
+  --color-body: oklch(36% 0.016 266);
+  --color-blue: oklch(50% 0.213 264);
+  --color-sky: oklch(92% 0.05 242);
+  --color-pink: oklch(91% 0.056 20);
+  --color-night: oklch(26% 0.075 268);
+  --color-shadow: oklch(21% 0.045 265 / 13%);
+  --color-rule: oklch(23% 0.012 256 / 19%);
+  --pencil: oklch(21% 0.012 42);
+  --butter: oklch(85% 0.169 86);
+  --lemon: oklch(93% 0.12 98);
+  --denim: oklch(62% 0.2 256);
+  --periwinkle: oklch(79% 0.101 253);
+  --lilac: oklch(73% 0.16 298);
+  --poppy: oklch(70% 0.2 33);
+  --tangerine: oklch(76% 0.168 48);
+  --leaf: oklch(69% 0.127 146);
+  --field: oklch(89.5% 0.094 119);
+  --mint: oklch(82% 0.097 154);
+  --space-xl: 2rem;
+  --space-2xl: 3rem;
+  --space-3xl: 4rem;
+  --space-section: clamp(4.5rem, 9vw, 9rem);
+  --text-hero: clamp(3.1rem, 7.15vw, 7.5rem);
+  --text-title: clamp(2.25rem, 4.75vw, 5rem);
+  --radius-pill: 100rem;
+  --dur-change: 260ms;
+  --ease-in-out: cubic-bezier(.65, 0, .35, 1);
+}

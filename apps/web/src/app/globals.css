@@ -1,0 +1,385 @@
+@import "tailwindcss";
+@import "@fontsource-variable/dm-sans";
+@import "@fontsource-variable/fraunces";
+@import "../../../../tokens.css";
+@source "../../node_modules/streamdown/dist/*.js";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, monospace;
+  --font-heading: var(--font-sans);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+:root {
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.97 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(0.708 0 0);
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+  --radius: 0.625rem;
+  --sidebar: oklch(0.985 0 0);
+  --sidebar-foreground: oklch(0.145 0 0);
+  --sidebar-primary: oklch(0.205 0 0);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.97 0 0);
+  --sidebar-accent-foreground: oklch(0.205 0 0);
+  --sidebar-border: oklch(0.922 0 0);
+  --sidebar-ring: oklch(0.708 0 0);
+  color-scheme: light;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.205 0 0);
+  --popover-foreground: oklch(0.985 0 0);
+  --primary: oklch(0.922 0 0);
+  --primary-foreground: oklch(0.205 0 0);
+  --secondary: oklch(0.269 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.269 0 0);
+  --muted-foreground: oklch(0.708 0 0);
+  --accent: oklch(0.269 0 0);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.556 0 0);
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+  --sidebar: oklch(0.205 0 0);
+  --sidebar-foreground: oklch(0.985 0 0);
+  --sidebar-primary: oklch(0.488 0.243 264.376);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.269 0 0);
+  --sidebar-accent-foreground: oklch(0.985 0 0);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.556 0 0);
+}
+
+@keyframes turn-status-dot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+.turn-status-dot {
+  display: inline-block;
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: turn-status-dot 1.2s infinite ease-in-out;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.turn-status-line {
+  animation: fade-in 0.35s ease;
+}
+
+/* Skip the loading flash on quick conversation switches. */
+.chat-loading {
+  animation: fade-in 120ms ease 200ms backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-loading,
+  .turn-status-dot,
+  .turn-status-line {
+    animation: none;
+  }
+
+  .turn-status-dot {
+    opacity: 0.7;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  html {
+    @apply font-sans;
+  }
+}
+
+@keyframes show-bots {
+  from { transform: translateX(-100%); }
+}
+
+@keyframes show-details {
+  from { transform: translateX(100%); }
+}
+
+/* A symmetric gutter keeps the title on the conversation's centerline. */
+.chat-header {
+  --gutter: 3.25rem;
+  pointer-events: none;
+  grid-template-columns: minmax(var(--gutter), 1fr) minmax(0, max-content) minmax(var(--gutter), 1fr);
+  padding-block: 0.75rem 1.25rem;
+  background: linear-gradient(var(--paper), color-mix(in srgb, var(--paper) 80%, transparent) 42%, transparent);
+}
+
+@media (width >= 48rem) {
+  .chat-header { --gutter: 6rem; }
+}
+
+.chat-header button { pointer-events: auto; }
+.bot-title {
+  background: var(--card);
+  box-shadow: 0 2px 5px var(--shade), 0 5px 22px var(--shade), 0 0 0 1px color-mix(in srgb, var(--ink) 5%, transparent);
+}
+.bot-title:hover { background: var(--bubble); }
+
+@keyframes show-apps {
+  from { transform: translateY(100%); }
+}
+
+@keyframes hide-apps {
+  to { transform: translateY(100%); }
+}
+
+/* Keep horizontal bot gestures from also navigating browser history. */
+@media (width < 48rem) {
+  html:has(.bot-shell) {
+    overscroll-behavior-x: none;
+  }
+}
+
+/* Map the chat palette to the existing UI kit, including portalled menus. */
+:root, :root.dark {
+  --background: var(--paper);
+  --foreground: var(--ink);
+  --card: var(--paper);
+  --card-foreground: var(--ink);
+  --popover: var(--paper);
+  --popover-foreground: var(--ink);
+  --primary: var(--ink);
+  --primary-foreground: var(--paper);
+  --secondary: var(--bubble);
+  --secondary-foreground: var(--ink);
+  --muted: var(--bubble);
+  --muted-foreground: var(--ink-soft);
+  --accent: var(--bubble);
+  --accent-foreground: var(--ink);
+  --border: color-mix(in oklab, var(--ink) 13%, var(--paper));
+  --input: color-mix(in oklab, var(--ink) 22%, var(--paper));
+  --ring: var(--print);
+  --sidebar: var(--wash);
+  --sidebar-foreground: var(--ink);
+  --sidebar-accent: color-mix(in oklab, var(--ink) 8%, var(--wash));
+  --portrait-ink: var(--ink);
+  --font-sans: var(--font-body);
+}
+
+:root.dark {
+  --card: var(--bubble);
+  --popover: var(--bubble);
+  --accent: var(--sidebar-accent);
+  --sidebar-accent: color-mix(in oklab, var(--ink) 14%, var(--wash));
+  --portrait-ink: var(--paper);
+}
+
+html, body {
+  overflow-x: clip;
+  font-family: var(--font-body);
+}
+
+:where(button, a, input, textarea, [role="switch"], [role="radio"]):not([data-slot]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  transition: none;
+}
+
+[data-slot="button"] {
+  transition: transform var(--dur-short) var(--ease-out);
+}
+:where(button, [role="menuitemradio"]):not(:disabled) { cursor: pointer; }
+:where(h1, h2, h3) { min-width: 0; overflow-wrap: anywhere; }
+
+.greeting {
+  font-family: var(--font-greeting);
+  font-weight: 525;
+  line-height: 1.16;
+  letter-spacing: -0.04em;
+}
+
+.greeting { font-size: var(--text-greeting); text-wrap: balance; }
+[data-style="doodle"] .greeting { font-weight: 700; }
+
+.landscape {
+  aspect-ratio: 3;
+  background: var(--artwork) center / contain no-repeat;
+}
+.dark[data-style="doodle"] .landscape { filter: invert(1) hue-rotate(180deg); }
+.dark .loomy-mark { filter: drop-shadow(0 0 1px #fff); }
+.paper-flight { display: none; }
+
+/* Replace just the flight path in the 960 × 320 drawing, keeping the hills and flowers intact. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-style="doodle"] .landscape { background: none; }
+  [data-style="doodle"] .paper-flight {
+    position: relative;
+    display: block;
+    width: 100%;
+    border-radius: 8px;
+  }
+  .paper-flight::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: var(--artwork) center / contain no-repeat;
+    clip-path: polygon(0 0, 29% 0, 29% 62%, 72% 62%, 72% 0, 100% 0, 100% 100%, 0 100%);
+  }
+  .paper-flight svg { display: block; position: relative; width: 100%; }
+}
+
+.bot-portrait { margin-block: var(--space-lg); }
+.portrait-brush, .portrait-doodle { display: none; }
+[data-style="brush"] .portrait-brush,
+[data-style="doodle"] .portrait-doodle { display: initial; }
+
+[data-style="brush"] [data-material="flat"] { filter: saturate(.77); }
+[data-style="doodle"] [data-material="flat"] {
+  filter: drop-shadow(1px 1px 0 var(--portrait-ink)) drop-shadow(-1px -1px 0 var(--portrait-ink));
+}
+
+.chat-bubble {
+  background: var(--bubble);
+  border-radius: var(--radius-bubble);
+  font-size: var(--text-chat);
+  line-height: 1.55;
+  padding: var(--space-sm) var(--space-md);
+}
+
+.is-user .chat-bubble {
+  background: color-mix(in srgb, var(--chat-avatar-color) var(--tint), var(--paper));
+  border-bottom-right-radius: var(--space-xs);
+}
+.is-assistant .chat-bubble { border-bottom-left-radius: var(--space-xs); }
+[data-style="brush"] .is-assistant .chat-bubble {
+  padding-inline: 0;
+  background: transparent;
+}
+[data-style="doodle"] .chat-bubble { border: 1px solid var(--input); }
+
+.chat-bubble[data-swiping] + .message-actions { visibility: hidden; }
+
+@media (hover: hover) and (pointer: fine) {
+  .message-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .chat-bubble:hover + .message-actions,
+  .message-actions:is(:hover, :focus-within, :has([aria-expanded="true"]), :has([role="status"])) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.composer {
+  border-radius: var(--radius-compose);
+  box-shadow: var(--composer-shadow);
+}
+.composer:focus-within { border-color: var(--ring); }
+.composer textarea::placeholder { white-space: nowrap; }
+.composer textarea:placeholder-shown {
+  mask-image: linear-gradient(to right, black calc(100% - 1.25rem), transparent);
+}
+@media (max-height: 850px) {
+  .landing-art { display: none; }
+}
+[data-style="doodle"] .composer { border-color: var(--ink-soft); }
+[data-style="doodle"] .composer:focus-within { outline: 2px solid var(--ring); }
+[data-style="brush"] .composer button[type="submit"]:enabled {
+  background: var(--print);
+  color: var(--paper);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-shell *, [data-slot="dialog-content"] * {
+    transition: none;
+  }
+}

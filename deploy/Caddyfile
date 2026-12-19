@@ -1,0 +1,13 @@
+{$LOOMY_HOST:http://localhost} {
+	@loomy path /api/loomy /api/loomy/*
+	handle @loomy {
+		reverse_proxy api:3001 {
+			# Flush SSE chunks as they arrive, even through compression/proxy buffers.
+			flush_interval -1
+		}
+	}
+	handle {
+		encode zstd gzip
+		reverse_proxy web:3000
+	}
+}
