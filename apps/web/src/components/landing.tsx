@@ -11,7 +11,7 @@ import { ThemeToggle } from "./theme-toggle";
 import Image from "next/image";
 import { Landscape } from "./loomy-art";
 
-export function SignIn({ mode, notice, passwordTestEnabled }: { mode: AuthMode; notice?: string; passwordTestEnabled: boolean }) {
+export function SignIn({ mode, notice, passwordTestEnabled, googleEnabled = false }: { mode: AuthMode; notice?: string; passwordTestEnabled: boolean; googleEnabled?: boolean }) {
   return <main className="flex min-h-svh flex-col items-center justify-center px-4 py-16">
     <Link href="/" className="absolute top-4 left-4 flex min-h-11 items-center gap-2 px-2 text-sm hover:underline"><ArrowLeft size={16} /> Back home</Link>
     <div className="absolute top-4 right-4"><ThemeToggle /></div>
@@ -24,8 +24,8 @@ export function SignIn({ mode, notice, passwordTestEnabled }: { mode: AuthMode; 
       <h1 className="greeting mt-5">Loomy</h1>
       <p className="mt-3 text-center text-[15px] text-muted-foreground">Your personal assistant. Here, even when you’re away.</p>
       {notice && <p role="alert" className="mt-4 text-sm text-destructive">{notice}</p>}
-      {mode === "oauth" && <form className="mt-8 w-full" action={signInWithGoogle}><Button type="submit" variant="outline" className="h-11 w-full rounded-full">Sign in with Google</Button></form>}
-      {(mode === "development" || mode === "cognito" || passwordTestEnabled) && <PasswordSignIn />}
+      {(mode === "oauth" || (mode === "cognito" && googleEnabled)) && <form className="mt-8 w-full" action={signInWithGoogle}><Button type="submit" variant="outline" className="h-11 w-full rounded-full">Sign in with Google</Button></form>}
+      {(mode === "development" || (mode === "cognito" && !googleEnabled) || passwordTestEnabled) && <PasswordSignIn />}
       {mode === "fixture" && <form action={signInFixture} className="mt-8 grid w-full gap-3">
         <p className="text-center text-xs text-muted-foreground">Demo mode · local test accounts</p>
         <Button name="user" value="alice" type="submit" className="h-11 rounded-full">Continue as Alice</Button>

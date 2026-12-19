@@ -15,6 +15,9 @@ landing=$(curl --fail --silent --show-error --max-time 15 "$origin/")
 signin=$(curl --fail --silent --show-error --max-time 15 "$origin/sign-in")
 if [[ "$mode" == "cognito" ]]; then
   [[ "$signin" == *'type="password"'* ]] || { echo 'Cognito sign-in form is missing' >&2; exit 1; }
+elif [[ "$mode" == "cognito-google" ]]; then
+  [[ "$signin" == *'Sign in with Google'* && "$signin" != *'type="password"'* ]] ||
+    { echo 'Cognito Google sign-in mismatch' >&2; exit 1; }
 elif [[ "$mode" == "oauth-password-test" ]]; then
   [[ "$signin" == *'Sign in with Google'* && "$signin" == *'type="password"'* ]] ||
     { echo 'Production OAuth test account sign-in is missing' >&2; exit 1; }

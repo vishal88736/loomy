@@ -9,7 +9,7 @@ import { answerQuestion, botScreen, decideApproval, dispatchOccurrence, emit, en
 
 import { createSchedule, updateSchedule, deleteSchedule, listSchedules, reconcileSchedules, scheduleCommand, demoSchedule, scheduleInput } from "./schedules.js";
 import type { z } from "zod";
-import { hasAllowance, usageMeter, usageSnapshot, limitMessage, settleUsage, type UsageBuffer } from "./usage.js";
+import { hasAllowance, usageMeter, usageSnapshot, limitMessage, noPlanMessage, settleUsage, type UsageBuffer } from "./usage.js";
 import { runPiTurn, recoverUsage } from "./pi.js";
 import { configuredGmailConnections, ProviderError } from "@loomy/providers";
 
@@ -105,6 +105,9 @@ export const owner = actor({
     // A newer run or a wake may already have replaced this alarm.
     deliverPush: async (c, due: number) => {
       if (due === c.vars.nextPushAt) await deliverPush(c);
+    },
+    setAllowance: (c, limit: number | null) => {
+      c.state.weeklyTokenLimit = limit;
     },
     usage: (c) => usageSnapshot(c.state, Date.now(), undefined, c.vars.usageBuffer),
     canDictate: (c, botId: string) => c.state.bots.some(bot => bot.id === botId)
@@ -279,7 +282,7 @@ export const owner = actor({
           }
           // Keep rejected prompts out of Pi history. Recovery may only need to replay a saved answer.
           if (c.state.baseByRun[run.id] === undefined && !meter.available()) {
-            emit(c.state, run.id, {type:"error", message:limitMessage});
+            emit(c.state, run.id, {type:"error", message:meter.limit === 0 ? noPlanMessage : limitMessage});
             setStatus(c.state, run, "failed");
             return;
           }
@@ -346,7 +349,7 @@ export const owner = actor({
             setStatus(c.state, run, "waiting");
             return;
           }
-          if(outcome!=="completed")emit(c.state, run.id, {type:"error",message:meter.blocked ? limitMessage : outcome==="interrupted"?"Run interrupted during durable provider recovery":"Model turn did not complete"});
+          if(outcome!=="completed")emit(c.state, run.id, {type:"error",message:meter.blocked ? (meter.limit === 0 ? noPlanMessage : limitMessage) : outcome==="interrupted"?"Run interrupted during durable provider recovery":"Model turn did not complete"});
           setStatus(c.state,run,outcome);
         } else if (run.prompt.startsWith("/ask ")) {
           const answer = answers.get("fixture");

@@ -5,12 +5,17 @@ import type { OwnerState, UsageReceipt } from "./state.js";
 const day = 86_400_000;
 const week = 7 * day;
 export const limitMessage = "You’ve used your weekly allowance. Open Profile → Settings → Usage to see when more becomes available.";
+export const noPlanMessage = "Your account doesn’t have an active plan yet. Ask the administrator to activate your account to run AI tasks.";
 
 export function weeklyLimit(value = process.env.LOOMY_WEEKLY_TOKEN_LIMIT ?? "4000000") {
   if (value === "unlimited") return null;
   const limit = Number(value);
-  if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error("Invalid LOOMY_WEEKLY_TOKEN_LIMIT");
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid LOOMY_WEEKLY_TOKEN_LIMIT");
   return limit;
+}
+
+export function resolveAllowance(state: OwnerState) {
+  return state.weeklyTokenLimit !== undefined ? state.weeklyTokenLimit : weeklyLimit();
 }
 
 export type UsageBuffer = Record<string, UsageReceipt[]>;
@@ -25,22 +30,25 @@ function recent(state: OwnerState, now: number, buffer: UsageBuffer = {}) {
 }
 
 /** Apply the same account allowance to model turns and standalone dictation. */
-export function hasAllowance(state: OwnerState, buffer: UsageBuffer, limit = weeklyLimit()) {
-  return limit === null || recent(state, Date.now(), buffer).reduce((sum, e) => sum + e.input + e.output, 0) < limit;
+export function hasAllowance(state: OwnerState, buffer: UsageBuffer, limit = resolveAllowance(state)) {
+  if (limit === null) return true;
+  if (limit <= 0) return false;
+  return recent(state, Date.now(), buffer).reduce((sum, e) => sum + e.input + e.output, 0) < limit;
 }
 
 /** Check before each provider request, including continuations after tool calls. */
-export function usageMeter(state: OwnerState, buffer: UsageBuffer, runId: string, botId: string, limit = weeklyLimit()) {
+export function usageMeter(state: OwnerState, buffer: UsageBuffer, runId: string, botId: string, limit = resolveAllowance(state)) {
   return {
     available() {
       return hasAllowance(state, buffer, limit);
     },
+    limit,
     blocked: false,
     reconcile: false,
     check() {
       if (!this.available()) {
         this.blocked = true;
-        throw new Error(limitMessage);
+        throw new Error(limit === 0 ? noPlanMessage : limitMessage);
       }
     },
     record(receipt: Omit<UsageReceipt, "botId">) {
@@ -94,7 +102,7 @@ export async function settleUsage(job: Settlement, runId: string, attempt: numbe
   }
 }
 
-export function usageSnapshot(state: OwnerState, now = Date.now(), limit = weeklyLimit(), buffer: UsageBuffer = {}) {
+export function usageSnapshot(state: OwnerState, now = Date.now(), limit = resolveAllowance(state), buffer: UsageBuffer = {}) {
   const days = Array.from({length: 7}, (_, i) => ({ end: now - (6 - i) * day, input: 0, output: 0 }));
   const totals = new Map<string, number>();
   const entries = recent(state, now, buffer);
@@ -110,11 +118,13 @@ export function usageSnapshot(state: OwnerState, now = Date.now(), limit = weekl
   // A final request can cross the threshold. Show when another call can actually start.
   let remaining = input + output;
   let nextRecovery = null;
-  for (const entry of entries) {
-    remaining -= entry.input + entry.output;
-    if (limit === null || remaining < limit) {
-      nextRecovery = entry.at + week;
-      break;
+  if (limit === null || limit > 0) {
+    for (const entry of entries) {
+      remaining -= entry.input + entry.output;
+      if (limit === null || remaining < limit) {
+        nextRecovery = entry.at + week;
+        break;
+      }
     }
   }
   const bots = state.bots.filter(bot => totals.has(bot.id))
@@ -127,6 +137,9 @@ export function usageSnapshot(state: OwnerState, now = Date.now(), limit = weekl
 export function planUsage(snapshot: ReturnType<typeof usageSnapshot>): PlanUsage {
   const {limit, input, output, nextRecovery, days, bots} = snapshot;
   if (limit === null) return {percent: null};
+  if (limit <= 0) {
+    return { percent: 100, nextRecovery: null, days: days.map(day => ({ end: day.end, percent: 0 })), bots: [] };
+  }
   const share = (count: number): PlanPercent => {
     const tenths = Math.floor(count * 1000 / limit);
     return count && !tenths ? "<0.1" : Math.min(100, tenths / 10);

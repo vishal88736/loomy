@@ -9,6 +9,8 @@ export type UsageReceipt = { id: string; at: number; botId: string; input: numbe
 export type OwnerState = {
   push: PushState;
   usage: UsageReceipt[];
+  /** Per-owner weekly token cap synced from DynamoDB (undefined falls back to env default). */
+  weeklyTokenLimit?: number | null;
   /** Recover a turn from Pi history or a standalone dictation from its receipt. */
   usagePending: Record<string, { attempt: number; retryAt?: number } & (
     { botId: string; base: number } | { dictation: UsageReceipt }

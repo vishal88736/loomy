@@ -64,7 +64,11 @@ def main() -> None:
     parser.add_argument("--public-origin", required=True)
     parser.add_argument("--cognito-user-pool-id", default="")
     parser.add_argument("--cognito-client-id", default="")
+    parser.add_argument("--cognito-domain", default="")
+    parser.add_argument("--google-auth-enabled", default="false")
+    parser.add_argument("--users-table", default="")
     parser.add_argument("--bedrock-model", default="apac.amazon.nova-lite-v1:0")
+    parser.add_argument("--default-free-tokens", default="25000")
     args = parser.parse_args()
     try:
         result = subprocess.run(
@@ -93,6 +97,8 @@ def main() -> None:
             "LOOMY_AUTH_MODE": auth_mode,
             "LOOMY_MODEL_PROVIDER": model_provider,
             "LOOMY_BEDROCK_MODEL": args.bedrock_model,
+            "LOOMY_DEFAULT_FREE_TOKENS": args.default_free_tokens,
+            "LOOMY_WEEKLY_TOKEN_LIMIT": args.default_free_tokens,
             "LOOMY_TOOL_PROVIDER": tool_provider,
             "LOOMY_AGENTCORE_BROWSER_IDENTIFIER": args.browser_id,
             "LOOMY_ARTIFACTS_BUCKET": args.artifacts_bucket,
@@ -103,6 +109,11 @@ def main() -> None:
         if auth_mode == "cognito":
             values["LOOMY_COGNITO_USER_POOL_ID"] = args.cognito_user_pool_id
             values["LOOMY_COGNITO_CLIENT_ID"] = args.cognito_client_id
+            values["LOOMY_GOOGLE_AUTH_ENABLED"] = "true" if args.google_auth_enabled == "true" else "false"
+            if args.cognito_domain:
+                values["LOOMY_COGNITO_DOMAIN"] = args.cognito_domain
+        if args.users_table:
+            values["LOOMY_USERS_TABLE"] = args.users_table
         write_private(Path("/run/loomy/deploy.env"), dotenv(values))
     except (subprocess.CalledProcessError, OSError, json.JSONDecodeError):
         raise SystemExit("Could not securely read or write deployment configuration") from None

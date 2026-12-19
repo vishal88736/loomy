@@ -25,6 +25,15 @@ Parameters:
   CognitoClientId:
     Type: String
     Default: ''
+  CognitoDomain:
+    Type: String
+    Default: ''
+  UsersTableName:
+    Type: String
+    Default: ''
+  GoogleAuthEnabled:
+    Type: String
+    Default: 'false'
 Conditions:
   CreateProvider: !Equals [!Ref ExistingProviderArn, '']
 Resources:
@@ -81,7 +90,10 @@ Resources:
                     --rivet-bucket '${RivetBucket}' --log-group '${LogGroup}' \
                     --public-origin '${PublicOrigin}' \
                     --cognito-user-pool-id '${CognitoUserPoolId}' \
-                    --cognito-client-id '${CognitoClientId}'
+                    --cognito-client-id '${CognitoClientId}' \
+                    --cognito-domain '${CognitoDomain}' \
+                    --google-auth-enabled '${GoogleAuthEnabled}' \
+                    --users-table '${UsersTableName}'
                   rm -f "$script"
                   report passed
                   trap - EXIT

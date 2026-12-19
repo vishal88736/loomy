@@ -47,7 +47,15 @@ export function readCookie(header: string | null | undefined, name: string): str
 }
 
 export type CognitoSettings = { region: string; userPoolId: string; clientId: string };
-export type VerifiedCognitoClaims = { issuer: string; sub: string; email?: string; name?: string; exp: number };
+export type VerifiedCognitoClaims = {
+  issuer: string;
+  sub: string;
+  email?: string;
+  name?: string;
+  picture?: string;
+  provider: "google" | "cognito";
+  exp: number;
+};
 
 const jwksCache = new Map<string, { keys: (JsonWebKey & { kid?: string })[]; expiresAt: number }>();
 
@@ -68,7 +76,11 @@ export async function verifyCognitoIdToken(token: string, config: CognitoSetting
   if (parts.length !== 3) return null;
   const [rawHeader, rawPayload, rawSignature] = parts;
   let header: { alg?: unknown; kid?: unknown };
-  let payload: { iss?: unknown; aud?: unknown; token_use?: unknown; sub?: unknown; exp?: unknown; nbf?: unknown; email?: unknown; name?: unknown };
+  let payload: {
+    iss?: unknown; aud?: unknown; token_use?: unknown; sub?: unknown;
+    exp?: unknown; nbf?: unknown; email?: unknown; name?: unknown;
+    picture?: unknown; identities?: unknown;
+  };
   try {
     header = JSON.parse(Buffer.from(rawHeader, "base64url").toString("utf8"));
     payload = JSON.parse(Buffer.from(rawPayload, "base64url").toString("utf8"));
@@ -98,11 +110,17 @@ export async function verifyCognitoIdToken(token: string, config: CognitoSetting
   } catch {
     return null;
   }
+  const hasGoogle = Array.isArray(payload.identities) && payload.identities.some(
+    (entry: unknown) => typeof entry === "object" && entry !== null &&
+      "providerName" in entry && String((entry as { providerName?: unknown }).providerName).toLowerCase() === "google",
+  );
   return {
     issuer,
     sub: payload.sub,
     email: typeof payload.email === "string" ? payload.email : undefined,
     name: typeof payload.name === "string" ? payload.name : undefined,
+    picture: typeof payload.picture === "string" ? payload.picture : undefined,
+    provider: hasGoogle ? "google" : "cognito",
     exp: payload.exp,
   };
 }

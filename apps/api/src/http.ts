@@ -7,9 +7,10 @@ import { z } from "zod";
 import type { registry } from "./actor.js";
 import type { BrowserSession, Artifact } from "@loomy/contracts";
 import { parseAvatar } from "@loomy/contracts/avatar";
-import { verifyOwner } from "./auth.js";
+import { verifyIdentity } from "./auth.js";
+import { syncUser } from "./users.js";
 import { dictate, audioClip } from "./dictation.js";
-import { limitMessage, planUsage } from "./usage.js";
+import { limitMessage, noPlanMessage, planUsage, resolveAllowance } from "./usage.js";
 import { terminal } from "./state.js";
 import { scheduleInput } from "./schedules.js";
 
@@ -105,12 +106,33 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
     if (url.pathname === "/health") return json({status: "ok"});
     try {
       if (!url.pathname.startsWith("/api/loomy/")) return notFound();
-      const ownerId = await verifyOwner(request.headers.get("authorization"), process.env, request.headers.get("cookie"));
-      if (!ownerId) return json({error:"Authentication required"}, 401);
+      const identity = await verifyIdentity(request.headers.get("authorization"), process.env, request.headers.get("cookie"));
+      if (!identity) return json({error:"Authentication required"}, 401);
+      const ownerId = identity.ownerId;
+      const userRecord = await syncUser(identity);
+      if (userRecord?.status === "suspended") return json({error:"Account suspended"}, 403);
       const owner = client.owner.getOrCreate([ownerId]);
+      if (userRecord) await owner.setAllowance(userRecord.weeklyTokenLimit);
       const path = url.pathname.split("/").slice(3);
       const [resource, botId, sub, id, action, itemId] = path;
       const method = request.method;
+      if (resource === "me" && path.length === 1 && method === "GET") {
+        return json(userRecord ? {
+          email: userRecord.email,
+          name: userRecord.name,
+          picture: userRecord.picture,
+          plan: userRecord.plan,
+          status: userRecord.status,
+          weeklyTokenLimit: userRecord.weeklyTokenLimit,
+        } : {
+          email: identity.email ?? "",
+          name: identity.name,
+          picture: identity.picture,
+          plan: "local",
+          status: "active",
+          weeklyTokenLimit: resolveAllowance({ usage: [] } as never),
+        });
+      }
       if (resource === "push") {
         if (path.length === 1 && method === "GET") return json({ publicKey: vapidDetails()?.publicKey ?? null });
         if (path.length === 2 && botId === "status" && method === "POST") {
@@ -147,7 +169,7 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
           const file = await audioClip(request);
           const admission = await owner.canDictate(botId);
           if (admission === null) return notFound();
-          if (!admission) return json({error:limitMessage}, 429);
+          if (!admission) return json({error:userRecord?.weeklyTokenLimit === 0 ? noPlanMessage : limitMessage}, 429);
           const {text, seconds} = await dictate(file);
           if (seconds > 0) await owner.recordDictation(botId, crypto.randomUUID(), seconds);
           return json({text});

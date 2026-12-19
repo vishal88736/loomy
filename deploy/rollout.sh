@@ -19,9 +19,11 @@ compose() {
 smoke() {
   local mode=
   if grep -q '^LOOMY_PASSWORD_TEST_ACCOUNT=' "$config"; then mode=--password-test; fi
-  local origin auth_mode
+  local origin auth_mode google_enabled
   origin=$(grep '^LOOMY_PUBLIC_ORIGIN=' "$config" | cut -d"'" -f2 || true)
   auth_mode=$(grep '^LOOMY_AUTH_MODE=' "$config" | cut -d"'" -f2 || true)
+  google_enabled=$(grep '^LOOMY_GOOGLE_AUTH_ENABLED=' "$config" | cut -d"'" -f2 || true)
+  if [[ "$auth_mode" == "cognito" && "$google_enabled" == "true" ]]; then auth_mode=cognito-google; fi
   LOOMY_PUBLIC_ORIGIN="${origin:-https://loomy.example.com}" SMOKE_AUTH_MODE="${auth_mode:-cognito}" bash deploy/smoke-production.sh "$mode"
 }
 

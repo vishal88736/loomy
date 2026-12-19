@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { SignIn } from "@/components/landing";
-import { authMode } from "@/lib/supabase/gate";
+import { authMode, cognitoConfig } from "@/lib/supabase/gate";
 import { currentAccount } from "@/lib/supabase/server";
 import { passwordTestAccount } from "@loomy/contracts/auth";
 import { connection } from "next/server";
@@ -12,8 +12,10 @@ export default async function SignInPage({ searchParams }: { searchParams: Promi
   if (session) redirect("/bots");
   const { error } = await searchParams;
   const mode = authMode();
+  const googleEnabled = mode === "cognito" && Boolean(cognitoConfig()?.googleEnabled);
   return <SignIn
     mode={mode}
+    googleEnabled={googleEnabled}
     passwordTestEnabled={mode === "oauth" && !!passwordTestAccount(process.env.LOOMY_PASSWORD_TEST_ACCOUNT)}
     notice={error === "google" ? "Sign-in did not finish." : undefined}
   />;

@@ -25,7 +25,9 @@ class PrepareEnvTest(unittest.TestCase):
         args = ["prepare-env", "--secret-arn", "secret", "--region", "ap-south-1", "--browser-id", "id",
                 "--artifacts-bucket", "files", "--rivet-bucket", "rivet", "--log-group", "logs",
                 "--public-origin", "https://loomy.example.com",
-                "--cognito-user-pool-id", "ap-south-1_abc", "--cognito-client-id", "client123"]
+                "--cognito-user-pool-id", "ap-south-1_abc", "--cognito-client-id", "client123",
+                "--cognito-domain", "loomy.auth.ap-south-1.amazoncognito.com",
+                "--users-table", "loomy-pilot-users"]
         secret = {name: "fixture" for name in module.REQUIRED_SECRET_KEYS}
         with patch("sys.argv", args), patch.object(module.subprocess, "run") as fetch, patch.object(module, "write_private") as write:
             fetch.return_value.stdout = json.dumps(secret)
@@ -35,6 +37,8 @@ class PrepareEnvTest(unittest.TestCase):
             self.assertIn("LOOMY_AUTH_MODE='cognito'", rendered)
             self.assertIn("LOOMY_MODEL_PROVIDER='bedrock'", rendered)
             self.assertIn("LOOMY_TOOL_PROVIDER='none'", rendered)
+            self.assertIn("LOOMY_USERS_TABLE='loomy-pilot-users'", rendered)
+            self.assertIn("LOOMY_DEFAULT_FREE_TOKENS='25000'", rendered)
             secret["LOOMY_VAPID_PRIVATE_KEY"] = "test-value"
             fetch.return_value.stdout = json.dumps(secret)
             module.main()

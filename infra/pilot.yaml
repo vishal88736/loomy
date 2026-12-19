@@ -43,6 +43,19 @@ Parameters:
     Type: String
     Default: ''
     Description: Optional EBS snapshot from an existing pilot (same region).
+  GoogleOAuthEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Set true once GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are supplied.
+  GoogleClientId:
+    Type: String
+    Default: ''
+    NoEcho: true
+  GoogleClientSecret:
+    Type: String
+    Default: ''
+    NoEcho: true
 Rules:
   RequireHostSecret:
     RuleCondition: !Equals [!Ref DeployHost, 'true']
@@ -53,6 +66,7 @@ Conditions:
   CreateHost: !Equals [!Ref DeployHost, 'true']
   RestoreState: !Not [!Equals [!Ref RestoreSnapshotId, '']]
   HasExpiry: !Not [!Equals [!Ref ExpiryDate, '']]
+  EnableGoogle: !And [!Equals [!Ref DeployHost, 'true'], !Equals [!Ref GoogleOAuthEnabled, 'true']]
 Resources:
   Artifacts:
     Type: AWS::S3::Bucket
@@ -294,6 +308,11 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:bedrock:*::foundation-model/*'
                   - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*'
               - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query, dynamodb:DeleteItem]
+                Resource:
+                  - !GetAtt UsersTable.Arn
+                  - !Sub '${UsersTable.Arn}/index/*'
+              - Effect: Allow
                 Action: [s3:ListBucket, s3:GetBucketLocation]
                 Resource: [!GetAtt RivetObjects.Arn, !GetAtt Artifacts.Arn]
               - Effect: Allow
@@ -419,9 +438,53 @@ Resources:
           RequireUppercase: true
           RequireNumbers: true
           RequireSymbols: true
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Condition: CreateHost
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${AWS::StackName}-users'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: ownerId, AttributeType: S}
+        - {AttributeName: email, AttributeType: S}
+      KeySchema:
+        - {AttributeName: ownerId, KeyType: HASH}
+      GlobalSecondaryIndexes:
+        - IndexName: email-index
+          KeySchema: [{AttributeName: email, KeyType: HASH}]
+          Projection: {ProjectionType: ALL}
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags: [{Key: Application, Value: loomy}]
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Condition: CreateHost
+    Properties:
+      Domain: !Sub 'loomy-${AWS::AccountId}'
+      UserPoolId: !Ref UserPool
+  GoogleIdentityProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: EnableGoogle
+    Properties:
+      UserPoolId: !Ref UserPool
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        client_id: !Ref GoogleClientId
+        client_secret: !Ref GoogleClientSecret
+        authorize_scopes: openid email profile
+      AttributeMapping:
+        email: email
+        name: name
+        picture: picture
   UserPoolClient:
     Type: AWS::Cognito::UserPoolClient
     Condition: CreateHost
+    DependsOn: Distribution
     Properties:
       ClientName: !Sub '${AWS::StackName}-web'
       UserPoolId: !Ref UserPool
@@ -429,6 +492,14 @@ Resources:
       ExplicitAuthFlows:
         - ALLOW_USER_PASSWORD_AUTH
         - ALLOW_REFRESH_TOKEN_AUTH
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs:
+        - !Sub 'https://${Distribution.DomainName}/auth/callback'
+      LogoutURLs:
+        - !Sub 'https://${Distribution.DomainName}/'
+      SupportedIdentityProviders: !If [EnableGoogle, [COGNITO, !Ref GoogleIdentityProvider], [COGNITO]]
       PreventUserExistenceErrors: ENABLED
       IdTokenValidity: 1
       AccessTokenValidity: 1
@@ -494,6 +565,18 @@ Outputs:
   CognitoClientId:
     Condition: CreateHost
     Value: !Ref UserPoolClient
+  CognitoDomain:
+    Condition: CreateHost
+    Value: !Sub '${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com'
+  GoogleRedirectUri:
+    Condition: CreateHost
+    Value: !Sub 'https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com/oauth2/idpresponse'
+  UsersTableName:
+    Condition: CreateHost
+    Value: !Ref UsersTable
+  GoogleOAuthEnabled:
+    Condition: CreateHost
+    Value: !Ref GoogleOAuthEnabled
   StateVolumeId:
     Condition: CreateHost
     Value: !Ref StateVolume
