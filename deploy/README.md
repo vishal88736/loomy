@@ -54,7 +54,7 @@ From the development app, check that a real browser can sign into a dedicated te
 
 ## Automatic production deployments
 
-A push to `main` must pass both verification jobs. The production job calls [.github/workflows/deploy.yml](../.github/workflows/deploy.yml) with only `id-token: write`. Pull requests and manual runs of Verify pilot run verification only. Main runs are serialized and GitHub can supersede pending runs. The host fetches the tip of main and rejects stale SHAs. Publish GitHub Releases manually for milestones.
+A push to `main` must pass both verification jobs. The production job calls [.github/workflows/deploy.yml](../.github/workflows/deploy.yml) with only `id-token: write`. Pull requests and manual runs verify without deploying by default. If a push event is missing, check the runs for that SHA first. To verify and deploy the current main revision manually, use `gh workflow run ci.yml --ref main -f deploy=true`. Both jobs must still pass. Main runs are serialized and GitHub can supersede pending runs. The host fetches the tip of main and rejects stale SHAs. Publish GitHub Releases manually for milestones.
 
 The separate `loomy-github-deploy` CloudFormation stack in Mumbai uses [infra/deploy.yaml](../infra/deploy.yaml). Supply the matching `loomy-pilot` outputs as parameters (identifiers only). On initial setup, supply ExistingProviderArn if the account already has GitHub OIDC. Preview stack changes with CAPABILITY_IAM before applying. Update the stack separately when its template or host changes.
 

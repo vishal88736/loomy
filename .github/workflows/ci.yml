@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy the verified main revision to production
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -83,7 +89,7 @@ jobs:
         run: docker compose -f deploy/compose.yaml down --volumes --remove-orphans
 
   deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'vishal88736/loomy'
+    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy)) && github.ref == 'refs/heads/main' && github.repository == 'vishal88736/loomy'
     needs: [test, stack]
     permissions:
       id-token: write

@@ -4,7 +4,7 @@ permissions: {}
 jobs:
   deploy:
     name: Deploy production
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'vishal88736/loomy'
+    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true')) && github.ref == 'refs/heads/main' && github.repository == 'vishal88736/loomy'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
