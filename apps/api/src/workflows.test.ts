@@ -781,6 +781,7 @@ describe("F02 persisted checkpoint recovery and reconciliation", () => {
         workflowId: snapExp.workflow.id, occurrenceId: "occ-exp", save: async () => {},
       });
       wfExp.createdAt = new Date(Date.now() - 120_000).toISOString();
+      wfExp.deadlineAt = new Date(Date.now() - 60_000).toISOString();
       const gateExp = wfExp.steps.find((s) => s.nodeId === "approval")!;
       const expired = await decideWorkflowGate({
         state: stateExp, connections, ownerId: "alice", botId: "b1",
@@ -815,6 +816,179 @@ describe("F02 persisted checkpoint recovery and reconciliation", () => {
       }, { requireInputs: true });
       expect(missingSheet.ok).toBe(false);
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("F02: enforces original deadline across async refresh, final persistence, and restart recovery", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loomy-f02-deadline-"));
+    const realNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+    try {
+      let writeCalls = 0;
+      let statusHook: (() => void) | undefined;
+      let loseResponse = false;
+      const connections = new ConnectionService(new FixtureStore(dir), {
+        startConnection: async () => ({ providerAccountId: "acct-s", connectLink: "https://connect.composio.dev/link/s" }),
+        status: async () => {
+          statusHook?.();
+          return "connected";
+        },
+        revoke: async () => {},
+        read: async () => [],
+        createDraft: async () => {},
+        proxy: async () => {
+          writeCalls += 1;
+          if (loseResponse) throw new Error("lost write response");
+          return { ok: true, ts: "1797690000.000100", channel: "C01234ABC" } as never;
+        },
+      });
+      await connections.connect("alice", "slack");
+      await connections.list("alice", "slack");
+
+      const graph: Omit<WorkflowVersion, "version" | "createdAt"> = {
+        name: "Deadline DAG",
+        nodes: [
+          { id: "t", kind: "trigger", label: "Start", config: {} },
+          { id: "g", kind: "approval", label: "Approve", config: {} },
+          { id: "s", kind: "action", label: "Slack", app: "slack", capability: "slack.message.post", config: { channel: "C01234ABC", text: "Hi" } },
+        ],
+        edges: [
+          { id: "e1", from: "t", fromOutput: "tick", to: "g", toInput: "trigger" },
+          { id: "e2", from: "g", fromOutput: "approved", to: "s", toInput: "content" },
+        ],
+      };
+
+      // 1. Recovery must honor original deadline (not grant a fresh 60s budget).
+      const recState = newOwnerState();
+      recState.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const recWf = createWorkflow(recState, "b1", graph)!;
+      recState.runs.push({ id: "r-rec", botId: "b1", prompt: "run", status: "running", createdAt: new Date(now).toISOString() });
+      const initialRec = await executeWorkflowRun({
+        state: recState, connections, ownerId: "alice", botId: "b1", runId: "r-rec",
+        workflowId: recWf.workflow.id, occurrenceId: "occ-rec-exp", maxRuntimeMs: 70, save: async () => {},
+      });
+      expect(initialRec.status).toBe("waiting");
+      // Simulate a crashed safe checkpoint whose original deadline already elapsed.
+      initialRec.status = "running";
+      initialRec.steps.find((s) => s.nodeId === "g")!.status = "pending";
+      now += 100;
+      const resumed = await executeWorkflowRun({
+        state: recState, connections, ownerId: "alice", botId: "b1", runId: "r-rec",
+        workflowId: recWf.workflow.id, occurrenceId: "occ-rec-exp", maxRuntimeMs: 60_000, save: async () => {},
+      });
+      expect(resumed.status).toBe("failed");
+      expect(recState.runs.find((r) => r.id === "r-rec")?.status).toBe("failed");
+      expect(writeCalls).toBe(0);
+
+      // 2. Expiry during delayed account refresh (70ms budget, +100ms status delay) -> 0 writes, failed.
+      const st2 = newOwnerState();
+      st2.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const wf2 = createWorkflow(st2, "b1", graph)!;
+      st2.runs.push({ id: "r-2", botId: "b1", prompt: "run", status: "running", createdAt: new Date(now).toISOString() });
+      const run2 = await executeWorkflowRun({
+        state: st2, connections, ownerId: "alice", botId: "b1", runId: "r-2",
+        workflowId: wf2.workflow.id, occurrenceId: "occ-2", maxRuntimeMs: 70, save: async () => {},
+      });
+      const g2 = run2.steps.find((s) => s.nodeId === "g")!;
+      statusHook = () => { now += 100; };
+      const expRefresh = await decideWorkflowGate({
+        state: st2, connections, ownerId: "alice", botId: "b1",
+        workflowId: wf2.workflow.id, workflowRunId: run2.id, approvalId: g2.approvalId!,
+        approved: true, maxRuntimeMs: 70, save: async () => {},
+      });
+      statusHook = undefined;
+      expect(writeCalls).toBe(0);
+      expect(expRefresh?.workflowRun.status).toBe("failed");
+      expect(st2.runs[0].status).toBe("failed");
+
+      // 3. Expiry during final provider validation inside respondApproval -> 0 writes, failed.
+      const st3 = newOwnerState();
+      st3.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const wf3 = createWorkflow(st3, "b1", graph)!;
+      st3.runs.push({ id: "r-3", botId: "b1", prompt: "run", status: "running", createdAt: new Date(now).toISOString() });
+      const run3 = await executeWorkflowRun({
+        state: st3, connections, ownerId: "alice", botId: "b1", runId: "r-3",
+        workflowId: wf3.workflow.id, occurrenceId: "occ-3", maxRuntimeMs: 70, save: async () => {},
+      });
+      const g3 = run3.steps.find((s) => s.nodeId === "g")!;
+      let statusCalls = 0;
+      statusHook = () => {
+        statusCalls += 1;
+        // Second status call happens inside respondApproval -> requireInTx!
+        if (statusCalls === 2) now += 100;
+      };
+      const expFinal = await decideWorkflowGate({
+        state: st3, connections, ownerId: "alice", botId: "b1",
+        workflowId: wf3.workflow.id, workflowRunId: run3.id, approvalId: g3.approvalId!,
+        approved: true, maxRuntimeMs: 70, save: async () => {},
+      });
+      statusHook = undefined;
+      expect(writeCalls).toBe(0);
+      expect(expFinal?.workflowRun.status).toBe("failed");
+
+      // 4. Expiry during save right before dispatch -> 0 writes, failed.
+      const st4 = newOwnerState();
+      st4.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const wf4 = createWorkflow(st4, "b1", graph)!;
+      st4.runs.push({ id: "r-4", botId: "b1", prompt: "run", status: "running", createdAt: new Date(now).toISOString() });
+      const run4 = await executeWorkflowRun({
+        state: st4, connections, ownerId: "alice", botId: "b1", runId: "r-4",
+        workflowId: wf4.workflow.id, occurrenceId: "occ-4", maxRuntimeMs: 70, save: async () => {},
+      });
+      const g4 = run4.steps.find((s) => s.nodeId === "g")!;
+      let bumpedInSave = false;
+      const expSave = await decideWorkflowGate({
+        state: st4, connections, ownerId: "alice", botId: "b1",
+        workflowId: wf4.workflow.id, workflowRunId: run4.id, approvalId: g4.approvalId!,
+        approved: true, maxRuntimeMs: 70, save: async () => { if (!bumpedInSave) { bumpedInSave = true; now += 100; } },
+      });
+      expect(writeCalls).toBe(0);
+      expect(expSave?.workflowRun.status).toBe("failed");
+
+      // 5. Timely approval executes once; post-dispatch lost response stays uncertain/interrupted.
+      const st5 = newOwnerState();
+      st5.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const wf5 = createWorkflow(st5, "b1", graph)!;
+      st5.runs.push({ id: "r-5", botId: "b1", prompt: "run", status: "running", createdAt: new Date(now).toISOString() });
+      const run5 = await executeWorkflowRun({
+        state: st5, connections, ownerId: "alice", botId: "b1", runId: "r-5",
+        workflowId: wf5.workflow.id, occurrenceId: "occ-5", maxRuntimeMs: 5_000, save: async () => {},
+      });
+      const g5 = run5.steps.find((s) => s.nodeId === "g")!;
+      loseResponse = true;
+      const lost = await decideWorkflowGate({
+        state: st5, connections, ownerId: "alice", botId: "b1",
+        workflowId: wf5.workflow.id, workflowRunId: run5.id, approvalId: g5.approvalId!,
+        approved: true, maxRuntimeMs: 5_000, save: async () => {},
+      });
+      expect(writeCalls).toBe(1);
+      expect(lost?.status).toBe("uncertain");
+      expect(lost?.workflowRun.status).toBe("interrupted");
+      expect(st5.runs[0].status).toBe("interrupted");
+      loseResponse = false;
+
+      // 6. Denial remains available after expiry with zero writes.
+      const st6 = newOwnerState();
+      st6.bots.push({ id: "b1", name: "Ops", instructions: "", createdAt: "" });
+      const wf6 = createWorkflow(st6, "b1", graph)!;
+      st6.runs.push({ id: "r-6", botId: "b1", prompt: "run", status: "running", createdAt: new Date(now).toISOString() });
+      const run6 = await executeWorkflowRun({
+        state: st6, connections, ownerId: "alice", botId: "b1", runId: "r-6",
+        workflowId: wf6.workflow.id, occurrenceId: "occ-6", maxRuntimeMs: 70, save: async () => {},
+      });
+      now += 100;
+      const g6 = run6.steps.find((s) => s.nodeId === "g")!;
+      const denied = await decideWorkflowGate({
+        state: st6, connections, ownerId: "alice", botId: "b1",
+        workflowId: wf6.workflow.id, workflowRunId: run6.id, approvalId: g6.approvalId!,
+        approved: false, maxRuntimeMs: 70, save: async () => {},
+      });
+      expect(writeCalls).toBe(1);
+      expect(denied?.status).toBe("denied");
+    } finally {
+      Date.now = realNow;
       await rm(dir, { recursive: true, force: true });
     }
   });

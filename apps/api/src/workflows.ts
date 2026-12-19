@@ -562,7 +562,12 @@ async function advanceWorkflowSteps(params: {
       step.status = "failed";
       step.error = "Workflow runtime limit exceeded.";
       wfRun.status = "failed";
+      wfRun.finishedAt = new Date().toISOString();
       markDependentsSkipped(wfRun.steps, version.edges, nodeId);
+      if (hostRun) {
+        emit(state, hostRun.id, { type: "error", code: "provider_timeout", message: step.error });
+        setStatus(state, hostRun, "failed");
+      }
       await save();
       break;
     }
@@ -759,6 +764,16 @@ async function advanceWorkflowSteps(params: {
   return wfRun;
 }
 
+/** Preserve the original run deadline across async waits and runner restarts. */
+function resolveRunDeadline(wfRun: WorkflowRun, fallbackMs: number): number {
+  if (wfRun.deadlineAt) {
+    const parsed = Date.parse(wfRun.deadlineAt);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const created = Date.parse(wfRun.createdAt);
+  return Number.isFinite(created) ? created + fallbackMs : Date.now() + fallbackMs;
+}
+
 /** Execute a validated workflow DAG in dependency order, persisting every step before releasing dependents. */
 export async function executeWorkflowRun(params: {
   state: OwnerState;
@@ -840,10 +855,11 @@ export async function executeWorkflowRun(params: {
       botId,
       runId: existing.runId,
       save,
-      deadline: Date.now() + maxRuntimeMs,
+      deadline: resolveRunDeadline(existing, maxRuntimeMs),
     });
   }
 
+  const nowMs = Date.now();
   const wfRun: WorkflowRun = {
     id: randomUUID(),
     workflowId,
@@ -862,7 +878,8 @@ export async function executeWorkflowRun(params: {
         idempotencyKey: `${occurrenceId}:${workflowId}:v${version.version}:${nodeId}`,
       };
     }),
-    createdAt: new Date().toISOString(),
+    createdAt: new Date(nowMs).toISOString(),
+    deadlineAt: new Date(nowMs + maxRuntimeMs).toISOString(),
   };
   state.workflowRuns!.push(wfRun);
   workflow.lastRunId = wfRun.id;
@@ -957,8 +974,7 @@ export async function decideWorkflowGate(params: {
   if (wf.currentVersion !== wfRun.version) {
     return failGate("stale", `Workflow was updated to v${wf.currentVersion}; request a fresh approval before running.`, gate.nodeId);
   }
-  const createdMs = Date.parse(wfRun.createdAt);
-  const runDeadline = Number.isFinite(createdMs) ? createdMs + maxRuntimeMs : Date.now() + maxRuntimeMs;
+  const runDeadline = resolveRunDeadline(wfRun, maxRuntimeMs);
   if (Date.now() > runDeadline) {
     return failGate("failed", "Workflow expired before approval could execute.", gate.nodeId);
   }

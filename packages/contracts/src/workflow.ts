@@ -135,6 +135,7 @@ export type WorkflowRun = {
   status: "running" | "waiting" | "completed" | "failed" | "cancelled" | "interrupted";
   steps: StepRun[];
   createdAt: string;
+  deadlineAt?: string;
   finishedAt?: string;
 };
 
