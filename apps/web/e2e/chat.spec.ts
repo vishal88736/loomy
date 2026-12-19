@@ -853,17 +853,24 @@ test.describe("mobile navigation", () => {
 test("Gmail authorization, refresh and disconnect in the app dialog", async ({ page }) => {
   const gmail = { id: "test-gmail", app: "gmail" };
   const connectLink = "https://example.com/authorize";
-  let pending = true;
-  await page.route("**/api/loomy/connections", (route) => route.fulfill({
-    json: [pending ? { ...gmail, status: "pending", connectLink } : { ...gmail, status: "connected" }],
+  let status: "pending" | "connected" | "revoked" = "pending";
+  await page.route("**/api/loomy/catalog", (route) => route.fulfill({
+    json: [{
+      id: "gmail", displayName: "Gmail", toolkitSlug: "gmail",
+      description: "Read inbox previews and create approved unsent drafts.", icon: "gmail",
+      requiredScopes: [], capabilities: [], enabled: true,
+      connections: [{ ...gmail, status, ...(status === "pending" ? { connectLink } : {}) }],
+    }],
   }));
-  await page.route("**/api/loomy/connections/test-gmail/revoke", (route) =>
-    route.fulfill({ json: { ...gmail, status: "revoked" } }));
+  await page.route("**/api/loomy/connections/test-gmail/revoke", (route) => {
+    status = "revoked";
+    return route.fulfill({ json: { ...gmail, status: "revoked" } });
+  });
   await signIn(page);
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Connect apps" });
   await expect(dialog.getByRole("link", { name: "Authorize Gmail" })).toHaveAttribute("href", connectLink);
-  pending = false;
+  status = "connected";
   await dialog.getByRole("button", { name: "Check connection" }).click();
   await expect(dialog.getByText("1 connected")).toBeVisible();
   await dialog.getByRole("button", { name: "Disconnect" }).click();

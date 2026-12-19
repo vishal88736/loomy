@@ -17,6 +17,7 @@ git config user.name Test
 mkdir -p deploy apps/web
 echo 'echo smoke >> "$log"' > deploy/smoke-production.sh
 echo 'echo full >> "$log"' > deploy/deploy-host.sh
+echo 'echo "${FAKE_SECRET:-existing}" > "$config"' > deploy/prepare-env.py
 git add .
 git commit -qm initial
 old=$(git rev-parse HEAD)
@@ -87,10 +88,11 @@ command grep -q 'up --build --no-deps .* web' "$log"
 test "$(cat "$fixture/deploy.env")" = existing
 
 # Low disk triggers full cache cleanup. A subsequent smoke failure can still roll back.
+# Even when prepare-env.py is unchanged, secrets are refreshed and rolled back on failure.
 echo 1024 > "$fixture/free"
 after_prune=12582912
 echo "$broken" > .git/FETCH_HEAD
-if bash "$script" "$broken"; then exit 1; fi
+if FAKE_SECRET=rotated bash "$script" "$broken"; then exit 1; fi
 test "$(command grep -c '^builder prune --all --force$' "$log")" = 1
 test "$(git rev-parse HEAD)" = "$web"
 command grep -q '^full$' "$log"
@@ -100,10 +102,15 @@ command grep -q 'up --no-build --wait' "$log"
 test "$(command grep -c '^smoke$' "$log")" = 3
 # Failed deployment restores the previous environment. A good retry keeps the new one.
 test "$(cat "$fixture/deploy.env")" = existing
-test "$(command grep -c '^refresh$' "$log")" = 1
+test "$(command grep -c '^refresh$' "$log")" = 2
+# A secret rotation with an unchanged prepare-env.py must still refresh deploy.env.
+echo "$web" > .git/FETCH_HEAD
+FAKE_SECRET=rotated bash "$script" "$web"
+test "$(cat "$fixture/deploy.env")" = rotated
+test "$(command grep -c '^refresh$' "$log")" = 3
 echo "$renderer" > .git/FETCH_HEAD
 bash "$script" "$renderer"
 test "$(cat "$fixture/deploy.env")" = rendered
-test "$(command grep -c '^refresh$' "$log")" = 2
+test "$(command grep -c '^refresh$' "$log")" = 4
 test -z "$(find "$fixture" -name 'deploy.env.*')"
 echo 'Rollout checks passed.'

@@ -6,7 +6,7 @@ test("home stays public and Get started opens chat after sign-in", async ({ page
   await expect(page.getByRole("heading", { level: 1 })).toHaveAccessibleName("Your own little team of bots.");
   await expect(page.getByText("Open source, fast alternative to Grok bot.", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("link", { name: "GitHub" })).toHaveAttribute("href", "https://github.com/vishal88736/loomy");
+  await expect(page.getByRole("link", { name: "GitHub", exact: true })).toHaveAttribute("href", "https://github.com/vishal88736/loomy");
   await expect(page.locator('input[type="password"], input[type="email"]')).toHaveCount(0);
   await expect(page.getByRole("form", { name: "Answer question" })).toBeVisible();
   await page.getByRole("link", { name: "Get started" }).first().click();
@@ -101,7 +101,7 @@ test("Meadow has working examples and mobile navigation", async ({ page }) => {
   await sky.click();
   await expect(sky).toHaveAttribute("aria-pressed", "true");
   await page.getByRole("button", { name: "Open menu" }).click();
-  await expect(page.getByRole("link", { name: "GitHub" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "GitHub", exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Meet the bots" }).click();
   await page.getByRole("link", { name: "Try the Research bot" }).click();
   await page.getByRole("button", { name: "Show the details" }).click();

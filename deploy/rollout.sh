@@ -72,16 +72,18 @@ rollback() {
 
 trap rollback EXIT
 git checkout --detach "$target"
-# A changed renderer can introduce new secrets even when the host has a cached environment.
-if ! git diff --quiet "$previous" "$target" -- deploy/prepare-env.py; then
-  snapshot=$(mktemp "$config.XXXXXX")
-  cp "$config" "$snapshot"
-  backup=$snapshot
-  python3 deploy/prepare-env.py "$@"
-  test "$(stat -c %a "$config")" = 600
-fi
-# Only skip the API build when the shared workspace and dependency manifests are unchanged.
-if git diff --quiet "$previous" "$target" -- . ':(exclude)apps/web/**' ':(exclude)docs/**' ':(exclude)README.md' ':(exclude).github/**' &&
+# Always snapshot and refresh private environment so rotated or newly added secrets
+# take effect even when deploy/prepare-env.py is unchanged.
+snapshot=$(mktemp "$config.XXXXXX")
+cp "$config" "$snapshot"
+backup=$snapshot
+python3 deploy/prepare-env.py "$@"
+test "$(stat -c %a "$config")" = 600
+env_changed=0
+if ! cmp -s "$backup" "$config"; then env_changed=1; fi
+# Only skip the API build when the shared workspace, dependency manifests, and rendered env are unchanged.
+if [[ "$env_changed" -eq 0 ]] &&
+   git diff --quiet "$previous" "$target" -- . ':(exclude)apps/web/**' ':(exclude)docs/**' ':(exclude)README.md' ':(exclude).github/**' &&
    git diff --quiet "$previous" "$target" -- apps/web/package.json; then
   compose up --build --no-deps --wait --wait-timeout 180 web
 else
