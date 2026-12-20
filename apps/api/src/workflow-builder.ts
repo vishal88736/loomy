@@ -1,7 +1,7 @@
 /** Convert model-selected catalog operations or arbitrary DAGs into typed drafts with per-write approval gates. */
 import type { AppId, CapabilityId, WorkflowDraftBody, WorkflowEdge, WorkflowNode, WorkflowNodeKind } from "@loomy/contracts";
 import { CAPABILITY_BY_ID, isCapabilityId, isGitHubRepository, REAL_APPS } from "@loomy/contracts/apps";
-import { operationFields, parseSheetRowValues, portsForNode, validateWorkflowGraph } from "@loomy/contracts/workflow";
+import { operationFields, outputReference, parseSheetRowValues, portsForNode, typesCompatible, validateWorkflowGraph } from "@loomy/contracts/workflow";
 
 export type AppConnectionStatus = "connected" | "revoked" | "disconnected";
 
@@ -312,48 +312,27 @@ function defaultPortsForEdge(
 ): { fromOutput: string; toInput: string } {
   const outPorts = portsForNode(fromNode).outputs;
   const inPorts = portsForNode(toNode).inputs;
-  const fromOutput = requestedOut && outPorts[requestedOut]
+  const fromOutput = requestedOut && Object.hasOwn(outPorts, requestedOut)
     ? requestedOut
     : fromNode.kind === "trigger" ? "tick"
       : fromNode.kind === "approval" ? "approved"
         : fromNode.kind === "summarize" ? "text"
-          : Object.keys(outPorts).find((port) => port !== "result") ?? "result";
-
-  if (requestedIn && inPorts[requestedIn] && !usedInputs.has(requestedIn)) {
-    return { fromOutput, toInput: requestedIn };
+          : Object.keys(outPorts)[0];
+  const available = (port: string) => Object.hasOwn(inPorts, port) && !usedInputs.has(port) &&
+    typesCompatible(outPorts[fromOutput], inPorts[port]);
+  if (requestedIn && available(requestedIn)) return { fromOutput, toInput: requestedIn };
+  if (available(fromOutput)) return { fromOutput, toInput: fromOutput };
+  if (fromNode.kind === "trigger" && available("trigger")) return { fromOutput, toInput: "trigger" };
+  if (toNode.kind === "approval" && outPorts[fromOutput] === "text" && available("preview")) {
+    return { fromOutput, toInput: "preview" };
   }
-  if (toNode.kind === "approval") {
-    const outType = outPorts[fromOutput];
-    const preferred = fromNode.kind === "trigger"
-      ? ["trigger", "input"]
-      : outType === "text"
-        ? ["preview", "text", "input"]
-        : ["input", "preview", "text"];
-    const pick = preferred.find((port) => !usedInputs.has(port));
-    return { fromOutput, toInput: pick ?? "input" };
-  }
-  if (toNode.kind === "summarize") {
-    const preferred = [fromOutput, "events", "files", "messages", "repos", "issues", "pulls", "tasks", "contacts", "spaces", "pages", "photos", "items", "text", "input"];
-    for (const candidate of preferred) {
-      if (inPorts[candidate] && !usedInputs.has(candidate)) {
-        return { fromOutput, toInput: candidate };
-      }
-    }
-    for (let i = 1; i <= 12; i++) {
-      const slot = `input${i}`;
-      if (inPorts[slot] && !usedInputs.has(slot)) return { fromOutput, toInput: slot };
-    }
-  }
-  const exactMatch = Object.keys(inPorts).find((port) => port === fromOutput && !usedInputs.has(port));
-  if (exactMatch) return { fromOutput, toInput: exactMatch };
-  if (fromNode.kind === "approval" && inPorts.approved && !usedInputs.has("approved")) {
-    return { fromOutput, toInput: "approved" };
-  }
-  if (fromNode.kind === "trigger" && inPorts.trigger && !usedInputs.has("trigger")) {
-    return { fromOutput, toInput: "trigger" };
-  }
-  const fallbackIn = Object.keys(inPorts).find((port) => !usedInputs.has(port)) ?? "input";
-  return { fromOutput, toInput: fallbackIn };
+  // For repeated fields (two message lists, for example), keep the source object's
+  // own keys. Assigning the next unused semantic port would relabel or lose data.
+  const generic = Object.keys(inPorts).find(port => inPorts[port] === "any" && !usedInputs.has(port));
+  if (generic) return {
+    fromOutput: !requestedOut && outPorts.result ? "result" : fromOutput, toInput: generic,
+  };
+  return { fromOutput, toInput: Object.keys(inPorts).find(available) ?? "input" };
 }
 
 /** Assign clean layered topological (x, y) coordinates so arbitrary fan-out/fan-in graphs never overlap. */
@@ -550,6 +529,19 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
   const reposNode = readNodes.find((n) => n.capability === "github.repos.list");
   const pickerNode = readNodes.find((n) => n.capability === "photos.pick");
 
+  // A reference is also a dependency. Do not add shortcuts across explicit
+  // mappings or approval gates. The validator still rejects cycles and unknown ids.
+  for (const node of [...readNodes, ...writeNodes]) {
+    if (hasIncoming(node.id)) continue;
+    const refs = new Set(Object.values(node.config).flat().flatMap(value =>
+      typeof value === "string" ? Array.from(value.matchAll(outputReference), match => match[1].split(".")[0]) : [],
+    ));
+    for (const id of refs) {
+      const source = nodeMap.get(id);
+      if (source) connect(source, node);
+    }
+  }
+
   for (const node of readNodes) {
     if (hasIncoming(node.id)) continue;
     if (reposNode && (node.capability === "github.issues.list" || node.capability === "github.pulls.list") && !String(node.config.repo ?? "").trim()) {
@@ -610,68 +602,58 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
     while (nodeMap.has(`gate_${gateSeq}`)) gateSeq++;
     return `gate_${gateSeq++}`;
   };
-  const usedGateOnce = new Set<string>();
   const splicedWriteTargets = new Set<string>();
   for (const edge of workingEdges) {
-    // Drop edges that terminate at a shared approval node; its upstream parents are wired into each split gate below.
     if (sharedGateIds.has(edge.to)) continue;
-    const fromNode = nodeMap.get(edge.from)!;
     const toNode = nodeMap.get(edge.to)!;
     const cap = toNode.kind === "action" && toNode.capability ? CAPABILITY_BY_ID.get(toNode.capability) : undefined;
     if (!cap?.requiresApproval) {
       if (sharedGateIds.has(edge.from)) {
-        const parents = incomingByNode.get(edge.from) ?? [];
-        for (const parentEdge of parents) {
-          finalEdges.push({ ...parentEdge, id: `${parentEdge.id}_${edge.id}`, to: edge.to, toInput: edge.toInput });
+        for (const parent of incomingByNode.get(edge.from) ?? []) {
+          finalEdges.push({ ...parent, id: `${parent.id}_${edge.id}`, to: edge.to, toInput: edge.toInput });
         }
       } else {
         finalEdges.push(edge);
       }
       continue;
     }
-    const alreadyDedicatedGate = fromNode.kind === "approval" && !sharedGateIds.has(fromNode.id) && !usedGateOnce.has(fromNode.id);
-    if (alreadyDedicatedGate) {
-      usedGateOnce.add(fromNode.id);
-      finalEdges.push({ ...edge, fromOutput: "approved", toInput: "approved" });
-      continue;
-    }
-    // Splice a new private approval gate between the upstream node (or shared gate's parent) and the write action.
-    const gateId = allocatedGateId();
-    const gateNode: WorkflowNode = {
-      id: gateId,
-      kind: "approval",
-      label: `Approve ${toNode.label}`,
-      config: {},
-    };
-    nodeMap.set(gateId, gateNode);
-    finalNodes.push(gateNode);
+    // Process a write just once, even if the model drew several incoming edges.
+    // Combine its parents before staging the preview so no input bypasses consent.
     if (splicedWriteTargets.has(toNode.id)) continue;
     splicedWriteTargets.add(toNode.id);
-    const parentEdges = sharedGateIds.has(fromNode.id) ? (incomingByNode.get(fromNode.id) ?? []) : [edge];
-    const gateUsedInputs = new Set<string>();
-    for (const parentEdge of parentEdges) {
-      const parentNode = nodeMap.get(parentEdge.from)!;
-      const outType = portsForNode(parentNode).outputs[parentEdge.fromOutput];
-      const upstreamPort = parentNode.kind === "trigger"
-        ? (gateUsedInputs.has("trigger") ? "input" : "trigger")
-        : outType === "text" && !gateUsedInputs.has("preview")
-          ? "preview"
-          : (["input", "text", "preview"].find((p) => !gateUsedInputs.has(p)) ?? "input");
-      gateUsedInputs.add(upstreamPort);
-      finalEdges.push({
-        id: `${parentEdge.id}_${gateId}_in`,
-        from: parentNode.id,
-        fromOutput: parentEdge.fromOutput,
-        to: gateId,
-        toInput: upstreamPort,
-      });
+    const incoming = incomingByNode.get(toNode.id)!;
+    const dedicated = incoming.filter(e => nodeMap.get(e.from)?.kind === "approval" && !sharedGateIds.has(e.from));
+    if (dedicated.length > 1) return { ok: false, errors: [`Use one approval gate for "${toNode.label}".`] };
+    const gateId = dedicated[0]?.from ?? allocatedGateId();
+    if (!dedicated.length) {
+      const gate: WorkflowNode = { id: gateId, kind: "approval", label: ("Approve " + toNode.label).slice(0, 120), config: {} };
+      nodeMap.set(gateId, gate);
+      finalNodes.push(gate);
+    }
+    const parents = incoming.filter(e => e.from !== gateId).flatMap(e =>
+      sharedGateIds.has(e.from) ? incomingByNode.get(e.from) ?? [] : [e],
+    );
+    const addInput = (source: WorkflowNode, target: WorkflowNode, requestedOut?: string) => {
+      const used = ensureUsed(target.id);
+      const ports = defaultPortsForEdge(source, target, used, requestedOut);
+      used.add(ports.toInput);
+      finalEdges.push({ id: `e${edgeSeq++}_in`, from: source.id, to: target.id, ...ports });
+    };
+    const gate = nodeMap.get(gateId)!;
+    if (parents.length > 1) {
+      let joinId = "summary_" + gateSeq++;
+      while (nodeMap.has(joinId)) joinId = "summary_" + gateSeq++;
+      const join: WorkflowNode = { id: joinId, kind: "summarize", label: "Summarize", config: {} };
+      finalNodes.push(join);
+      nodeMap.set(joinId, join);
+      for (const parent of parents) addInput(nodeMap.get(parent.from)!, join);
+      addInput(join, gate);
+    } else if (parents.length) {
+      addInput(nodeMap.get(parents[0].from)!, gate, parents[0].fromOutput);
     }
     finalEdges.push({
-      id: `${edge.id}_out`,
-      from: gateId,
-      fromOutput: "approved",
-      to: toNode.id,
-      toInput: "approved",
+      id: dedicated[0]?.id ?? `e${edgeSeq++}_out`,
+      from: gateId, fromOutput: "approved", to: toNode.id, toInput: "approved",
     });
   }
 
@@ -683,7 +665,7 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
   const check = validateWorkflowGraph({ nodes: finalNodes, edges: finalEdges, cron, timezone }, { requireInputs: false });
   if (!check.ok) return { ok: false, errors: check.errors };
 
-  const laidOut = layoutWorkflowNodes(finalNodes, finalEdges, check.order);
+  const laidOut = layoutWorkflowNodes(check.order.map(id => nodeMap.get(id)!), finalEdges, check.order);
   const draft: WorkflowDraftBody = {
     name,
     ...(cron ? { cron } : {}),

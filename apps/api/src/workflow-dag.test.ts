@@ -82,6 +82,88 @@ async function runAllGates(
 describe("15-app connected DAG compilation and execution matrix", () => {
   const coveredApps = new Set<AppId>();
 
+  test("one digest can combine the actual results of every app in any order", async () => {
+    const env = await makeFixtureEnv();
+    const config: Partial<Record<CapabilityId, Record<string, string>>> = {
+      "drive.search": { query: "budget" },
+      "docs.read": { documentId: "doc_123" },
+      "sheets.read": { spreadsheetId: "sheet_123", range: "Sheet1!A1:B2" },
+      "slides.read": { presentationId: "deck_123" },
+      "meet.read": { spaceId: "abc-defg-hij" },
+      "photos.get_selection": { sessionId: env.sessionId },
+      "contacts.search": { query: "Demo" },
+      "forms.read": { formId: "form_123" },
+      "slack.thread.read": { channel: "C012345", threadTs: "12345.123456" },
+      "notion.pages.search": { query: "notes" },
+    };
+    const reads = REAL_APPS.map(app => {
+      const cap = app.capabilities.find(c => c.kind === "read" && c.id !== "photos.pick")!;
+      return { id: app.id, kind: "action" as const, capability: cap.id, config: config[cap.id] };
+    });
+    for (const order of [reads, [...reads].reverse()]) {
+      const compiled = compileWorkflowGraph({ nodes: [...order, { id: "digest", kind: "summarize" }] });
+      expect(compiled.ok ? compiled.missingInputs : compiled.errors).toEqual([]);
+      if (!compiled.ok) throw new Error("Expected a connected graph");
+      const snap = createWorkflow(env.state, env.botId, compiled.draft)!;
+      const { wfRun, approvedTargets } = await runAllGates(env, snap.workflow.id, snap.workflow.id);
+      expect(approvedTargets).toEqual([]);
+      expect(wfRun.status).toBe("completed");
+      for (const app of REAL_APPS) {
+        expect(wfRun.steps.find(step => step.nodeId === app.id), app.id).toMatchObject({ status: "completed", attempt: 1 });
+      }
+      const digest = (wfRun.steps.at(-1)?.output as { text: string }).text;
+      for (const sample of [
+        "Welcome to the demo inbox", "Project brief", "Sample document content", "Demo row", "Overview",
+        "Product roadmap sync", "abc-defg-hij", "sample.jpg", "Review release checklist", "Demo Contact",
+        "Satisfaction?", "Demo Team", "Sample Slack thread message.", "acme/demo-repo", "Meeting notes",
+      ]) expect(digest, sample).toContain(sample);
+    }
+  });
+
+  test("several reads feeding a write share a single approval with all source results", async () => {
+    const env = await makeFixtureEnv();
+    const compiled = compileWorkflowGraph({
+      nodes: [
+        { id: "inbox", kind: "action", capability: "gmail.read" },
+        { id: "drive", kind: "action", capability: "drive.search", config: { query: "profit" } },
+        { id: "doc", kind: "action", capability: "docs.create" },
+      ],
+      edges: [{ from: "inbox", to: "doc" }, { from: "drive", to: "doc" }],
+    });
+    if (!compiled.ok) throw new Error(compiled.errors.join(" "));
+    expect(compiled.draft.nodes.filter(n => n.kind === "approval")).toHaveLength(1);
+    const snap = createWorkflow(env.state, env.botId, compiled.draft)!;
+    const { wfRun, approvedTargets } = await runAllGates(env, snap.workflow.id, "combined");
+    expect(approvedTargets).toEqual(["doc"]);
+    const text = (wfRun.steps.find(s => s.nodeId === "doc")?.input as { text: string }).text;
+    expect(text).toContain("Welcome to the demo inbox");
+    expect(text).toContain("Project brief (profit)");
+  });
+
+  test("a missing edge for an explicit output reference binds the correct dependencies", () => {
+    const compiled = compileWorkflowGraph({ nodes: [
+      { id: "search", kind: "action", capability: "drive.search", config: { query: "report" } },
+      { id: "report", kind: "action", capability: "docs.read", config: { documentId: "{{search.files.0.id}}" } },
+      { id: "post", kind: "action", capability: "slack.message.post", config: { channel: "C123456", text: "{{report.text}}" } },
+    ] });
+    if (!compiled.ok) throw new Error(compiled.errors.join(" "));
+    expect(compiled.missingInputs).toEqual([]);
+    expect(compiled.draft.edges).toContainEqual(expect.objectContaining({ from: "search", to: "report" }));
+    expect(compiled.order).toEqual(["trigger", "search", "report", "gate_1", "post"]);
+  });
+
+  test("every app can have its own approved action in a single bounded graph", () => {
+    const compiled = compileWorkflowGraph({
+      nodes: REAL_APPS.map(app => ({
+        id: app.id, kind: "action", capability: app.capabilities.find(c => c.requiresApproval)!.id,
+      })),
+    });
+    if (!compiled.ok) throw new Error(compiled.errors.join(" "));
+    const gates = compiled.draft.nodes.filter(n => n.kind === "approval");
+    expect(gates).toHaveLength(REAL_APPS.length);
+    for (const gate of gates) expect(compiled.draft.edges.filter(e => e.from === gate.id)).toHaveLength(1);
+  });
+
   test("Workflow A: GitHub repos -> issues + pulls -> summarize -> Docs + Sheets + Slack (with sibling survival on deny)", async () => {
     const env = await makeFixtureEnv();
     const compiled = compileWorkflowGraph({

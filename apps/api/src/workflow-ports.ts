@@ -162,13 +162,13 @@ export function summarizeUpstream(upstream: Record<string, unknown>): string {
       parts.push(`Slides (${key}): ${lines || "None"}`);
       continue;
     }
-    const questions = obj?.questions ? asArray(value, "questions") : undefined;
+    const questions = key === "questions" || obj?.questions ? asArray(value, "questions") : undefined;
     if (questions) {
       const lines = questions.map((q) => formatRecordEntry(q, ["title"])).filter(Boolean).join("; ");
       parts.push(`Form questions (${key}): ${lines || "None"}`);
       continue;
     }
-    const photos = key === "photos" ? asArray(value, "items") : obj?.items ? asArray(value, "items") : undefined;
+    const photos = key === "photos" || key === "items" || obj?.items ? asArray(value, "items") : undefined;
     if (photos) {
       const lines = photos.map((p) => formatRecordEntry(p, ["filename", "title", "name", "id"])).filter(Boolean).join(", ");
       parts.push(`Items (${key}): ${lines || "None"}`);

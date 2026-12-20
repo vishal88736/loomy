@@ -168,6 +168,7 @@ export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): N
         messages: "items", repos: "items", issues: "items", pulls: "items",
         contacts: "items", tasks: "items", spaces: "items", pages: "items",
         photos: "items", form: "any", doc: "text", sheet: "items", slides: "items",
+        values: "items", questions: "items", summary: "text",
       },
       outputs: { text: "text", summary: "text" },
     };
@@ -195,10 +196,13 @@ export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): N
     case "docs.read":
       return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { text: "text", result: "any" } };
     case "sheets.read":
+      return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { values: "items", items: "items", text: "text", result: "any" } };
     case "slides.read":
+      return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { slides: "items", items: "items", text: "text", result: "any" } };
     case "forms.read":
+      return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { questions: "items", items: "items", text: "text", result: "any" } };
     case "forms.summarize":
-      return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { items: "items", text: "text", result: "any" } };
+      return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { summary: "text", items: "items", text: "text", result: "any" } };
     case "meet.read":
       return { inputs: { trigger: "schedule", input: "any" }, outputs: { space: "any", result: "any" } };
     case "photos.pick":
@@ -226,7 +230,8 @@ export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): N
   }
 }
 
-function typesCompatible(outType: WorkflowDataType, inType: WorkflowDataType, edgeType?: WorkflowDataType): boolean {
+/** Use the same port compatibility rules for automatic wiring and validation. */
+export function typesCompatible(outType: WorkflowDataType, inType: WorkflowDataType, edgeType?: WorkflowDataType): boolean {
   if (edgeType && edgeType !== "any") {
     if (outType !== "any" && outType !== edgeType) return false;
     if (inType !== "any" && inType !== edgeType) return false;
@@ -305,7 +310,8 @@ export type WorkflowSnapshot = {
   missingInputs?: string[];
 };
 
-export const WORKFLOW_LIMITS = { maxNodes: 25, maxEdges: 40 } as const;
+// Leave room for a trigger, a summary and a dedicated approval for every app's write.
+export const WORKFLOW_LIMITS = { maxNodes: 32, maxEdges: 40 } as const;
 
 export type GraphValidation =
   | { ok: true; order: string[]; missingInputs: string[] }
