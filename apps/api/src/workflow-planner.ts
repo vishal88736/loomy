@@ -1,8 +1,8 @@
 /** Deterministic natural-language workflow planner and timezone day-window calculation. */
-import type { WorkflowDraftBody, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
+import type { AppId, WorkflowDraftBody, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
 import { buildWorkflowDraft } from "./workflow-builder.js";
-import { isGitHubRepository } from "@loomy/contracts/apps";
-import { isIssueTrigger, validateWorkflowGraph } from "@loomy/contracts/workflow";
+import { isGitHubRepository, REAL_APPS } from "@loomy/contracts/apps";
+import { isIssueTrigger, operationFields, validateWorkflowGraph } from "@loomy/contracts/workflow";
 import { describeSchedule, describeTimeZone } from "@loomy/contracts/schedule";
 import { validateTimezone } from "./state.js";
 
@@ -13,9 +13,10 @@ const days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", 
 function recurrence(text: string, fallback: string) {
   if (/\bweekdays?\b/i.test(text)) return "1-5";
   if (/\bweekends?\b/i.test(text)) return "0,6";
-  if (/\b(daily|every day)\b/i.test(text)) return "*";
+  if (/\b(daily|(?:every|each) day)\b/i.test(text)) return "*";
   const named = [...text.toLowerCase().matchAll(/\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday)s?\b/g)];
-  return [...new Set(named.map(m => days.indexOf(m[1])))].join(",") || fallback;
+  return [...new Set(named.map(m => days.indexOf(m[1])))].join(",") ||
+    (/\b(?:weekly|(?:every|each) week)\b/i.test(text) ? "1" : fallback);
 }
 
 function parseTime(text: string): { hour: number; minute: number } | undefined {
@@ -35,28 +36,63 @@ function parseTime(text: string): { hour: number; minute: number } | undefined {
 function parseZone(text: string, fallback = "Asia/Kolkata"): string {
   if (/asia\/kolkata|india(?:n standard)?|\bist\b/i.test(text)) return "Asia/Kolkata";
   if (/\butc\b/i.test(text)) return "UTC";
-  const match = /\b([A-Za-z_]+\/[A-Za-z_+-]+)\b/.exec(text);
-  if (match) {
+  for (const match of text.matchAll(/\b([A-Za-z_]+\/[A-Za-z_+-]+(?:\/[A-Za-z_+-]+)?)\b/g)) {
     try { validateTimezone(match[1]); return match[1]; } catch { /* ignore */ }
   }
   return fallback;
 }
 
-function extractSlackChannel(text: string): string | undefined {
-  const m = /\b([CGD][A-Z0-9]{4,32})\b/.exec(text);
+export function extractSlackChannel(text: string): string | undefined {
+  // Unlabelled uppercase words like DAILY and CHECK are not channel IDs.
+  const candidates = [...text.matchAll(/\b[CGD][A-Z0-9]{4,32}\b/g)];
+  const explicit = candidates.find(match => /\bchannel(?:\s*id)?(?:\s*[:=]\s*|\s+(?:(?:is|to)\s+)?)$/i.test(text.slice(0, match.index)));
+  return explicit?.[0] ?? candidates.find(match => /\d/.test(match[0]))?.[0];
+}
+
+export function extractNotionPage(text: string): string | undefined {
+  const m = /\bpage\s+([A-Za-z0-9-]{8,64})\b/i.exec(text);
   return m?.[1];
 }
 
-function extractNotionPage(text: string): string | undefined {
-  const m = /\bpage\s+([A-Za-z0-9-]{8,64})\b/i.exec(text);
-  return m?.[1];
+/** Keep explicit identifiers tied to a single operation. Do not apply one target to multiple steps. */
+export function applyNamedInputs(text: string, nodes: WorkflowNode[]) {
+  const intent = workflowIntent(text);
+  const byField = new Map<string, WorkflowNode[]>();
+  for (const node of nodes) {
+    if (node.kind !== "action" || !node.capability) continue;
+    for (const field of operationFields(node.capability)) {
+      if (!/(?:Id|^channel|^range|^threadTs|^spaceName)$/.test(field)) continue;
+      const list = byField.get(field) ?? [];
+      list.push(node);
+      byField.set(field, list);
+    }
+  }
+  const changes = new Map<string, Record<string, string>>();
+  for (const [field, targets] of byField) {
+    if (targets.length !== 1) continue;
+    const target = targets[0];
+    const label = field.replace(/[A-Z]/g, letter => "\\s*" + letter);
+    const matches = [...intent.matchAll(new RegExp("\\b" + label + "(?:\\s*[:=]\\s*|\\s+(?:(?:is|to)\\s+)?)((?:spaces/)?[\\w.-]+)\\b(?![/@])", "gi"))];
+    if (matches.length > 1) continue;
+    let value: string | undefined = matches[0]?.[1];
+    if (field === "channel") value = extractSlackChannel(intent);
+    if (field === "pageId") value ??= extractNotionPage(intent);
+    if (field === "spreadsheetId") {
+      value ??= /(?:\/spreadsheets\/d\/|\bspreadsheet\s+(?=[\w-]*[\d_-]))([\w-]{6,})\b/i.exec(intent)?.[1];
+    }
+    if (field === "range") value = /\brange(?:\s*[:=]\s*|\s+(?:(?:is|to)\s+)?)((?:[\w-]+!)?\$?[a-z]+\$?\d+(?::\$?[a-z]+\$?\d+)?)\b/i.exec(intent)?.[1];
+    if (!value || value === target.config[field] || /^(?:is|in|of|to|for|and|from|the|here|later|unknown|missing|please)$/i.test(value)) continue;
+    changes.set(target.id, { ...changes.get(target.id), [field]: value });
+  }
+  if (!changes.size) return nodes;
+  return nodes.map(node => changes.has(node.id) ? { ...node, config: { ...node.config, ...changes.get(node.id) } } : node);
 }
 
 // A single quote inside a word is an apostrophe, not a payload boundary.
 const quotedPayload = /"((?:\\.|[^"\\])*)"|(?:^|[\s(])'((?:\\.|[^'\\]|'(?=\w))*)'(?=\s|[.,;:!?)]|$)/g;
 
 /** Read the first bounded search term using the same quote boundaries as the scheduler. */
-function extractDriveQuery(text: string): string {
+export function extractDriveQuery(text: string): string {
   for (const match of text.matchAll(quotedPayload)) {
     const query = (match[1] ?? match[2]).replace(/\\(["'\\])/g, "$1").trim();
     if (query.length >= 2 && query.length <= 100) return query;
@@ -121,26 +157,84 @@ export function dayWindowInTimezone(timeZone: string, now = new Date()): { timeM
   };
 }
 
-const buildRequest = /\b(?:create|make|start|draft|build|design|set\s*up|configure|plan|connect|want|need)\b[\s\S]{0,70}?\b(?:work\s*flows?|automation)\b|^\s*(?:work\s*flow|automate)\b/i;
+const buildRequest = /\b(?:create|make|start|draft|build|design|set\s*up|configure|plan|connect|want|need|using|as|generate|construct|save)\b[\s\S]{0,80}?\b(?:work[\s-]*flows?|automations?)\b|^\s*(?:work[\s-]*flow|(?:please\s+)?automate)\b/i;
 const docsRequest = /\b(?:google\s*)?docs?\b|\b(?:google\s+)?documents?\b/i;
 const githubRequest = /\bgit\s*hub\b/i;
 const issueRequest = /\bis{1,3}ues?\b/i;
 const createIssueAction = /\b(?:create|open|file|post|raise) (?:an? )?(?:new )?(?:github )?issue\b/i;
 const futureIssue = /\b(?:new|upcoming|future|each|every)\s+(?:git\s*hub\s+)?is{1,3}ues?\b|\bis{1,3}ues?\s+(?:(?:is|are|gets?)\s+)?(?:created|opened|raised|added)\b|\b(?:opens|creates|files|raises)\s+(?:an?\s+)?(?:github\s+)?issues?\b/i;
 const otherIssueEvent = /\bissues?\s+(?:(?:is|are|gets?|was|were)\s+)?(closed|reopened|updated|assigned|edited|deleted|labelled|labeled)\b|\b(closes|reopens|updates|assigns|edits|deletes|labels)\s+(?:an?\s+)?(?:github\s+)?issues?\b/i;
-const aboutOnly = /^(?:please\s+)?(?:how|what|why|when (?:was|were|did|is|will)|explain|describe|don't|do not|cancel|stop|show me how|(?:can|could|would) you (?:explain|show me how))\b/i;
+const aboutOnly = /^(?:please\s+)?(?:how|what|why|when (?:was|were|did|is|will)|explain|describe|don['’]t|do not|never|cancel|stop|show me how|(?:can|could|would) you (?:explain|describe|show me how|tell me how)|(?:list|show|display) (?:me )?(?:all )?(?:my )?(?:connected )?(?:workflows|apps|integrations)\b)/i;
 const workflowContext = /\b(?:git\s*hub|docs?|documents?|is{1,3}ues?|trigger|headings?|repository|repo|workflow|gmail|calendar|sheets|slack|notion|drive|photos|slides|forms|tasks|contacts|meet|google chat)\b/i;
-const appMention = /\b(?:git\s*hub|docs?|documents?|gmail|calendar|sheets|slack|notion|drive|photos|slides|forms|tasks|contacts|meet|google chat)\b/gi;
-const recurring = /\b(?:every (?:day|week|weekday|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|hour)|daily|hourly|weekly|monthly|on weekdays)\b/i;
+const alwaysOn = /\b(?:24\s*[-x×/]\s*7|24 hours (?:a|per) day|in the background|around[ -]the[ -]clock|round[ -]the[ -]clock|non[ -]?stop|continuous(?:ly)?|always[ -]on|all (?:day and night|the time)|(?:while|when|after) (?:i(?:'m| am)?|we) (?:sleep|asleep|away|offline))\b/i;
+const recurring = /\b(?:(?:every|each) (?:\w+ )?(?:day|week|weekday|weekend|morning|evening|monday|tuesday|wednesday|thursday|friday|saturday|sunday|hours?|minutes?|mins?|seconds?)|daily|hourly|weekly|monthly|on weekdays)\b/i;
+const agentRequest = /\b(?:agent|assistant|bot|monitor)\b/i;
+const persistentAction = /\b(?:monitor|watch|track|automate|automatically|keep (?:checking|an eye on|running))\b/i;
+const allApps = /\b(?:all|each|every)(?:\s+(?:of|the|my|our|your|available|supported|integrated|connected|linked|installed|enabled|google|\d+))*\s+(?:apps?|applications?|integrations?|connectors?|tools?)\b/i;
+const aliases: Partial<Record<AppId, string[]>> = {
+  gmail: ["inbox", "email"], github: ["git hub"], "google-docs": ["doc", "document", "documents"],
+  "google-sheets": ["sheet", "spreadsheet", "spreadsheets"], "google-slides": ["deck", "presentation"],
+  "google-forms": ["form"], "google-chat": ["google chat"], "google-tasks": ["google task"],
+};
+const appPatterns = REAL_APPS.map(app => {
+  const shortName = app.displayName.replace(/^Google /, "");
+  const names = [app.id, app.displayName, ...(aliases[app.id] ?? [])];
+  if (shortName !== "Chat") names.push(shortName);
+  return { app, pattern: new RegExp("(?<![\\w-])(?:" + names.map(name => name.replace(/[ -]/g, "[ -]?")).join("|") + ")(?![\\w-])", "i") };
+});
 
-/** Separate standing event instructions from a one-off request to list or create an issue. */
+/** Match app identities, not the number of mentions or the words inside quoted payloads. */
+export function mentionedApps(text: string) {
+  const request = text.replace(quotedPayload, " ");
+  return appPatterns.filter(({ pattern }) => pattern.test(request)).map(({ app }) => app);
+}
+
+/** Ignore instructions and app names inside a search string or message body. */
+export function workflowIntent(text: string) {
+  return text.replace(quotedPayload, " ").trim();
+}
+
+export function excludesPlanning(text: string) {
+  const request = workflowIntent(text);
+  return aboutOnly.test(request) || /\b(?:do not|don['’]t|never)\s+(?:make|create|build|save|activate|set up)\b/i.test(request);
+}
+
+/** Resolve broad scopes from the user's words, never expanding a model instruction into more accounts. */
+export function requestedAppScope(text: string, connected: readonly AppId[]) {
+  const clean = workflowIntent(text);
+  const scope = allApps.exec(clean)?.[0];
+  if (!scope) return;
+  const connectedOnly = /\b(?:connected|linked|enabled|installed)\b/i.test(scope) ||
+    /\b(?:apps?|applications?|integrations?) (?:that |which )?(?:i(?:'ve| have) |are )?(?:connected|linked|enabled)\b/i.test(clean);
+  const googleOnly = /\bgoogle\b/i.test(scope);
+  let apps = REAL_APPS.filter(app => (!connectedOnly || connected.includes(app.id)) &&
+    (!googleOnly || app.id === "gmail" || app.id.startsWith("google-")));
+  const count = scope.match(/\d+/)?.[0];
+  if (count && Number(count) !== apps.length) {
+    const named = new Set(mentionedApps(clean).map(app => app.id));
+    apps = apps.filter(app => named.has(app.id));
+    if (apps.length !== Number(count)) return [];
+  }
+  const excluded = /\b(?:except|excluding|without(?!\s+\w+ing\b)|apart from|but not)\b(.+?)(?:[.;\n]|$)/i.exec(clean);
+  const omit = new Set(excluded ? mentionedApps(excluded[1]).map(app => app.id) : []);
+  return apps.filter(app => !omit.has(app.id));
+}
+
+/** Separate standing instructions from a one-off action, an explanation or a plain reminder. */
 function isPlanningRequest(text: string) {
+  text = text.replace(quotedPayload, " ");
   if (buildRequest.test(text)) return true;
   if (githubRequest.test(text) && issueRequest.test(text) &&
       /\b(?:when(?:ever)?|watch|monitor|upcoming|future|trigger|automatically|every time)\b|\b(?:on new|for new|each|every)\s+(?:new\s+)?(?:git\s*hub\s+)?issues?\b/i.test(text)) return true;
-  if (!recurring.test(text)) return false;
-  const apps = text.toLowerCase().match(appMention) ?? [];
-  return new Set(apps.map(app => /^doc/.test(app) ? "docs" : app)).size >= 2;
+  if (/\b(?:remind me|set (?:a )?reminder)\b/i.test(text)) return false;
+  const apps = mentionedApps(text);
+  const broad = allApps.test(text);
+  const ongoing = alwaysOn.test(text) || recurring.test(text) || persistentAction.test(text);
+  if (agentRequest.test(text) && (ongoing || broad || apps.length) &&
+      /\b(?:make|create|build|set up|configure|need|want|autonomous|monitor|watch|run)\b/i.test(text)) return true;
+  if (!broad && !apps.length) return false;
+  if (ongoing) return true;
+  return broad && /\b(?:check|analy[sz]e|monitor|summari[sz]e|run|read|call)\b/i.test(text);
 }
 
 const englishSlashWords = new Set([
@@ -153,7 +247,7 @@ const englishSlashWords = new Set([
 const nonTriggerIssueAction = /\b(?:edit|rename|update|delete|close|reopen|label|assign|list|show|get|read|find|search|count|summarize)\s+(?:all\s+|every\s+|each\s+|my\s+|the\s+)?(?:git\s*hub\s+)?is{1,3}ues?\b/i;
 
 /** Only use explicitly supplied GitHub URLs or owner/name pairs, never ratios, examples, slash phrases, or timezones. */
-function repositoryIn(text: string) {
+export function repositoryIn(text: string) {
   const url = /(?:^|[\s(\x60])(?:https?:\/\/)?github\.com\/([\w-]+\/[\w.-]+)(?=$|[\s/),!?#\x60])/i.exec(text);
   if (url) {
     const repo = url[1].replace(/\.$/, "").replace(/\.git$/i, "");
@@ -186,25 +280,33 @@ export function requestedIssueRepository(text: string) {
 /** Keep short trigger clarifications with the user's unfinished request, never model or app output. */
 export function workflowRequest(prompt: string, previous: string[] = []) {
   const text = prompt.trim();
-  if (aboutOnly.test(text)) return;
+  if (excludesPlanning(text)) return;
   if (isPlanningRequest(text)) return text;
-  if (text.length > 480 || (!workflowContext.test(text) && !repositoryIn(text))) return;
+  if (text.length > 480 || (!workflowContext.test(text) && !allApps.test(text) && !repositoryIn(text))) return;
   if (/^(?:please\s+)?(?:create|open|edit|post|send|delete)\b/i.test(text)) return;
   const prior: string[] = [];
   for (const item of previous.slice(-5).reverse()) {
-    if (aboutOnly.test(item)) break;
+    if (excludesPlanning(item)) break;
     if (isPlanningRequest(item)) return [item, ...prior, text].join("\n");
     if (!workflowContext.test(item) || item.length > 480) break;
     prior.unshift(item);
   }
 }
 
-/** Keep incomplete workflow setup in chat without issuing a one-off app command. */
-export function workflowClarification(text: string) {
+/** Reject unsupported event types even if a proposed graph has a plausible schedule. */
+export function unsupportedWorkflowEvent(text: string) {
+  text = workflowIntent(text);
   const unsupported = otherIssueEvent.exec(text);
   if (githubRequest.test(text) && unsupported) {
     return "I can watch for newly created issues. This trigger is unsupported (“" + unsupported[0] + "”). No workflow was saved.";
   }
+}
+
+/** Keep incomplete workflow setup in chat without issuing a one-off app command. */
+export function workflowClarification(text: string) {
+  const unsupported = unsupportedWorkflowEvent(text);
+  if (unsupported) return unsupported;
+  text = workflowIntent(text);
   if (!docsRequest.test(text)) return;
   if (githubRequest.test(text) && !futureIssue.test(text) && !/\b(?:existing|current|closed|updated|assigned|daily|weekly)\b/i.test(text)) {
     return "Which GitHub event should start the Google Doc workflow? I can watch for new issues. Include the repository link.";
@@ -220,7 +322,12 @@ const unsupportedCadence = /(?:\bevery\s+(?:\d+\s+|other\s+)?(?:seconds?|secs?)\
 
 /** Parse sub-daily cadences accurately; return null when a cadence is unsupported so we never default to 9 AM daily. */
 function parseCadenceCron(scheduleText: string, fallbackDays = "*"): string | null | undefined {
-  const cadenceText = scheduleText.replace(/\b[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)+\b/g, " ");
+  const numbers = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
+  const cadenceText = scheduleText.replace(/\beach\b/gi, "every")
+    .replace(/\bevery (\w+) (?=(?:hours?|minutes?|mins?)\b)/gi, (match, word) => {
+      const number = numbers.indexOf(word.toLowerCase());
+      return number > 0 ? "every " + number + " " : match;
+    }).replace(/\b[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)+\b/g, " ");
   const everyMinutes = /\bevery\s+(\d+)\s+(?:minutes?|mins?)\b/i.exec(cadenceText);
   if (everyMinutes) {
     const n = Number(everyMinutes[1]);
@@ -243,6 +350,22 @@ function parseCadenceCron(scheduleText: string, fallbackDays = "*"): string | nu
   return undefined;
 }
 
+/** Bind explicit intervals and simple wall times before accepting a model's schedule suggestion. */
+export function requestedWorkflowSchedule(text: string, fallbackZone = "UTC") {
+  const clean = text.replace(quotedPayload, " ");
+  const timezone = parseZone(clean, fallbackZone);
+  const cadence = parseCadenceCron(clean);
+  if (cadence === null) return null;
+  if (cadence) return { cron: cadence, timezone };
+  const t = parseTime(clean);
+  if (!t && timeRe.test(clean)) return null;
+  if (t || /\b(?:daily|weekly|weekdays?|weekends?|(?:every|each) (?:day|week|morning|evening|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b/i.test(clean)) {
+    const defaultHour = /\bevening\b/i.test(clean) ? 18 : 9;
+    return { cron: [t?.minute ?? 0, t?.hour ?? defaultHour, "*", "*", recurrence(clean, "*")].join(" "), timezone };
+  }
+  if (alwaysOn.test(clean)) return { cron: "0 * * * *", timezone };
+}
+
 /** Deterministic planner translating the canonical workflow prompt and follow-up edits into validated graphs. */
 export function planWorkflowFromChat(
   prompt: string,
@@ -252,7 +375,7 @@ export function planWorkflowFromChat(
   | { kind: "update"; workflowId: string; expectedVersion: number; draft: WorkflowDraftBody; reply: string }
   | undefined {
   const text = prompt.trim();
-  if (aboutOnly.test(text)) return;
+  if (excludesPlanning(text)) return;
   const scheduleText = text.replace(quotedPayload, " ");
 
   const repo = repositoryIn(text);
@@ -264,6 +387,17 @@ export function planWorkflowFromChat(
       kind: "update", workflowId: latest.workflow.id, expectedVersion: latest.workflow.currentVersion,
       draft: { name, cron, timezone, nodes: nodes.map(node => node.id === trigger.id ? { ...node, config: { ...node.config, repo } } : node), edges },
       reply: "Set the draft to watch **" + repo + "**. Activate it to start checking for new issues.",
+    };
+  }
+  if (latest?.workflow.status === "draft" && /^(?:please\s+)?(?:use|set|change|my|the)\b/i.test(text) &&
+      !buildRequest.test(scheduleText) && !recurring.test(scheduleText) &&
+      !/\b(?:send|post|create|read|list|search|append|delete|rename|run|activate)\b/i.test(scheduleText)) {
+    const { name, cron, timezone, nodes, edges } = latest.version;
+    const updated = applyNamedInputs(text, nodes);
+    if (updated !== nodes) return {
+      kind: "update", workflowId: latest.workflow.id, expectedVersion: latest.workflow.currentVersion,
+      draft: { name, cron, timezone, nodes: updated, edges },
+      reply: "Updated the inputs on your draft. Review the card before running or activating it.",
     };
   }
   if (requestedIssueRepository(text) !== undefined && docsRequest.test(text) &&
@@ -280,12 +414,20 @@ export function planWorkflowFromChat(
       "Once activated, it checks every 15 minutes and asks for approval before creating each Google Doc with headings." };
   }
 
-  // Follow-up edit 1: "move this to 10 AM" / "change time to 10:30 AM"
-  if (latest && /\b(?:move|change|reschedule)\b.*\bto\b/i.test(scheduleText) && timeRe.test(scheduleText)) {
+  // Keep the existing graph and day restrictions when changing the time or interval.
+  const timeEdit = /^(?:please\s+)?(?:(?:move|change|reschedule|set)\s+(?:(?:the|this|it|that|workflow|schedule|frequency|time|interval)\s+)*to\s+|(?:make|run)\s+(?:it|this|that)\s+(?:run\s+)?)/i;
+  if (latest && timeEdit.test(scheduleText) && !mentionedApps(scheduleText).length) {
     const t = parseTime(scheduleText);
-    if (!t) return undefined;
-    const prevCron = (latest.version.cron ?? "0 9 * * 1-5").split(/\s+/);
-    const nextCron = `${t.minute} ${t.hour} ${prevCron[2] ?? "*"} ${prevCron[3] ?? "*"} ${recurrence(scheduleText, prevCron[4] ?? "1-5")}`;
+    const prevCron = (latest.version.cron ?? "0 9 * * *").split(/\s+/);
+    const previousDays = prevCron[4] ?? "*";
+    const interval = parseCadenceCron(scheduleText, previousDays);
+    if (interval === null || (!t && timeRe.test(scheduleText))) return undefined;
+    const nextDays = recurrence(scheduleText, previousDays);
+    const explicit = requestedWorkflowSchedule(scheduleText);
+    if (!interval && !t && !explicit) return undefined;
+    const keepTime = !alwaysOn.test(scheduleText) && /^\d+$/.test(prevCron[0]) && /^\d+$/.test(prevCron[1]) && !/\b(?:morning|evening)\b/i.test(scheduleText);
+    const nextCron = interval ?? (!t && !keepTime ? explicit!.cron :
+      [t?.minute ?? prevCron[0], t?.hour ?? prevCron[1], prevCron[2], prevCron[3], nextDays].join(" "));
     const tz = parseZone(scheduleText, latest.version.timezone);
     const friendly = `${describeSchedule(nextCron)} (${describeTimeZone(tz)})`;
     const nodes = latest.version.nodes.map((node) =>
@@ -362,20 +504,14 @@ export function planWorkflowFromChat(
   // Creation: multi-app connected workflow (Calendar + Drive -> Summary -> Approval -> Slack/Notion)
   const hasCalendar = /\bcalendar\b|\bmeeting/i.test(text);
   const hasDrive = /\bdrive\b|\bfiles?\b/i.test(text);
-  const hasOutput = /\bslack\b|\bnotion\b/i.test(text);
-  if (hasCalendar && hasDrive && hasOutput) {
-    const cadenceCron = parseCadenceCron(scheduleText, "*");
-    if (cadenceCron === null) return undefined;
-    const parsed = parseTime(scheduleText);
-    if (!parsed && timeRe.test(scheduleText)) return undefined;
-    let cron: string;
-    if (cadenceCron) {
-      cron = cadenceCron;
-    } else {
-      const t = parsed ?? { hour: 9, minute: 0 };
-      const weekdays = recurrence(scheduleText, "*");
-      cron = `${t.minute} ${t.hour} * * ${weekdays}`;
-    }
+  const hasOutput = /\b(?:to|in|into|on|for|notify|via)\s+(?:(?:an?|the|my)\s+)?(?:slack|notion)\b/i.test(scheduleText);
+  const meetingApps = new Set(["google-calendar", "google-drive", "slack", "notion"]);
+  const named = mentionedApps(scheduleText);
+  if (hasCalendar && hasDrive && hasOutput && named.every(app => meetingApps.has(app.id)) &&
+      !(named.some(a => a.id === "slack") && named.some(a => a.id === "notion"))) {
+    const schedule = requestedWorkflowSchedule(scheduleText, "Asia/Kolkata");
+    if (schedule === null) return undefined;
+    const cron = schedule?.cron ?? "0 9 * * *";
     const weekdays = cron.split(/\s+/)[4] ?? "*";
     const timezone = parseZone(scheduleText);
     const friendly = `${describeSchedule(cron)} (${describeTimeZone(timezone)})`;

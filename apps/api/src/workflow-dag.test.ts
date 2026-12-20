@@ -7,8 +7,9 @@ import { REAL_APPS, type AppId, type CapabilityId } from "@loomy/contracts/apps"
 import { validateWorkflowGraph } from "@loomy/contracts/workflow";
 import { ConnectionService, FixtureStore, executeCapability } from "@loomy/providers";
 import { compileWorkflowGraph, formatCapabilityRegistry } from "./workflow-builder.js";
+import { compileChatWorkflow } from "./workflow-chat.js";
 import { createWorkflow, decideWorkflowGate, executeWorkflowRun } from "./workflows.js";
-import { resolveWriteRequest } from "./workflow-ports.js";
+import { resolveWriteRequest, summarizeUpstream } from "./workflow-ports.js";
 import { newOwnerState } from "./state.js";
 
 const tempDirs: string[] = [];
@@ -81,6 +82,52 @@ async function runAllGates(
 
 describe("15-app connected DAG compilation and execution matrix", () => {
   const coveredApps = new Set<AppId>();
+
+  test("a generated summary reference delivers actual sheet rows to a gated document", async () => {
+    const env = await makeFixtureEnv();
+    const request = "Every 3 hours read spreadsheet team_data range Tab!A1:B5 and make a Google Doc.";
+    const compile = (text: string) => compileChatWorkflow(request, { nodes: [
+      { id: "source", kind: "action", capability: "sheets.read", config: { range: "Tab!A1:B5" } },
+      { id: "digest", kind: "summarize" },
+      { id: "write", kind: "action", capability: "docs.create", config: { text } },
+    ] }, {});
+    expect(compile("{{source.unknown}}")).toMatchObject({ ok: false, errors: [expect.stringContaining("values.0.0")] });
+    const result = compile("{{digest.values}}");
+    if (!result.ok) throw new Error(result.errors.join(" "));
+    expect(result.missingInputs).toEqual([]);
+    const snap = createWorkflow(env.state, env.botId, result.draft)!;
+    const { wfRun, approvedTargets } = await runAllGates(env, snap.workflow.id, "sheet-to-doc");
+    expect(approvedTargets).toEqual(["write"]);
+    expect(env.state.approvals[0].preview).toContain("Demo row");
+    expect(wfRun.status).toBe("completed");
+    expect(wfRun.steps.find(step => step.nodeId === "write")?.input).toMatchObject({ text: expect.stringContaining("Demo row") });
+  });
+
+  test("a large source cannot crowd later app results out of a bounded digest", () => {
+    const text = summarizeUpstream({
+      messages: [{ subject: "Inbox " + "x".repeat(4500) }],
+      doc: "Document " + "y".repeat(1500),
+      tasks: [{ title: "Last source" }],
+    });
+    expect(text.length).toBeLessThanOrEqual(4000);
+    for (const sample of ["Inbox", "Document", "Last source", "…"]) expect(text).toContain(sample);
+  });
+
+  test("a failed read does not prevent independent checks or produce a false combined summary", async () => {
+    const env = await makeFixtureEnv();
+    const result = compileWorkflowGraph({ nodes: [
+      { id: "photos", kind: "action", capability: "photos.get_selection", config: { sessionId: "expired_session" } },
+      { id: "mail", kind: "action", capability: "gmail.read" },
+      { id: "digest", kind: "summarize" },
+    ] });
+    if (!result.ok) throw new Error(result.errors.join(" "));
+    const snap = createWorkflow(env.state, env.botId, result.draft)!;
+    const { wfRun } = await runAllGates(env, snap.workflow.id, snap.workflow.id);
+    expect(wfRun.status).toBe("failed");
+    expect(Object.fromEntries(wfRun.steps.map(s => [s.nodeId, s.status]))).toMatchObject({
+      photos: "failed", mail: "completed", digest: "skipped",
+    });
+  });
 
   test("one digest can combine the actual results of every app in any order", async () => {
     const env = await makeFixtureEnv();

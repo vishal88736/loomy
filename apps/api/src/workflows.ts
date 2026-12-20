@@ -2,10 +2,10 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import { CronExpressionParser } from "cron-parser";
-import type { AppId, Workflow, WorkflowDraftBody, WorkflowDraftInput, WorkflowEdge, WorkflowNode, WorkflowRun, WorkflowSnapshot, WorkflowStatus, WorkflowVersion, StepRun } from "@loomy/contracts";
+import type { AppConnectionStatuses, AppId, Workflow, WorkflowDraftBody, WorkflowDraftInput, WorkflowEdge, WorkflowNode, WorkflowRun, WorkflowSnapshot, WorkflowStatus, WorkflowVersion, StepRun } from "@loomy/contracts";
 import { syncIssueWatch } from "./workflow-issues.js";
 import { isIssueTrigger, validateWorkflowGraph, WORKFLOW_INPUT_LIMITS } from "@loomy/contracts/workflow";
-import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
+import { appConnectionStatus, CAPABILITY_BY_ID, REAL_APPS } from "@loomy/contracts/apps";
 import { executeCapability, invokeAdapter, ProviderError, type ConnectionService } from "@loomy/providers";
 import { documentReceipt, resolveOwnerConnection, stageBoundWrite } from "./tools.js";
 import { emit, type OwnerState, setStatus, validateTimezone } from "./state.js";
@@ -72,29 +72,43 @@ export async function missingAppsForNodes(nodes: WorkflowNode[], connections: Co
   return needed.filter((app) => !connected.has(app));
 }
 
-/** Attach missing connection info and per-app connection statuses using cached state first so outages never block drafts or lists. */
-export async function hydrateConnections(snapshot: WorkflowSnapshot, connections: ConnectionService | undefined, ownerId: string): Promise<WorkflowSnapshot> {
-  const needed = [...new Set(snapshot.version.nodes.map((n) => n.app).filter((a): a is AppId => Boolean(a)))];
-  if (!connections || needed.length === 0) {
-    const statuses: Partial<Record<AppId, "connected" | "revoked" | "disconnected">> = {};
-    for (const app of needed) statuses[app] = "disconnected";
-    return { ...snapshot, missingConnections: needed, connectionStatuses: statuses };
+/** Discover owner-scoped cached statuses once per turn. Execution still requires a fresh connection check. */
+export async function appConnectionStatuses(
+  connections: ConnectionService | undefined, ownerId: string, onFailure?: () => void,
+): Promise<AppConnectionStatuses> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const accounts = connections ? await Promise.race([
+      connections.listCached(ownerId),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("discovery_timeout")), 2_000);
+        timer.unref?.();
+      }),
+    ]) : [];
+    return Object.fromEntries(REAL_APPS.map(app =>
+      [app.id, appConnectionStatus(accounts.filter(item => item.app === app.id))],
+    ));
+  } catch {
+    onFailure?.();
+    return {};
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  const list = await connections.listCached(ownerId);
-  const statuses: Partial<Record<AppId, "connected" | "revoked" | "disconnected">> = {};
-  const missingConnections: AppId[] = [];
-  for (const app of needed) {
-    const entries = list.filter((c) => c.app === app);
-    if (entries.some((c) => c.status === "connected")) statuses[app] = "connected";
-    else if (entries.some((c) => c.status === "revoked")) {
-      statuses[app] = "revoked";
-      missingConnections.push(app);
-    } else {
-      statuses[app] = "disconnected";
-      missingConnections.push(app);
-    }
-  }
-  return { ...snapshot, missingConnections, connectionStatuses: statuses };
+}
+
+/** Bind only the relevant connection flags, with no network or storage gap between draft and event. */
+export function withConnectionStatuses(snapshot: WorkflowSnapshot, statuses: AppConnectionStatuses): WorkflowSnapshot {
+  const needed = [...new Set(snapshot.version.nodes.flatMap(node => node.app ? [node.app] : []))];
+  return {
+    ...snapshot,
+    connectionStatuses: Object.fromEntries(needed.map(app => [app, statuses[app] ?? "disconnected"])),
+    missingConnections: needed.filter(app => statuses[app] !== "connected"),
+  };
+}
+
+/** A status outage must not prevent owners from viewing and editing persisted drafts. */
+export async function hydrateConnections(snapshot: WorkflowSnapshot, connections: ConnectionService | undefined, ownerId: string) {
+  return withConnectionStatuses(snapshot, await appConnectionStatuses(connections, ownerId));
 }
 
 export function listWorkflows(state: OwnerState, botId: string, includeArchived = false): WorkflowSnapshot[] | null {
@@ -257,19 +271,20 @@ export function setWorkflowStatus(
   return snapshotFor(state, workflow);
 }
 
-/** Single draft/save/hydrate/emit path shared by fixture chat turns and model workflow tools. */
+/** Save a deterministic draft or edit the specific workflow shown in the preceding chat turn. */
 export async function draftAndEmitWorkflow(params: {
   state: OwnerState;
   connections: ConnectionService | undefined;
   ownerId: string;
   botId: string;
   runId: string;
+  workflowId?: string;
   prompt: string;
   save(): Promise<void>;
 }): Promise<{ workflow: WorkflowSnapshot; reply: string } | null> {
   const { state, connections, ownerId, botId, runId, prompt, save } = params;
-  const latest = listWorkflows(state, botId)?.at(-1);
-  const plan = planWorkflowFromChat(prompt, latest);
+  const latest = params.workflowId ? getWorkflow(state, botId, params.workflowId) : undefined;
+  const plan = planWorkflowFromChat(prompt, latest && latest.workflow.status !== "archived" ? latest : undefined);
   if (!plan) return null;
   if (plan.kind === "update" && latest?.workflow.status === "active") {
     const missing = await missingAppsForNodes(plan.draft.nodes, connections, ownerId);
@@ -283,6 +298,15 @@ export async function draftAndEmitWorkflow(params: {
   emit(state, runId, { type: "workflow", workflow: hydrated });
   await save();
   return { workflow: hydrated, reply: plan.reply };
+}
+
+/** Only independent, unattended reads are safe to continue during a chat wait or after another read fails. */
+export function isReadOnlyWorkflow(version: WorkflowVersion) {
+  return version.nodes.every(node => {
+    if (node.kind === "trigger" || node.kind === "summarize") return true;
+    const operation = node.capability && CAPABILITY_BY_ID.get(node.capability);
+    return node.kind === "action" && operation?.kind === "read" && !operation.interactive && !operation.requiresApproval;
+  });
 }
 
 function markDependentsSkipped(steps: StepRun[], edges: WorkflowEdge[], startNodeId: string) {
@@ -400,7 +424,8 @@ async function advanceWorkflowSteps(params: {
     }
 
     if (node.kind === "summarize") {
-      step.output = { text: summarizeUpstream(inputObj) };
+      const sources = Object.fromEntries(deps.map(edge => [edge.toInput, nodeMap.get(edge.from)?.app]));
+      step.output = { text: summarizeUpstream(inputObj, sources) };
       step.status = "completed";
       step.finishedAt = new Date().toISOString();
       await save();
@@ -635,8 +660,12 @@ async function advanceWorkflowSteps(params: {
         step.status = "failed";
         step.error = node.label + ": " + (error instanceof ProviderError ? error.message : "Step execution failed.");
         step.finishedAt = new Date().toISOString();
-        wfRun.status = "failed";
         markDependentsSkipped(wfRun.steps, version.edges, nodeId);
+        if (isReadOnlyWorkflow(version)) {
+          await save();
+          continue;
+        }
+        wfRun.status = "failed";
         await save();
         break;
       }
@@ -644,7 +673,7 @@ async function advanceWorkflowSteps(params: {
   }
 
   if (wfRun.status === "running") {
-    wfRun.status = "completed";
+    wfRun.status = wfRun.steps.some(s => s.status === "failed") ? "failed" : "completed";
     wfRun.finishedAt = new Date().toISOString();
   }
   emit(state, runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, workflow, version.version), connections, ownerId) });

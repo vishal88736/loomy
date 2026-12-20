@@ -64,51 +64,54 @@ function formatRecordEntry(item: unknown, keys: readonly string[]): string {
 }
 
 /** Format upstream outputs from any of the 15 apps into a readable, bounded summary string. */
-export function summarizeUpstream(upstream: Record<string, unknown>): string {
+export function summarizeUpstream(upstream: Record<string, unknown>, sources: Record<string, AppId | undefined> = {}): string {
   const parts: string[] = [];
   for (const [key, value] of Object.entries(upstream)) {
     if (value === undefined || value === null) continue;
+    const source = sources[key];
+    const sourceName = source && APP_BY_ID.get(source)?.displayName;
+    const headingFor = (fallback: string) => sourceName || fallback;
     const obj = typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 
     if (typeof value === "string" && value.trim()) {
-      parts.push(value.trim().slice(0, 1500));
+      parts.push((sourceName ? sourceName + " — " : "") + value.trim().slice(0, 1500));
       continue;
     }
     if (obj && typeof obj.summary === "string" && obj.summary.trim()) {
-      parts.push(`Summary (${key}): ${obj.summary.trim().slice(0, 1000)}`);
+      parts.push(`${headingFor("Summary")} — ${obj.summary.trim().slice(0, 1000)}`);
       continue;
     }
     if (obj && typeof obj.text === "string" && obj.text.trim()) {
       const heading = typeof obj.title === "string" && obj.title.trim() ? `${obj.title.trim()}: ` : "";
-      parts.push(`${heading}${obj.text.trim().slice(0, 1500)}`);
+      parts.push((sourceName ? sourceName + " — " : "") + heading + obj.text.trim().slice(0, 1500));
       continue;
     }
     if (obj && typeof obj.meetingUri === "string" && obj.meetingUri.trim()) {
-      parts.push(`Meet (${obj.name ?? key}): ${obj.meetingUri}`);
+      parts.push(`Google Meet — ${obj.meetingUri}`);
       continue;
     }
     const events = key === "meetings" || key === "events" ? asArray(value, "events") : obj?.events ? asArray(value, "events") : undefined;
     if (events) {
       const titles = events.map((e) => formatRecordEntry(e, ["summary", "title"]) || "Untitled").join(", ");
-      parts.push(`Meetings (${key}): ${titles || "None"}`);
+      parts.push(`${headingFor("Meetings")} — ${titles || "None"}`);
       continue;
     }
     const files = key === "files" ? asArray(value, "files") : obj?.files ? asArray(value, "files") : undefined;
     if (files) {
       const names = files.map((f) => formatRecordEntry(f, ["name", "title"]) || "File").join(", ");
-      parts.push(`Files (${key}): ${names || "None"}`);
+      parts.push(`${headingFor("Files")} — ${names || "None"}`);
       continue;
     }
     const messages = key === "messages" ? asArray(value, "messages") : obj?.messages ? asArray(value, "messages") : undefined;
     if (messages) {
       const lines = messages.map((m) => formatRecordEntry(m, ["subject", "text", "body"])).filter(Boolean).join("; ");
-      parts.push(`Messages (${key}): ${lines || "None"}`);
+      parts.push(`${headingFor("Messages")} — ${lines || "None"}`);
       continue;
     }
     const repos = key === "repos" ? asArray(value, "repos") : obj?.repos ? asArray(value, "repos") : undefined;
     if (repos) {
       const names = repos.map((r) => formatRecordEntry(r, ["full_name", "name"])).filter(Boolean).join(", ");
-      parts.push(`Repositories (${key}): ${names || "None"}`);
+      parts.push(`GitHub repositories — ${names || "None"}`);
       continue;
     }
     const issues = key === "issues" ? asArray(value, "issues") : obj?.issues ? asArray(value, "issues") : undefined;
@@ -117,7 +120,7 @@ export function summarizeUpstream(upstream: Record<string, unknown>): string {
         const rec = i && typeof i === "object" ? i as { number?: unknown; title?: unknown } : undefined;
         return rec?.number ? `#${rec.number} ${String(rec.title ?? "")}`.trim() : String(rec?.title ?? "");
       }).filter(Boolean).join("; ");
-      parts.push(`Issues (${key}): ${lines || "None"}`);
+      parts.push(`GitHub · Issues — ${lines || "None"}`);
       continue;
     }
     const pulls = key === "pulls" ? asArray(value, "pulls") : obj?.pulls ? asArray(value, "pulls") : undefined;
@@ -126,13 +129,13 @@ export function summarizeUpstream(upstream: Record<string, unknown>): string {
         const rec = p && typeof p === "object" ? p as { number?: unknown; title?: unknown } : undefined;
         return rec?.number ? `PR #${rec.number} ${String(rec.title ?? "")}`.trim() : String(rec?.title ?? "");
       }).filter(Boolean).join("; ");
-      parts.push(`Pull requests (${key}): ${lines || "None"}`);
+      parts.push(`GitHub · Pull requests — ${lines || "None"}`);
       continue;
     }
     const tasks = key === "tasks" ? asArray(value, "tasks") : obj?.tasks ? asArray(value, "tasks") : undefined;
     if (tasks) {
       const lines = tasks.map((t) => formatRecordEntry(t, ["title"])).filter(Boolean).join(", ");
-      parts.push(`Tasks (${key}): ${lines || "None"}`);
+      parts.push(`${headingFor("Tasks")} — ${lines || "None"}`);
       continue;
     }
     const contacts = key === "contacts" ? asArray(value, "contacts") : obj?.contacts ? asArray(value, "contacts") : undefined;
@@ -141,48 +144,64 @@ export function summarizeUpstream(upstream: Record<string, unknown>): string {
         const rec = c && typeof c === "object" ? c as { name?: unknown; email?: unknown } : undefined;
         return [rec?.name, rec?.email].filter(Boolean).join(" <") + (rec?.name && rec?.email ? ">" : "");
       }).filter(Boolean).join(", ");
-      parts.push(`Contacts (${key}): ${lines || "None"}`);
+      parts.push(`${headingFor("Contacts")} — ${lines || "None"}`);
       continue;
     }
     const spaces = key === "spaces" ? asArray(value, "spaces") : obj?.spaces ? asArray(value, "spaces") : undefined;
     if (spaces) {
       const lines = spaces.map((s) => formatRecordEntry(s, ["displayName", "name"])).filter(Boolean).join(", ");
-      parts.push(`Chat spaces (${key}): ${lines || "None"}`);
+      parts.push(`${headingFor("Chat spaces")} — ${lines || "None"}`);
       continue;
     }
     const pages = key === "pages" ? asArray(value, "pages") : obj?.pages ? asArray(value, "pages") : undefined;
     if (pages) {
       const lines = pages.map((p) => formatRecordEntry(p, ["title", "url", "id"])).filter(Boolean).join(", ");
-      parts.push(`Notion pages (${key}): ${lines || "None"}`);
+      parts.push(`${headingFor("Notion pages")} — ${lines || "None"}`);
       continue;
     }
     const slides = key === "slides" ? asArray(value, "slides") : obj?.slides ? asArray(value, "slides") : undefined;
     if (slides) {
       const lines = slides.map((s) => formatRecordEntry(s, ["title"])).filter(Boolean).join(", ");
-      parts.push(`Slides (${key}): ${lines || "None"}`);
+      parts.push(`${headingFor("Slides")} — ${lines || "None"}`);
       continue;
     }
     const questions = key === "questions" || obj?.questions ? asArray(value, "questions") : undefined;
     if (questions) {
       const lines = questions.map((q) => formatRecordEntry(q, ["title"])).filter(Boolean).join("; ");
-      parts.push(`Form questions (${key}): ${lines || "None"}`);
+      parts.push(`${headingFor("Form questions")} — ${lines || "None"}`);
+      continue;
+    }
+    const albums = key === "albums" || obj?.albums ? asArray(value, "albums") : undefined;
+    if (albums) {
+      const titles = albums.map(album => formatRecordEntry(album, ["title", "id"])).filter(Boolean);
+      parts.push("Google Photos · Loomy albums — " + (titles.join(", ") || "None"));
       continue;
     }
     const photos = key === "photos" || key === "items" || obj?.items ? asArray(value, "items") : undefined;
     if (photos) {
       const lines = photos.map((p) => formatRecordEntry(p, ["filename", "title", "name", "id"])).filter(Boolean).join(", ");
-      parts.push(`Items (${key}): ${lines || "None"}`);
+      parts.push(`${headingFor("Items")} — ${lines || "None"}`);
       continue;
     }
     const rows = key === "values" ? asArray(value, "values") : obj?.values ? asArray(value, "values") : undefined;
     if (rows) {
       const preview = rows.slice(0, 5).map((r) => Array.isArray(r) ? r.join(" | ") : String(r)).join("; ");
-      parts.push(`Sheet rows (${key}): ${preview || "None"}`);
+      parts.push(`${headingFor("Sheet rows")} — ${preview || "None"}`);
       continue;
     }
-    parts.push(`${key}: ${(JSON.stringify(value) ?? "").slice(0, 300)}`);
+    parts.push(`${headingFor(key)} — ${(JSON.stringify(value) ?? "").slice(0, 300)}`);
   }
-  return parts.join("\n").slice(0, 4000) || "No upstream items returned.";
+  if (!parts.length) return "No upstream items returned.";
+  // Reserve space for every source. Reuse space from short results for longer
+  // ones so a large inbox or document cannot push the last apps out of the digest.
+  let budget = 4000 - parts.length + 1;
+  let remaining = parts.length;
+  for (const { part, index } of parts.map((part, index) => ({ part, index })).sort((a, b) => a.part.length - b.part.length)) {
+    const share = Math.floor(budget / remaining--);
+    if (part.length > share) parts[index] = part.slice(0, share - 1) + "…";
+    budget -= parts[index].length;
+  }
+  return parts.join("\n");
 }
 
 function nonEmptyString(value: unknown, fallback?: string): string | undefined {

@@ -107,6 +107,7 @@ test("resolved Pi failures distinguish provider limits from local allowance and 
   const meter = { blocked: false, limit: 250000 };
   expect(unansweredTurn("model_error", "ServiceQuotaExceeded", meter).code).toBe("provider_rate_limit");
   expect(unansweredTurn("model_error", "AccessDeniedException", meter).code).toBe("provider_auth");
+  expect(unansweredTurn("model_error", "Your session has expired. Please reauthenticate using 'aws login'.", meter).code).toBe("provider_auth");
   expect(unansweredTurn("turn_limit", "private", meter).message).toContain("tool limit");
   expect(unansweredTurn("model_error", "private", meter).message).not.toContain("private");
   expect(unansweredTurn("model_error", "provider timeout", {...meter, blocked: true}).code).toBe("quota");

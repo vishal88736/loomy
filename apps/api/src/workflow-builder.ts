@@ -1,9 +1,8 @@
 /** Convert model-selected catalog operations or arbitrary DAGs into typed drafts with per-write approval gates. */
-import type { AppId, CapabilityId, WorkflowDraftBody, WorkflowEdge, WorkflowNode, WorkflowNodeKind } from "@loomy/contracts";
+import type { AppConnectionStatuses, CapabilityId, WorkflowDraftBody, WorkflowEdge, WorkflowNode, WorkflowNodeKind } from "@loomy/contracts";
 import { CAPABILITY_BY_ID, isCapabilityId, isGitHubRepository, REAL_APPS } from "@loomy/contracts/apps";
-import { operationFields, outputReference, parseSheetRowValues, portsForNode, typesCompatible, validateWorkflowGraph } from "@loomy/contracts/workflow";
-
-export type AppConnectionStatus = "connected" | "revoked" | "disconnected";
+import { describeSchedule } from "@loomy/contracts/schedule";
+import { operationFields, operationOutputs, requiredOperationFields, outputReference, parseSheetRowValues, portsForNode, typesCompatible, validateWorkflowGraph } from "@loomy/contracts/workflow";
 
 export type WorkflowRecipe = {
   name?: string;
@@ -114,6 +113,8 @@ const CAPABILITY_ALIASES: Readonly<Record<string, CapabilityId>> = {
   "google-photos.get_selection": "photos.get_selection",
   "photos.selection.get": "photos.get_selection",
   "photos.read": "photos.get_selection",
+  "google_photos.albums.list": "photos.albums.list",
+  "photos.album.list": "photos.albums.list",
   "google_photos.album.create": "photos.album.create",
   "google-photos.album.create": "photos.album.create",
   "photos.create_album": "photos.album.create",
@@ -213,10 +214,11 @@ function generateWorkflowName(nodes: WorkflowNode[]): string {
       readApps.push(label);
     }
   }
-  const left = readApps.slice(0, 2).join(" & ");
-  const right = writeApps.slice(0, 2).join(" & ");
+  const describeApps = (apps: string[]) => apps.length > 2 ? apps.length + " apps" : apps.join(" & ");
+  const left = describeApps(readApps);
+  const right = describeApps(writeApps);
   if (left && right) return `${left} → ${right}`.slice(0, 120);
-  if (left) return `${left} Workflow`.slice(0, 120);
+  if (left) return readApps.length > 2 ? "Digest from " + left : `${left} Workflow`.slice(0, 120);
   if (right) return `${right} Workflow`.slice(0, 120);
   return "Automated Workflow";
 }
@@ -266,39 +268,36 @@ export function normalizeCapabilityConfig(capability: CapabilityId, raw: Record<
   return config;
 }
 
-/** Supply operation IDs and their actual fields, including apps that still need connecting. */
-export function operationGuide() {
-  return REAL_APPS.flatMap(app => app.capabilities.map(cap =>
-    cap.id + "(" + operationFields(cap.id).join(", ") + ")",
-  )).join("; ");
+/** Project the catalog for a model without provider accounts, tokens or user data. */
+export function workflowCatalog(statuses?: AppConnectionStatuses) {
+  return REAL_APPS.map(app => ({
+    id: app.id, name: app.displayName,
+    status: statuses?.[app.id] ?? "disconnected",
+    workspaceOnly: app.workspaceOnly ?? false,
+    limitations: app.limitations,
+    operations: app.capabilities.map(cap => ({
+      id: cap.id, description: cap.description, kind: cap.kind, approval: cap.requiresApproval,
+      interactive: cap.interactive ?? false,
+      fields: operationFields(cap.id), required: requiredOperationFields(cap.id),
+      outputs: operationOutputs[cap.id],
+    })),
+  }));
 }
 
-/** Build a compact, authoritative 15-app capability registry injected into live model instructions. */
-export function formatCapabilityRegistry(statuses?: Partial<Record<AppId, AppConnectionStatus>>): string {
+/** Keep all operations visible on every turn. The lookup tool includes the full field and result details. */
+export function formatCapabilityRegistry(statuses?: AppConnectionStatuses): string {
   const lines = [
-    "Authoritative 15-app capability registry (global rule: writes ALWAYS require user approval; gates are auto-spliced per write):",
+    "App catalog. Each operation lists inputs (* required unless supplied upstream). Writes need approval. Disconnected apps are available for drafts.",
   ];
-  for (const app of REAL_APPS) {
-    const status = statuses?.[app.id] ?? "disconnected";
-    const flags = [
-      status,
-      ...(app.workspaceOnly ? ["workspace-only"] : []),
-    ].join(", ");
-    const ops = app.capabilities.map((cap) => {
-      const required = cap.fields ?? [];
-      const allFields = operationFields(cap.id);
-      const optional = allFields.filter((field) => !required.includes(field));
-      const fieldText = [
-        ...required.map((field) => `${field}*`),
-        ...optional.map((field) => `${field}?`),
-      ].join(",");
-      return `${cap.id}[${cap.kind}${cap.requiresApproval ? ",approval" : ""}](${fieldText})`;
-    }).join(" | ");
-    const note = app.limitations ? ` — Note: ${app.limitations}` : "";
-    lines.push(`- ${app.displayName} (${app.id}) [${flags}]: ${ops}${note}`);
+  for (const app of workflowCatalog(statuses)) {
+    const ops = app.operations.map(op => {
+      const fields = op.fields.map(field => field + (op.required.includes(field) ? "*" : "")).join(",");
+      return op.id + "(" + fields + ") [" + op.kind + (op.interactive ? ", interactive" : "") + "] " + op.description;
+    });
+    lines.push("- " + app.name + " (" + app.id + ") [" + app.status + (app.workspaceOnly ? ", workspace-only" : "") + "] " + ops.join(" | "));
   }
   lines.push(
-    "Platform rules: Gmail creates unsent drafts ONLY (never send; convert email/reply requests to gmail.draft.create and explain sending is disabled). Google Drive only edits Loomy-authorized files (drive.file). Google Photos uses Picker sessions only (never broad library listing). Google Meet and Google Chat require Google Workspace (Chat also requires space membership). GitHub github.repos.list fans out to at most 10 recently updated repos when chained into github.issues.list or github.pulls.list.",
+    "Gmail creates unsent drafts ONLY. Drive edits Loomy-authorized files only. Photos item reads use temporary Picker sessions only. For unattended checks use photos.albums.list for Loomy-created albums. Meet and Chat require Google Workspace and Chat requires space membership. A GitHub repository list feeds at most 10 recently updated repos into issues and pull requests.",
   );
   return lines.join("\n");
 }
@@ -407,10 +406,14 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
       for (const pair of item.inputs ?? []) {
         if (pair.value.trim()) cfg[pair.field] = pair.value.trim();
       }
+      if (cfg.event && cfg.event !== "github.issue.opened") {
+        errors.push("Only github.issue.opened is supported as an event. For a scheduled check use cron and timezone.");
+        continue;
+      }
       const isIssue = cfg.event === "github.issue.opened" || watchRepo !== undefined;
       const cron = cronInput ?? (typeof cfg.cron === "string" ? cfg.cron : isIssue ? "*/15 * * * *" : "0 9 * * *");
       const timezone = timezoneInput ?? (typeof cfg.timezone === "string" ? cfg.timezone : "UTC");
-      const repo = typeof cfg.repo === "string" && cfg.repo.trim() ? cfg.repo.trim() : watchRepo;
+      const repo = watchRepo ?? (typeof cfg.repo === "string" ? cfg.repo.trim() : undefined);
       if (repo && !isGitHubRepository(repo)) {
         errors.push(`Invalid trigger repository "${repo}".`);
         continue;
@@ -418,7 +421,7 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
       rawNodes.push({
         id,
         kind: "trigger",
-        label: item.label?.trim() || (isIssue ? "New GitHub issue" : "Daily 9 AM"),
+        label: isIssue ? "New GitHub issue" : describeSchedule(cron),
         ...(isIssue ? { app: "github" as const, capability: "github.issues.list" as const } : {}),
         config: {
           ...(cron ? { cron, timezone } : {}),
@@ -450,6 +453,11 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
         if (pair.value.trim()) rawCfg[pair.field] = pair.value.trim();
       }
       const config = normalizeCapabilityConfig(cap.id, rawCfg);
+      const fields = operationFields(cap.id);
+      if (Object.keys(config).some(field => !fields.includes(field))) {
+        errors.push(`Unexpected input on ${cap.id}. ${fields.length ? "Use only " + fields.join(", ") : "Omit inputs for this operation"}.`);
+        continue;
+      }
       if (typeof config.repo === "string" && config.repo.trim() && !isGitHubRepository(config.repo.trim())) {
         errors.push(`Invalid GitHub repository "${config.repo}" on node "${id}".`);
         continue;
@@ -469,6 +477,10 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
   }
   if (errors.length) return { ok: false, errors };
 
+  if (!rawNodes.some(n => n.kind === "action")) {
+    return { ok: false, errors: ["Include at least one app action from workflow_catalog."] };
+  }
+
   // Auto-insert a default trigger when the model omitted one.
   if (!rawNodes.some((node) => node.kind === "trigger")) {
     const isIssue = watchRepo !== undefined;
@@ -479,7 +491,7 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
     rawNodes.unshift({
       id: triggerId,
       kind: "trigger",
-      label: isIssue ? "New GitHub issue" : "Daily 9 AM",
+      label: isIssue ? "New GitHub issue" : describeSchedule(defaultCron),
       ...(isIssue ? { app: "github" as const, capability: "github.issues.list" as const } : {}),
       config: {
         cron: defaultCron,
