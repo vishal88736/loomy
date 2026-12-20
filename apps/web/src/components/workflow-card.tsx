@@ -11,6 +11,7 @@ import { useWorkflowRemoval } from "@/lib/use-chat-history";
 import { DeleteConfirmation } from "./delete-confirmation";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { Textarea } from "./ui/textarea";
 
 const appSvg = new Set<string>(["gmail", "google-drive", "google-sheets", "google-calendar", "slack", "notion"]);
 const svgName: Partial<Record<AppId, string>> = {
@@ -349,9 +350,12 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
             const label = field === "repo" ? "GitHub repository" : field === "pageId" ? "Notion page ID" : field === "channel" ? "Slack channel" :
               field === "query" && selected.app === "google-drive" ? "Drive query" : title;
             const value = selected.config[field];
-            return <label key={field} className="flex min-w-44 flex-1 items-center gap-1.5">
+            const multiline = field === "text" || field === "body" || field === "notes";
+            const Field = multiline ? Textarea : Input;
+            return <label key={field} className={`flex min-w-44 items-center gap-1.5 ${multiline ? "basis-full" : "flex-1"}`}>
               <span className="text-muted-foreground">{label}</span>
-              <Input aria-label={label} className="h-8 min-w-0 text-xs" placeholder={field === "values" ? "Comma-separated values" : field === "accessType" ? "TRUSTED or RESTRICTED" : undefined}
+              <Field aria-label={label} className={multiline ? "min-h-20 max-h-52 min-w-0 text-xs" : "h-8 min-w-0 text-xs"}
+                placeholder={field === "values" ? "Comma-separated values" : field === "accessType" ? "TRUSTED or RESTRICTED" : undefined}
                 value={Array.isArray(value) ? value.join(",") : String(value ?? "")}
                 onChange={event => {
                   const config = { ...selected.config };
