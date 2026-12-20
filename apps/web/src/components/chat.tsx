@@ -118,7 +118,7 @@ export function Chat({ header, api, bot, fixture, showDetails, onCloseDetails, o
           initialScrollTop={history.data?.scrollTop} onLeave={history.rememberPosition}
           onNearTop={history.data?.before && !history.olderError ? history.loadOlder : undefined}
           scrollClassName="overflow-auto [overflow-anchor:none] scroll-pt-20 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" className="mx-auto w-full max-w-4xl gap-6 px-4 pt-20 pb-5" style={{ "--chat-avatar-color": (bot.avatar ?? defaultAvatar).color } as CSSProperties}>
-          {runs?.map((run, index) => <RunCard key={run.id} api={api} bot={bot} run={run} onImage={setPreview}
+          {runs?.map((run, index) => <RunCard key={run.id} api={api} bot={bot} run={run} fixture={fixture} onImage={setPreview}
             onReply={selectReply} onRunStarted={history.addRun} previousAt={runs[index - 1]?.createdAt ?? history.data?.previousCreatedAt} />)}
           {pending && <ThinkingIndicator bot={bot} state="thinking" label="Thinking…" />}
         </ConversationContent>}
@@ -221,8 +221,8 @@ function ThinkingIndicator({ bot, state, label, children }: { bot: Bot; state: "
   </div>;
 }
 
-const RunCard = memo(function RunCard({ api, bot, run, onImage, onReply, onRunStarted, previousAt }: {
-  api: ApiClient; bot: Bot; run: ChatRun; onImage: (path: string) => void;
+const RunCard = memo(function RunCard({ api, bot, run, fixture, onImage, onReply, onRunStarted, previousAt }: {
+  api: ApiClient; bot: Bot; run: ChatRun; fixture: boolean; onImage: (path: string) => void;
   onReply: (quote: ReplyQuote) => void; onRunStarted: (run: Run) => void; previousAt?: string;
 }) {
   const { events, connection, failure } = useRunEvents(api, run);
@@ -274,7 +274,7 @@ const RunCard = memo(function RunCard({ api, bot, run, onImage, onReply, onRunSt
       active={currentStatus === "waiting" && !stopping}
       submit={answer => api.json(`${runPath(bot.id, run.id)}/questions/${encodeURIComponent(part.id)}`, post(answer))} />)}
     {Array.from(approvals.values()).map((approval) => <ApprovalCard key={approval.id} approval={approval} decide={(approved) => decide(approval, approved)} />)}
-    {Array.from(latestWorkflowById.values()).map((wf) => <WorkflowCard key={`${wf.workflow.id}-${wf.version.version}-${wf.latestRun?.id ?? "draft"}-${wf.latestRun?.status ?? ""}`} api={api} botId={bot.id} initial={wf} onRunStarted={onRunStarted} />)}
+    {Array.from(latestWorkflowById.values()).map((wf) => <WorkflowCard key={`${wf.workflow.id}-${wf.version.version}-${wf.latestRun?.id ?? "draft"}-${wf.latestRun?.status ?? ""}`} api={api} botId={bot.id} fixture={fixture} initial={wf} onRunStarted={onRunStarted} />)}
     {terminal && currentStatus !== "completed" && <p className="text-xs capitalize text-muted-foreground">{currentStatus}</p>}
     {connection === "reconnecting" && <p className="text-xs text-muted-foreground">Reconnecting…</p>}
     {connection === "connecting" && terminal && !parts.length && <p className="chat-loading text-xs text-muted-foreground">Loading reply…</p>}

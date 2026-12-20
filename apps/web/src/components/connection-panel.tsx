@@ -1,6 +1,6 @@
 "use client";
 /** Account-wide app connections and capability catalog, shared by all bots. */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import type { AppId, CatalogEntry, Connection } from "@loomy/contracts";
 import {
@@ -12,6 +12,7 @@ import { useSwipeable } from "react-swipeable";
 import { useWebHaptics } from "web-haptics/react";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "./ui/dialog";
 import { type ApiClient, message, post } from "@/lib/api";
+import { useAppCatalog } from "@/lib/use-app-catalog";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { PhotosPickerPanel } from "./photos-picker";
@@ -79,43 +80,24 @@ function AppList({ api, fixture, onClose }: Props & { onClose: () => void }) {
       if (atTop.current && absY > absX * 2) onClose();
     },
   });
-  const [entries, setEntries] = useState<CatalogEntry[]>();
+  const { data: entries, error: catalogError, refetch } = useAppCatalog(api);
   const [query, setQuery] = useState("");
-  const [error, setError] = useState<string>();
+  const [operationError, setError] = useState<string>();
   const [busyKey, setBusyKey] = useState<string>();
   const [messages, setMessages] = useState<{ subject: string; body: string }[]>();
+  const error = operationError ?? (catalogError ? message(catalogError) : undefined);
 
-  const loadCatalog = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const next = await api.json<CatalogEntry[]>("/catalog", { signal });
-      if (!signal?.aborted) {
-        setEntries(next);
-        setError(undefined);
-      }
-    } catch (cause) {
-      if (!signal?.aborted) setError(message(cause));
-    }
-  }, [api]);
+  async function loadCatalog() {
+    setError(undefined);
+    await refetch();
+  }
 
+  // A popup may return focus without changing the document visibility state.
   useEffect(() => {
-    const controller = new AbortController();
-    const fetchCatalog = (signal?: AbortSignal) =>
-      api.json<CatalogEntry[]>("/catalog", { signal }).then(
-        (next) => { if (!signal?.aborted) { setEntries(next); setError(undefined); } },
-        (cause) => { if (!signal?.aborted) setError(message(cause)); },
-      );
-    void fetchCatalog(controller.signal);
-    const refreshOnReturn = () => {
-      if (document.visibilityState === "visible") void fetchCatalog();
-    };
-    window.addEventListener("focus", refreshOnReturn);
-    document.addEventListener("visibilitychange", refreshOnReturn);
-    return () => {
-      controller.abort();
-      window.removeEventListener("focus", refreshOnReturn);
-      document.removeEventListener("visibilitychange", refreshOnReturn);
-    };
-  }, [api]);
+    const onFocus = () => { void refetch({ cancelRefetch: false }); };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refetch]);
 
   async function connect(app: CatalogEntry) {
     setBusyKey(app.id);

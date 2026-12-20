@@ -6,7 +6,12 @@ import { type ApiClient, message, pollPhotoPickerSession, post } from "@/lib/api
 import { Button } from "./ui/button";
 
 /** Render the Google Photos Picker session handoff, polling controls, and selected items. */
-export function PhotosPickerPanel({ api, connectionId, fixture }: { api: ApiClient; connectionId: string; fixture: boolean }) {
+export function PhotosPickerPanel({ api, connectionId, fixture, onUseSelection }: {
+  api: ApiClient;
+  connectionId: string;
+  fixture: boolean;
+  onUseSelection?: (sessionId: string) => void;
+}) {
   const [session, setSession] = useState<PhotoPickerSessionView>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -187,6 +192,9 @@ export function PhotosPickerPanel({ api, connectionId, fixture }: { api: ApiClie
         </>}
         {session.status === "ready" && <>
           <span role="status" className="font-medium">Selected {session.items?.length ?? 0} photo{(session.items?.length ?? 0) === 1 ? "" : "s"}.</span>
+          {onUseSelection && <Button type="button" size="sm" disabled={busy} onClick={() => onUseSelection(session.sessionId)}>
+            Use selection
+          </Button>}
           <Button size="sm" variant="outline" className="h-8 rounded-full px-3" disabled={busy} onClick={() => void start()}>
             Select more
           </Button>

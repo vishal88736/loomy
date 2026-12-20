@@ -2,6 +2,7 @@
 import { expect, test, type CDPSession, type Locator, type Page } from "@playwright/test";
 import type { RunEvent } from "@loomy/contracts";
 import type { WorkflowSnapshot } from "@loomy/contracts/workflow";
+import { REAL_APPS } from "@loomy/contracts/apps";
 import { avatarColors } from "@loomy/contracts/avatar";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -11,6 +12,21 @@ async function capture(target: Page | Locator, name: string) {
   if (!directory) return;
   await mkdir(directory, { recursive: true });
   await target.screenshot({ path: join(directory, name), animations: "disabled" });
+}
+
+/** Preserve the tested width while fitting long cards between the fixed chat controls for review. */
+async function captureWorkflow(card: Locator, name: string) {
+  if (!process.env.LOOMY_SCREENSHOT_DIR) return;
+  const page = card.page();
+  const viewport = page.viewportSize()!;
+  const height = await card.evaluate(element => element.offsetHeight);
+  try {
+    await page.setViewportSize({ width: viewport.width, height: Math.max(viewport.height, height + 320) });
+    await card.evaluate(element => element.scrollIntoView({ block: "center", behavior: "instant" }));
+    await capture(card, name);
+  } finally {
+    await page.setViewportSize(viewport);
+  }
 }
 
 async function signIn(page: Page, user = "Alice") {
@@ -1219,7 +1235,8 @@ async function connectApps(page: Page, labels: string[]) {
   const apps = page.getByRole("dialog", { name: "Connect apps" });
   for (const label of labels) {
     await apps.getByRole("searchbox", { name: "Search apps" }).fill(label);
-    const btn = apps.getByRole("button", { name: `Connect ${label}` });
+    await expect(apps.getByRole("heading", { name: label })).toBeVisible();
+    const btn = apps.getByRole("button", { name: `Connect ${label}`, exact: true });
     if (await btn.count()) {
       await btn.click();
       await expect(apps.getByText(`${label} · connected`, { exact: true })).toBeVisible();
@@ -1725,4 +1742,93 @@ test("delete confirmations protect chat and workflow separately on desktop and m
   await expect(page.getByRole("link", { name: /Keep this bot/ })).toBeVisible();
   await page.goto(botUrl);
   await expect(page.getByRole("heading", { name: "Bot not found" })).toBeVisible();
+});
+
+test("chat builds, edits and runs an unattended digest across the entire app catalog", async ({ page }) => {
+  test.setTimeout(100_000);
+  await signIn(page);
+  await createBot(page, "Round the clock");
+  await send(page, "Make an autonomous agent that checks every app around the clock, even when I am offline.");
+  const cards = page.getByTestId("workflow-card");
+  await expect(cards).toHaveCount(1);
+  const card = cards.last();
+  await expect(card).toContainText("0 * * * *");
+  await expect(card.getByRole("list", { name: "Workflow steps" }).getByRole("listitem")).toHaveCount(REAL_APPS.length + 2);
+  await expect(card.getByRole("button", { name: "Activate" })).toBeDisabled();
+  await expect(card.getByRole("button", { name: "Run", exact: true })).toBeDisabled();
+  await expect(page.getByTestId("assistant-reply").last()).toContainText("Saved a workflow draft for " + REAL_APPS.length + " apps");
+  await send(page, "Change this to every 20 minutes in Asia/Kolkata");
+  await expect(cards).toHaveCount(2);
+  await expect(card).toContainText("*/20 * * * *");
+  await expect(card).toHaveAttribute("data-workflow-version", "2");
+  await page.reload();
+  await expect(card).toHaveAttribute("data-workflow-version", "2");
+  await expect(card.getByText(/Missing app connection/)).toContainText("google-sheets");
+  await card.getByText(/Set up app inputs/).click();
+  const sheet = card.getByLabel("Google Sheets · Spreadsheet ID", { exact: true });
+  await sheet.fill("sheet_123");
+  await connectApps(page, REAL_APPS.map(app => app.displayName));
+  await expect(card.getByText(/Missing app connection/)).toHaveCount(0);
+  await expect(sheet).toHaveValue("sheet_123");
+  await page.setViewportSize({width: 390, height: 844});
+  const values = {
+    "Google Drive · Drive query": "budget",
+    "Google Docs · Document ID": "doc_123",
+    "Google Sheets · Range": "Sheet1!A1:B2",
+    "Google Slides · Presentation ID": "deck_123",
+    "Google Meet · Meeting space ID": "abc-defg-hij",
+    "Google Contacts · Query": "Demo",
+    "Google Forms · Form ID": "form_123",
+    "Slack · Slack channel": "C012345",
+    "Slack · Thread timestamp": "12345.123456",
+    "Notion · Query": "notes",
+  };
+  for (const [label, value] of Object.entries(values)) await card.getByLabel(label, { exact: true }).fill(value);
+  await expect(card).toContainText("Ready to save");
+  expect(await card.evaluate(el => el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await captureWorkflow(card, "all-apps-setup.png");
+  const updated = page.waitForResponse(r => r.request().method() === "PATCH" && r.url().includes("/workflows/"));
+  await card.getByRole("button", { name: "Save inputs" }).click();
+  const saved = await (await updated).json() as WorkflowSnapshot;
+  expect(saved.missingInputs).toEqual([]);
+  expect(saved.missingConnections).toEqual([]);
+  expect(saved.version.nodes.filter(n => n.kind === "action").map(n => n.app).sort()).toEqual(REAL_APPS.map(a => a.id).sort());
+  expect(saved.version.nodes.find(n => n.app === "google-photos")?.capability).toBe("photos.albums.list");
+  expect(saved.version.nodes.some(n => n.kind === "approval")).toBe(false);
+  await expect(card).toHaveAttribute("data-workflow-version", "3");
+  await card.getByRole("button", { name: "Activate" }).click();
+  await expect(card.getByRole("status")).toContainText("Workflow active");
+  await card.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect(card.getByRole("status")).toContainText("Workflow paused");
+  await page.setViewportSize({width: 1280, height: 900});
+  await card.getByRole("button", { name: "Run", exact: true }).click();
+  await expect(cards).toHaveCount(3);
+  const digest = card.locator("details").filter({ hasText: "Latest summary" });
+  for (const sample of ["Welcome to the demo inbox", "Demo row", "Demo project album", "Sample Slack thread message.", "Meeting notes"]) {
+    await expect(digest).toContainText(sample);
+  }
+  await expect(card.getByRole("listitem").filter({ hasText: "done" })).toHaveCount(REAL_APPS.length + 2);
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
+  await captureWorkflow(card, "all-apps-result.png");
+  await page.reload();
+  await expect(card).toContainText("Demo project album");
+});
+
+test("a specific Photos selection can be attached to a manual draft without copying session IDs", async ({ page }) => {
+  await signIn(page);
+  await createBot(page, "Photo selection");
+  await connectApps(page, ["Google Photos"]);
+  await send(page, "Create a manual workflow for photos.get_selection in Google Photos.");
+  const card = page.getByTestId("workflow-card").first();
+  await card.getByRole("button", { name: /Get selected photos/ }).click();
+  await card.getByRole("button", { name: "Choose photos" }).click();
+  await card.getByRole("button", { name: "Select photos" }).click();
+  await card.getByRole("button", { name: "Complete demo selection" }).click();
+  await card.getByRole("button", { name: "Use selection" }).click();
+  await expect(card.getByLabel("Photos Picker session ID")).not.toHaveValue("");
+  await card.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(card).toHaveAttribute("data-workflow-version", "2");
+  await expect(card.getByRole("button", { name: "Activate" })).toHaveCount(0);
+  await card.getByRole("button", { name: "Run", exact: true }).click();
+  await expect(page.getByTestId("assistant-reply").last()).toContainText("Workflow completed");
 });

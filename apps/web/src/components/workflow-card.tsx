@@ -3,12 +3,15 @@
 import { useMemo, useState } from "react";
 import Image from "next/image";
 import { AlertTriangle, CheckCircle2, Clock, Link2, List, Network, Pause, Play, Plus, Save, Trash2, ZoomIn, ZoomOut } from "lucide-react";
-import type { AppId, Run, StepStatus, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
-import { APP_BY_ID, CAPABILITY_BY_ID, REAL_APPS, isCapabilityId } from "@loomy/contracts/apps";
+import type { AppId, Connection, Run, StepStatus, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
+import { APP_BY_ID, CAPABILITY_BY_ID, REAL_APPS, appConnectionStatus, isCapabilityId } from "@loomy/contracts/apps";
 import { formatSheetRowValues, validateWorkflowGraph, portsForNode, operationFields, isIssueTrigger, parseSheetRowValues } from "@loomy/contracts/workflow";
+import { describeSchedule } from "@loomy/contracts/schedule";
 import { type ApiClient, botPath, message, patch, post } from "@/lib/api";
 import { useWorkflowRemoval } from "@/lib/use-chat-history";
+import { useAppCatalog } from "@/lib/use-app-catalog";
 import { DeleteConfirmation } from "./delete-confirmation";
+import { PhotosPickerPanel } from "./photos-picker";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Textarea } from "./ui/textarea";
@@ -81,6 +84,8 @@ function fieldLabel(field: string, app?: AppId): string {
     case "pageId": return "Notion page ID";
     case "blockId": return "Notion block ID";
     case "channel": return "Slack channel";
+    case "threadTs": return "Thread timestamp";
+    case "spaceId": return "Meeting space ID";
     case "spaceName":
     case "space": return "Google Chat space ID";
     case "documentId": return "Document ID";
@@ -95,9 +100,10 @@ function fieldLabel(field: string, app?: AppId): string {
   }
 }
 
-export function WorkflowCard({ api, botId, initial, onRunStarted }: {
+export function WorkflowCard({ api, botId, initial, fixture, onRunStarted }: {
   api: ApiClient;
   botId: string;
+  fixture: boolean;
   initial: WorkflowSnapshot;
   onRunStarted?: (run: Run) => void;
 }) {
@@ -108,16 +114,22 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   const [edges, setEdges] = useState<WorkflowEdge[]>(initial.version.edges);
   const [selectedId, setSelectedId] = useState<string>(initial.version.nodes[0]?.id ?? "");
   const [zoom, setZoom] = useState(1);
-  const [view, setView] = useState<"graph" | "list">("graph");
+  const [view, setView] = useState<"graph" | "list" | "auto">(initial.version.nodes.length > 8 ? "list" : "auto");
   const [connectTo, setConnectTo] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
+  const [photosAccount, setPhotosAccount] = useState<string>();
 
   const validation = useMemo(
     () => validateWorkflowGraph({ nodes, edges, cron: snap.version.cron, timezone: snap.version.timezone }),
     [nodes, edges, snap.version.cron, snap.version.timezone],
   );
+  // Keep setup inputs mounted while the owner types. Recompute after saving a new version.
+  const setup = useMemo(() => {
+    const saved = validateWorkflowGraph(snap.version);
+    return saved.ok && saved.missingFields.length > 3 ? saved.missingFields : [];
+  }, [snap.version]);
   const orderedIds = validation.ok ? validation.order : nodes.map((n) => n.id);
   const nodeMap = useMemo(() => new Map(nodes.map((n, i) => [n.id, { node: n, index: i }])), [nodes]);
   const stepStatus = useMemo(() => {
@@ -131,6 +143,12 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   const selected = nodes.find((n) => n.id === selectedId);
   const dirty = JSON.stringify(nodes) !== JSON.stringify(snap.version.nodes) || JSON.stringify(edges) !== JSON.stringify(snap.version.edges);
   const executedVersion = snap.latestRun?.version ?? snap.version.version;
+  const summaries = executedVersion !== snap.version.version || dirty ? [] : (snap.latestRun?.steps ?? []).flatMap(step => {
+    const node = nodeMap.get(step.nodeId)?.node;
+    if (node?.kind !== "summarize" || step.status !== "completed" || !step.output ||
+        typeof step.output !== "object" || !("text" in step.output) || typeof step.output.text !== "string") return [];
+    return [{ id: node.id, label: node.label, text: step.output.text.slice(0, 4000) }];
+  });
   const issueTrigger = nodes.some(isIssueTrigger);
   const activate = snap.workflow.status === "draft";
   const basePath = `${botPath(botId)}/workflows/${encodeURIComponent(snap.workflow.id)}`;
@@ -144,6 +162,28 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     setNodes((prev) => prev.map((node) => node.id === id ? { ...node, ...change } : node));
     setNotice(undefined);
     setError(undefined);
+  }
+
+  function renderField(node: WorkflowNode, field: string, setupLabel?: string) {
+    const label = fieldLabel(field, node.app);
+    const value = node.config[field];
+    const multiline = ["text", "body", "notes"].includes(field);
+    const Field = multiline ? Textarea : Input;
+    const accessibleName = setupLabel ? setupLabel + " · " + label : label;
+    return <label key={node.id + "." + field} className={setupLabel ? "grid min-w-0 gap-1 text-xs" :
+      "flex min-w-44 items-center gap-1.5 " + (multiline ? "basis-full" : "flex-1")}>
+      <span className="text-muted-foreground">{accessibleName}</span>
+      <Field aria-label={accessibleName} className={multiline ? "min-h-20 max-h-52 min-w-0 text-xs" : "h-8 min-w-0 text-xs"}
+        placeholder={field === "values" ? 'e.g. "Smith, John", Urgent' : field === "accessType" ? "OPEN, TRUSTED, or RESTRICTED" : undefined}
+        value={Array.isArray(value) ? formatSheetRowValues(value) : String(value ?? "")}
+        onChange={event => {
+          const config = { ...node.config };
+          const raw = event.target.value;
+          if (!raw) delete config[field];
+          else config[field] = field === "values" ? parseSheetRowValues(raw, { preserveEmpty: true }) : raw;
+          updateNode(node.id, { config });
+        }} />
+    </label>;
   }
 
   /** Start an independent branch from the trigger, with a private gate for each mutation. */
@@ -169,6 +209,19 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
 
   const operation = selected?.kind === "action" && selected.capability && CAPABILITY_BY_ID.get(selected.capability);
   const fields = selected && isIssueTrigger(selected) ? ["repo"] : operation ? operationFields(operation.id) : [];
+
+  /** Resolve an owned account only when the owner asks to select specific photos. */
+  async function preparePicker() {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const accounts = await api.json<Connection[]>("/connections?app=google-photos");
+      const account = accounts.find(item => item.app === "google-photos" && item.status === "connected");
+      if (account) setPhotosAccount(account.id);
+      else setError("Connect Google Photos in Apps first.");
+    } catch (cause) { setError(message(cause)); }
+    finally { setBusy(false); }
+  }
 
   function addEdge() {
     if (!selected || !connectTo || connectTo === selected.id) return;
@@ -239,7 +292,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
         ...prev,
         workflow: next.workflow,
         ...(prev.version.version === next.version.version
-          ? { missingConnections: next.missingConnections, missingInputs: next.missingInputs }
+          ? { missingConnections: next.missingConnections, missingInputs: next.missingInputs, connectionStatuses: next.connectionStatuses }
           : {}),
       }));
       const versionNote = snap.version.version !== next.workflow.currentVersion ? ` (applies to v${next.workflow.currentVersion})` : "";
@@ -258,14 +311,29 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     finally { setBusy(false); }
   }
 
-  const missingConns = snap.missingConnections ?? [];
-  const statusByApp = snap.connectionStatuses ?? {};
-  const revokedApps = [...new Set(nodes.map((n) => n.app).filter((a): a is AppId => Boolean(a && statusByApp[a] === "revoked")))];
-  const workspaceApps = [...new Set(nodes.map((n) => n.app).filter((a): a is AppId => Boolean(a && APP_BY_ID.get(a)?.workspaceOnly)))];
-  const missingInputs = validation.ok ? validation.missingInputs : [];
+  // Editing a draft should survive connecting accounts, including a return from OAuth in another tab.
+  const { data: catalog } = useAppCatalog(api);
+  const statusByApp = { ...snap.connectionStatuses };
+  for (const app of catalog ?? []) statusByApp[app.id] = appConnectionStatus(app.connections);
+  const needed = [...new Set(nodes.flatMap(node => node.app ? [node.app] : []))];
+  const missingConns = needed.filter(app => statusByApp[app] ? statusByApp[app] !== "connected" : snap.missingConnections?.includes(app));
+  const revokedApps = missingConns.filter(app => statusByApp[app] === "revoked");
+  const workspaceApps = missingConns.filter(app => APP_BY_ID.get(app)?.workspaceOnly);
+  const missingInputs = validation.ok ? validation.missingFields : [];
+  const setupFields = setup.flatMap(({ nodeId, fields }) => {
+    const node = nodeMap.get(nodeId)?.node;
+    const original = snap.version.nodes.find(n => n.id === nodeId);
+    if (!node?.app || node.capability !== original?.capability) return [];
+    const name = APP_BY_ID.get(node.app)?.displayName ?? node.label;
+    return fields.map(field => renderField(node, field, name));
+  });
+  const otherMissing = missingInputs.filter(item => !setup.some(saved =>
+    saved.nodeId === item.nodeId && saved.message === item.message && nodeMap.get(item.nodeId)?.node.capability ===
+      snap.version.nodes.find(node => node.id === item.nodeId)?.capability,
+  ));
   if (removal.deleted) return null;
 
-  return <section aria-label={`Workflow ${snap.version.name}`} data-testid="workflow-card" data-workflow-version={snap.version.version} className="w-full max-w-4xl rounded-2xl border bg-card p-3 text-sm shadow-xs">
+  return <section aria-label={`Workflow ${snap.version.name}`} data-testid="workflow-card" data-workflow-version={snap.version.version} className="min-w-0 w-full max-w-4xl rounded-2xl border bg-card p-3 text-sm shadow-xs [overflow-wrap:anywhere]">
     <header className="flex flex-wrap items-center gap-2 border-b pb-2.5">
       <div className="min-w-48 flex-1">
         <h3 className="flex flex-wrap items-center gap-2 font-semibold">
@@ -278,15 +346,17 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
         </h3>
         {snap.version.cron && (
           <p className="mt-0.5 flex items-center gap-1 text-xs text-muted-foreground">
-            <Clock className="size-3.5" /> {snap.version.cron} ({snap.version.timezone ?? "UTC"})
+            <Clock className="size-3.5 shrink-0" />
+            <span>{describeSchedule(snap.version.cron)} ({snap.version.timezone ?? "UTC"}) <code className="ml-1 text-[10px]">{snap.version.cron}</code></span>
           </p>
         )}
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
-        <Button type="button" size="xs" variant="outline" aria-label="Toggle graph or list view" onClick={() => setView(view === "graph" ? "list" : "graph")}>
-          {view === "graph" ? <><List className="size-3.5" /> List</> : <><Network className="size-3.5" /> Graph</>}
+        <Button type="button" size="xs" variant="outline" aria-label="Toggle graph or list view" onClick={() => setView(view === "auto" ? (window.matchMedia("(min-width: 768px)").matches ? "list" : "graph") : view === "graph" ? "list" : "graph")}>
+          <span className={view === "auto" ? "hidden items-center gap-1 md:inline-flex" : view === "graph" ? "inline-flex items-center gap-1" : "hidden"}><List className="size-3.5" /> List</span>
+          <span className={view === "auto" ? "inline-flex items-center gap-1 md:hidden" : view === "list" ? "inline-flex items-center gap-1" : "hidden"}><Network className="size-3.5" /> Graph</span>
         </Button>
-        {view === "graph" && <span className="hidden items-center gap-1 md:inline-flex">
+        {view !== "list" && <span className="hidden items-center gap-1 md:inline-flex">
           <Button type="button" size="xs" variant="ghost" aria-label="Zoom out workflow" onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.1).toFixed(1))))}><ZoomOut className="size-3.5" /></Button>
           <span className="text-[11px] tabular-nums text-muted-foreground">{Math.round(zoom * 100)}%</span>
           <Button type="button" size="xs" variant="ghost" aria-label="Zoom in workflow" onClick={() => setZoom((z) => Math.min(1.4, Number((z + 0.1).toFixed(1))))}><ZoomIn className="size-3.5" /></Button>
@@ -295,12 +365,17 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
         {snap.version.cron && <Button type="button" size="xs" variant="outline" disabled={busy || (activate && (dirty || !validation.ok || !!missingInputs.length || snap.workflow.currentVersion !== snap.version.version))} onClick={() => void togglePause()}>
           {activate ? <><Play className="size-3.5" /> Activate</> : snap.workflow.status === "paused" ? <><Play className="size-3.5" /> Resume</> : <><Pause className="size-3.5" /> Pause</>}
         </Button>}
-        <Button type="button" size="xs" disabled={busy || dirty || (issueTrigger && snap.workflow.status !== "active")} onClick={() => void runNow()}><Play className="size-3.5" /> {issueTrigger ? "Check now" : "Run"}</Button>
+        <Button type="button" size="xs" disabled={busy || dirty || !validation.ok || !!missingInputs.length || (issueTrigger && snap.workflow.status !== "active")} onClick={() => void runNow()}><Play className="size-3.5" /> {issueTrigger ? "Check now" : "Run"}</Button>
         <Button type="button" aria-label="Delete workflow" title="Delete workflow" size="icon-sm" variant="ghost"
           className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive" disabled={busy}
           onClick={() => setConfirmDelete(true)}><Trash2 /></Button>
       </div>
     </header>
+
+    {summaries.map(summary => <details key={summary.id} open className="mt-3 rounded-xl bg-muted/50 p-3 text-xs">
+      <summary className="cursor-pointer font-semibold">{summaries.length > 1 ? summary.label : "Latest summary"}</summary>
+      <div className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap leading-5">{summary.text}</div>
+    </details>)}
 
     <select className="mt-2 h-8 max-w-full rounded-md border bg-background px-2 text-xs" aria-label="Add app action" value="" disabled={busy} onChange={event => addOperation(event.target.value)}>
       <option value="">+ Add app action</option>
@@ -310,7 +385,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     </select>
 
     {issueTrigger && <p className="mt-2 text-xs text-muted-foreground">Only issues opened after activation are included. Each write needs your approval.</p>}
-    {(missingConns.length > 0 || revokedApps.length > 0 || workspaceApps.length > 0 || missingInputs.length > 0) && (
+    {(missingConns.length > 0 || revokedApps.length > 0 || otherMissing.length > 0) && (
       <div className="mt-2 space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/10 p-2 text-xs text-amber-800 dark:text-amber-200">
         {(missingConns.length > 0 || revokedApps.length > 0) && (
           <p className="flex items-center gap-1.5">
@@ -322,8 +397,8 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
           </p>
         )}
         {workspaceApps.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Workspace-only app(s): {workspaceApps.map((app) => APP_BY_ID.get(app)?.displayName ?? app).join(", ")} (requires Google Workspace).</p>}
-        {missingInputs.map((msg, idx) => {
-          const target = nodes.find((n) => msg.includes(`"${n.label}"`) || (isIssueTrigger(n) && /repository/i.test(msg)));
+        {otherMissing.map(({ nodeId, message: msg }, idx) => {
+          const target = nodeMap.get(nodeId)?.node;
           return (
             <div key={`${idx}-${msg}`} className="flex flex-wrap items-center gap-1.5">
               <AlertTriangle className="size-3.5 shrink-0" />
@@ -340,7 +415,18 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
       </div>
     )}
 
-    <div className={`mt-3 overflow-x-auto rounded-xl bg-muted/40 p-2 ${view === "list" ? "hidden" : "hidden md:block"}`}>
+    {setupFields.length > 0 && <details className="mt-2 rounded-xl border p-2.5">
+      <summary className="cursor-pointer text-xs font-medium">
+        Set up app inputs · {missingInputs.length ? missingInputs.length + " still needed" : "Ready to save"}
+      </summary>
+      <div className="mt-3 grid gap-x-3 gap-y-2.5 sm:grid-cols-2">{setupFields}</div>
+      {nodes.some(n => n.capability === "photos.get_selection") && <p className="mt-2 text-xs text-muted-foreground">
+        Select the Photos step to choose specific photos. Picker sessions expire.
+      </p>}
+      <Button type="button" size="xs" className="mt-3" disabled={busy || !dirty || !validation.ok} onClick={() => void save()}>Save inputs</Button>
+    </details>}
+
+    <div className={`mt-3 max-h-96 overflow-auto rounded-xl bg-muted/40 p-2 ${view === "list" ? "hidden" : view === "auto" ? "hidden md:block" : "block"}`}>
       <div style={{ width: canvasW * zoom, height: canvasH * zoom }}>
         <div className="relative origin-top-left" style={{ width: canvasW, height: canvasH, transform: `scale(${zoom})` }}>
           <svg width={canvasW} height={canvasH} className="pointer-events-none absolute inset-0" aria-hidden>
@@ -399,7 +485,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
       </div>
     </div>
 
-    <ol aria-label="Workflow steps" className={`mt-3 space-y-2 ${view === "list" ? "block" : "md:hidden"}`}>
+    <ol aria-label="Workflow steps" className={`mt-3 max-h-96 space-y-2 overflow-y-auto ${view === "list" ? "block" : view === "graph" ? "hidden" : "md:hidden"}`}>
       {orderedIds.map((id, idx) => {
         const entry = nodeMap.get(id);
         if (!entry) return null;
@@ -408,15 +494,17 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
         const appStatus = node.app ? statusByApp[node.app] : undefined;
         const isRevoked = appStatus === "revoked";
         const isMissing = node.app ? missingConns.includes(node.app) : false;
-        const isWorkspace = Boolean(node.app && APP_BY_ID.get(node.app)?.workspaceOnly);
+        const app = node.app && APP_BY_ID.get(node.app);
+        const showAppName = app && node.kind === "action" &&
+          !node.label.toLowerCase().includes(app.displayName.replace(/^Google /, "").toLowerCase());
         return <li key={node.id}>
           <button type="button" onClick={() => setSelectedId(node.id)} aria-pressed={node.id === selectedId}
             className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs ${node.id === selectedId ? "border-primary bg-muted/60" : "border-border"}`}>
-            <span className="font-medium">{idx + 1}. {node.label}</span>
-            <span className="flex items-center gap-1.5 text-muted-foreground">
+            <span className="font-medium">{idx + 1}. {showAppName && app.displayName + " · "}{node.label}</span>
+            <span className="flex shrink-0 flex-col items-end gap-1 text-muted-foreground sm:flex-row sm:items-center">
               {isRevoked && <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive">revoked</span>}
               {!isRevoked && isMissing && <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">connect</span>}
-              {isWorkspace && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium">Workspace</span>}
+              {app?.workspaceOnly && isMissing && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium">Workspace</span>}
               <span>{st ? statusLabel[st] : node.kind}</span>
             </span>
           </button>
@@ -428,7 +516,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
       <div className="mt-3 rounded-xl border bg-muted/30 p-2.5 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <label className="flex flex-1 items-center gap-1.5 min-w-44">
-            <span className="text-muted-foreground">Label</span>
+            <span className="shrink-0 text-muted-foreground">Label</span>
             <Input aria-label="Node label" className="h-8 text-xs" value={selected.label} onChange={(e) => updateNode(selected.id, { label: e.target.value })} />
           </label>
           {operation && <select aria-label="App operation" className="h-8 max-w-full rounded-md border bg-background px-2" value={operation.id} onChange={event => {
@@ -441,25 +529,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
               {app.capabilities.filter(cap => cap.kind === operation.kind).map(cap => <option key={cap.id} value={cap.id}>{cap.label}</option>)}
             </optgroup>)}
           </select>}
-          {fields.map(field => {
-            const label = fieldLabel(field, selected.app);
-            const value = selected.config[field];
-            const multiline = field === "text" || field === "body" || field === "notes";
-            const Field = multiline ? Textarea : Input;
-            return <label key={field} className={`flex min-w-44 items-center gap-1.5 ${multiline ? "basis-full" : "flex-1"}`}>
-              <span className="text-muted-foreground">{label}</span>
-              <Field aria-label={label} className={multiline ? "min-h-20 max-h-52 min-w-0 text-xs" : "h-8 min-w-0 text-xs"}
-                placeholder={field === "values" ? 'e.g. "Smith, John", Urgent' : field === "accessType" ? "OPEN, TRUSTED, or RESTRICTED" : undefined}
-                value={Array.isArray(value) ? formatSheetRowValues(value) : String(value ?? "")}
-                onChange={event => {
-                  const config = { ...selected.config };
-                  const raw = event.target.value;
-                  if (!raw) delete config[field];
-                  else config[field] = field === "values" ? parseSheetRowValues(raw, { preserveEmpty: true }) : raw;
-                  updateNode(selected.id, { config });
-                }} />
-            </label>;
-          })}
+          {fields.map(field => renderField(selected, field))}
           {operation && <Button type="button" variant="outline" size="xs" onClick={() => {
             const removed = new Set([selected.id]);
             for (const edge of edges) {
@@ -470,15 +540,22 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
             setSelectedId(nodes.find(n => n.kind === "trigger")?.id ?? "");
           }}>Remove action</Button>}
         </div>
+        {selected.capability === "photos.get_selection" && <div className="mt-2 space-y-1">
+          <p className="text-muted-foreground">Picker selections expire. For recurring checks, use List Loomy albums.</p>
+          {photosAccount
+            ? <PhotosPickerPanel key={selected.id} api={api} connectionId={photosAccount} fixture={fixture}
+                onUseSelection={sessionId => updateNode(selected.id, { config: { ...selected.config, sessionId } })} />
+            : <Button type="button" variant="outline" size="xs" disabled={busy} onClick={() => void preparePicker()}>Choose photos</Button>}
+        </div>}
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Link2 className="size-3.5 text-muted-foreground" />
-          <select aria-label="Connect to node" className="h-8 rounded-md border bg-background px-2 text-xs" value={connectTo} onChange={(e) => setConnectTo(e.target.value)}>
+          <select aria-label="Connect to node" className="h-8 max-w-full rounded-md border bg-background px-2 text-xs" value={connectTo} onChange={(e) => setConnectTo(e.target.value)}>
             <option value="">Connect outgoing edge to…</option>
             {nodes.filter((n) => n.id !== selected.id).map((n) => <option key={n.id} value={n.id}>{n.label}</option>)}
           </select>
           <Button type="button" size="xs" variant="outline" disabled={!connectTo} onClick={addEdge}><Plus className="size-3.5" /> Connect</Button>
           {edges.filter((e) => e.from === selected.id).map((edge) => (
-            <span key={edge.id} className="inline-flex items-center gap-1 rounded-full bg-background px-2 py-0.5 border">
+            <span key={edge.id} className="inline-flex max-w-full items-center gap-1 rounded-full bg-background px-2 py-0.5 border">
               → {nodeMap.get(edge.to)?.node.label ?? edge.to}
               <button type="button" aria-label={`Disconnect ${selected.label} from ${edge.to}`} onClick={() => removeEdge(edge.id)}><Trash2 className="size-3 text-muted-foreground hover:text-destructive" /></button>
             </span>

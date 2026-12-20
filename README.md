@@ -6,7 +6,7 @@ Built on [Rivet](https://rivet.dev/) Actors, Pi Durable, Next.js 16, and AWS.
 
 **Live pilot:** [d20wvis3736tfa.cloudfront.net](https://d20wvis3736tfa.cloudfront.net)
 
-[Features](#features) · [Architecture](#architecture--data-flow) · [AWS Stack](#how-aws-is-used) · [Connected Apps](#connected-apps-15-apps--47-operations) · [Quick Start](#quick-start) · [Testing](#testing--verification) · [Deployment](#deployment--cicd) · [Docs](#documentation)
+[Features](#features) · [Architecture](#architecture--data-flow) · [AWS Stack](#how-aws-is-used) · [Connected Apps](#connected-apps-15-apps--50-operations) · [Quick Start](#quick-start) · [Testing](#testing--verification) · [Deployment](#deployment--cicd) · [Docs](#documentation)
 
 ---
 
@@ -109,9 +109,9 @@ Production runs in **`ap-south-1` (Mumbai)** with keyless IAM roles — no stati
 
 ---
 
-## Connected Apps (15 Apps · 47 Operations)
+## Connected Apps (15 Apps · 50 Operations)
 
-The shared catalog in [packages/contracts/src/apps.ts](packages/contracts/src/apps.ts) defines **47 operations across 15 integrations**. All write and edit operations require explicit user approval before execution.
+The shared catalog in [packages/contracts/src/apps.ts](packages/contracts/src/apps.ts) defines **50 operations across 15 integrations**. All write and edit operations require explicit user approval before execution.
 
 | App | Auth Path | Operations | Live Verification Status |
 | --- | --- | --- | --- |
@@ -123,15 +123,26 @@ The shared catalog in [packages/contracts/src/apps.ts](packages/contracts/src/ap
 | **Google Slides** | Direct Google OAuth | `slides.read`, `slides.create`, `slides.update` | OAuth `302 OK`; live consent & writes pending |
 | **Google Calendar** | Direct Google OAuth | `calendar.list`, `calendar.create`, `calendar.update` | OAuth `302 OK`; live consent & writes pending |
 | **Google Meet** | Direct Google OAuth *(Workspace)* | `meet.read`, `meet.create`, `meet.update` | OAuth `302 OK`; Workspace consent & writes pending |
-| **Google Photos** | Direct Google OAuth (Picker + app albums) | `photos.pick`, `photos.get_selection`, `photos.album.create`, `photos.album.update` | OAuth `302 OK`; live Picker & album checks pending |
+| **Google Photos** | Direct Google OAuth (Picker + app albums) | `photos.albums.list`, `photos.pick`, `photos.get_selection`, `photos.album.create`, `photos.album.update` | OAuth `302 OK`; live Picker & album checks pending |
 | **Google Tasks** | Direct Google OAuth | `tasks.list`, `tasks.create`, `tasks.update` | OAuth `302 OK`; live consent & writes pending |
 | **Google Contacts** | Direct Google OAuth | `contacts.search`, `contacts.create`, `contacts.update` | OAuth `302 OK`; live consent & writes pending |
 | **Google Forms** | Direct Google OAuth | `forms.read`, `forms.summarize`, `forms.create`, `forms.update` | OAuth `302 OK`; live consent & writes pending |
 | **Google Chat** | Direct Google OAuth *(Workspace)* | `chat.spaces.list`, `chat.message.create`, `chat.message.update` | OAuth `302 OK`; Workspace consent & writes pending |
 | **Slack** | Composio v3.1 | `slack.thread.read`, `slack.message.post`, `slack.message.update` | Auth config & Connect Link verified; live consent pending |
-| **GitHub** | Composio v3.1 | `github.issues.list`, `github.issue.create`, `github.issue.update` | Auth config & Connect Link verified; live consent pending |
+| **GitHub** | Composio v3.1 | `github.repos.list`, `github.pulls.list`, `github.issues.list`, `github.issue.create`, `github.issue.update` | Auth config & Connect Link verified; live consent pending |
 
 See [docs/google-service-coverage.md](docs/google-service-coverage.md) for Workspace caveats, Google Photos Picker vs. retired Library listing scopes, and excluded Google APIs (e.g., Keep). Full live evidence lives in [docs/live-acceptance.md](docs/live-acceptance.md).
+
+### Monitor apps while chat is closed
+
+Try **“Check every connected app every two hours and give me a digest.”** Asking for **all apps** also includes integrations you have yet to connect. Chat uses the shared catalog to look up operations, account status, input fields and available outputs. If the model misses an app or only describes a plan, Loomy can complete an unambiguous monitoring request using catalog reads. An always-on request without a specific interval defaults to hourly in UTC.
+
+1. Review the draft in chat. Check the selected operations and the schedule. Ask for a change such as **“Change it to every 30 minutes in Asia/Kolkata.”**
+2. Connect missing accounts in **Apps**. Fill in the highlighted fields on the workflow card, such as a spreadsheet ID and range or a Slack channel and thread timestamp. Save your changes.
+3. Select **Run** to test the workflow, then **Activate** to start background runs. Review the latest results on the card. **Pause** stops the schedule. Closing the browser does not pause it.
+
+A general monitor reads one supported source per app and combines bounded excerpts. It cannot inspect every resource in an account. Google Chat and Meet require eligible Workspace accounts. Background Photos checks list only albums created by Loomy and may require reconnecting Photos. Picker selections are temporary. Each write waits for your approval, including writes in scheduled runs.
+
 
 ---
 
@@ -143,7 +154,7 @@ loomy/
 │   ├── api/                 # TypeScript API, Rivet Actors, Pi Durable, workflows, schedules, dictation, push
 │   └── web/                 # Next.js 16 web app, chat/workflow UI, DCV & replay viewers, Playwright E2E
 ├── packages/
-│   ├── contracts/           # Shared types, 15-app/47-op catalog, workflow DAG schema & validation
+│   ├── contracts/           # Shared types, 15-app/50-op catalog, workflow DAG schema & validation
 │   └── providers/           # Direct Google OAuth (PKCE), Composio v3.1 client, 15 adapters, AgentCore/local browser
 ├── infra/
 │   ├── pilot.yaml           # CloudFormation: EC2, EBS, S3, Cognito, DynamoDB, CloudFront, AgentCore Browser
@@ -222,6 +233,7 @@ git diff --check
 
 Optional live/env-gated checks:
 - **Native unattended cron:** `LOOMY_TEST_NATIVE_CRON=1 pnpm test:integration` (enabled in CI)
+- **Live workflow model** with fixture accounts and a synthetic prompt runs with `LOOMY_SMOKE_WORKFLOW_MODEL=bedrock pnpm --filter @loomy/api exec vitest run src/runtime.test.ts -t "live workflow model"`. Use `sarvam` for the alternative provider. This uses a real model call, verifies a builder invocation, and leaves the workflow inactive.
 - **Live AgentCore Browser smoke** (run inside the scoped EC2 `HostRole` container): `LOOMY_AGENTCORE_SMOKE=1 pnpm --filter @loomy/providers exec tsx src/agentcore-live.smoke.ts`
 - **Live Sarvam usage recovery:** `LOOMY_USAGE_SMOKE=1 pnpm --filter @loomy/api exec vitest run src/runtime.test.ts -t "live usage"`
 - **Production public smoke check:** `SMOKE_AUTH_MODE=cognito-google bash deploy/smoke-production.sh https://d20wvis3736tfa.cloudfront.net`
