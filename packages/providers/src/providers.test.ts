@@ -107,6 +107,25 @@ test("connection identity persists across restart, denies writes, rejects stale 
   }
 });
 
+test("bot deletion removes only the specified run approvals and preserves accounts and app drafts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-approval-delete-"));
+  try {
+    const store = new FixtureStore(dir);
+    const connections = new ConnectionService(store);
+    const { id } = await connections.connect("alice");
+    const draft = { operationId: "delete", subject: "Test", body: "Delete approval" };
+    const remove = await connections.requestDraft("alice", id, draft, "run-one");
+    const keep = await connections.requestDraft("alice", id, { ...draft, operationId: "keep" }, "run-two");
+    await connections.respondApproval("alice", remove.id, "approve", "run-one");
+    await connections.forgetRunApprovals("alice", ["run-one"]);
+    await connections.forgetRunApprovals("alice", ["run-one"]);
+    const restored = new ConnectionService(store);
+    await assert.rejects(restored.respondApproval("alice", remove.id, "approve", "run-one"), status(404));
+    assert.equal((await restored.respondApproval("alice", keep.id, "deny", "run-two")).status, "denied");
+    assert.deepEqual((await restored.read("alice", id)).drafts, [draft]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test("router refuses unverified run starts and invalid approvals", async () => {
   const dir = await mkdtemp(join(tmpdir(), "loomy-router-"));
   const router = createProviderRouter({ dataDir: dir, browserProvider: "local", toolProvider: "fixture" });

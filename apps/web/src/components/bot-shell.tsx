@@ -3,7 +3,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import Link, { type LinkProps } from "next/link";
 import { usePathname } from "next/navigation";
-import { Menu, Search, Plus, Pencil, LogOut, Settings } from "lucide-react";
+import { Menu, Search, Plus, Pencil, LogOut, Settings, Trash2 } from "lucide-react";
+import { DeleteConfirmation } from "./delete-confirmation";
 import { createApi, botPath, post, patch, message } from "@/lib/api";
 import type { Bot } from "@/lib/contracts";
 import type { Account, ClientAuth } from "@/lib/supabase/gate";
@@ -34,6 +35,7 @@ export function BotShell({ account, clientAuth }: { account: Account; clientAuth
   const [bots, setBots] = useState<Bot[]>();
   const [error, setError] = useState<string>();
   const [modal, setModal] = useState<"new" | Bot | null>(null);
+  const [deleting, setDeleting] = useState<Bot | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   useEffect(() => {
     // Push is optional. Keep chat available if service workers are disabled.
@@ -107,6 +109,24 @@ export function BotShell({ account, clientAuth }: { account: Account; clientAuth
     );
     return () => { live = false; };
   }, [api]);
+
+  /** Leave other bot drafts and their scroll positions alone. */
+  async function removeBot(bot: Bot) {
+    await api.request(botPath(bot.id), { method: "DELETE" });
+    const queryKey = ["history", bot.id];
+    await queryClient.cancelQueries({ queryKey });
+    queryClient.removeQueries({ queryKey });
+    setBots(current => current?.filter(item => item.id !== bot.id));
+    setPreviews(current => {
+      const next = { ...current };
+      delete next[bot.id];
+      return next;
+    });
+    if (active?.id === bot.id) {
+      window.history.replaceState(null, "", "/bots");
+      showBots(true);
+    }
+  }
 
   async function save(name: string, instructions: string, avatar: ChosenAvatar) {
     if (modal && modal !== "new") {
@@ -192,31 +212,39 @@ export function BotShell({ account, clientAuth }: { account: Account; clientAuth
       {searchOpen && <div className="hidden px-3 pb-2 md:flex">{search}</div>}
       <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-2.5 pt-1 [scrollbar-width:thin]">
         {filtered?.map((bot) => (
-          <ContextMenu.Root key={bot.id}>
-            <ContextMenu.Trigger asChild>
-              <Link {...shellLink(botPath(bot.id))} aria-current={bot.id === active?.id ? "page" : undefined}
-                aria-keyshortcuts="Shift+F10" onKeyDown={(event) => {
-                  if (event.shiftKey && event.key === "F10") {
-                    event.preventDefault();
-                    setModal(bot);
-                  }
-                }}
-                className="flex min-w-0 shrink-0 items-center gap-2.5 rounded-2xl px-2.5 py-2.5 select-none hover:bg-sidebar-accent/65 data-[state=open]:bg-sidebar-accent aria-[current=page]:bg-sidebar-accent focus-visible:-outline-offset-2">
-                <BotAvatar avatar={bot.avatar ?? defaultAvatar} size={48} />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[15px] font-semibold tracking-tight">{bot.name}</span>
-                  {previews[bot.id] && <span className="block truncate text-sm text-muted-foreground">{previews[bot.id]}</span>}
-                </span>
-              </Link>
-            </ContextMenu.Trigger>
-            <ContextMenu.Portal>
-              <ContextMenu.Content className="z-50 min-w-40 rounded-2xl border bg-popover p-1 text-popover-foreground shadow-lg" collisionPadding={8}>
-                <ContextMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2.5 rounded-xl px-3 text-sm outline-none data-highlighted:bg-accent" onSelect={() => setModal(bot)}>
-                  <Pencil className="size-4" /> Edit bot
-                </ContextMenu.Item>
-              </ContextMenu.Content>
-            </ContextMenu.Portal>
-          </ContextMenu.Root>
+          <div key={bot.id} className="group/bot flex min-w-0 shrink-0 items-center rounded-2xl pr-1 hover:bg-sidebar-accent/65 has-aria-[current=page]:bg-sidebar-accent">
+            <ContextMenu.Root>
+              <ContextMenu.Trigger asChild>
+                <Link {...shellLink(botPath(bot.id))} aria-current={bot.id === active?.id ? "page" : undefined}
+                  aria-keyshortcuts="Shift+F10" onKeyDown={(event) => {
+                    if (event.shiftKey && event.key === "F10") {
+                      event.preventDefault();
+                      setModal(bot);
+                    }
+                  }}
+                  className="flex min-w-0 flex-1 items-center gap-2.5 rounded-2xl py-2.5 pr-1 pl-2.5 select-none data-[state=open]:bg-sidebar-accent aria-[current=page]:bg-sidebar-accent focus-visible:-outline-offset-2">
+                  <BotAvatar avatar={bot.avatar ?? defaultAvatar} size={48} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[15px] font-semibold tracking-tight">{bot.name}</span>
+                    {previews[bot.id] && <span className="block truncate text-sm text-muted-foreground">{previews[bot.id]}</span>}
+                  </span>
+                </Link>
+              </ContextMenu.Trigger>
+              <ContextMenu.Portal>
+                <ContextMenu.Content className="z-50 min-w-40 rounded-2xl border bg-popover p-1 text-popover-foreground shadow-lg" collisionPadding={8}>
+                  <ContextMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2.5 rounded-xl px-3 text-sm outline-none data-highlighted:bg-accent" onSelect={() => setModal(bot)}>
+                    <Pencil className="size-4" /> Edit bot
+                  </ContextMenu.Item>
+                  <ContextMenu.Item className="flex min-h-11 cursor-pointer items-center gap-2.5 rounded-xl px-3 text-sm text-destructive outline-none data-highlighted:bg-destructive/10" onSelect={() => setDeleting(bot)}>
+                    <Trash2 className="size-4" /> Delete bot
+                  </ContextMenu.Item>
+                </ContextMenu.Content>
+              </ContextMenu.Portal>
+            </ContextMenu.Root>
+            <Button type="button" variant="ghost" size="icon-lg" aria-label={`Delete bot ${bot.name}`} title="Delete bot and chat"
+              className="size-10 rounded-full text-muted-foreground hover:bg-destructive/10 hover:text-destructive md:opacity-0 md:group-hover/bot:opacity-100 md:group-focus-within/bot:opacity-100 pointer-coarse:opacity-100"
+              onClick={() => setDeleting(bot)}><Trash2 /></Button>
+          </div>
         ))}
         {error && <p role="alert" className="p-3 text-sm text-destructive md:hidden">{error}</p>}
         {bots && bots.length > 0 && !filtered?.length && <p role="status" className="p-3 text-sm text-muted-foreground">No matching bots</p>}
@@ -254,6 +282,7 @@ export function BotShell({ account, clientAuth }: { account: Account; clientAuth
       </div>
     </section>
     {settingsOpen && <SettingsDialog api={api} onClose={() => setSettingsOpen(false)} />}
+    {deleting && <DeleteConfirmation kind="bot" name={deleting.name} onClose={() => setDeleting(null)} onConfirm={() => removeBot(deleting)} />}
     {modal && <BotForm key={modal === "new" ? modal : modal.id} existing={modal === "new" ? undefined : modal} botCount={bots?.length ?? 0} onSave={save} onClose={() => setModal(null)} />}
   </div>;
 }

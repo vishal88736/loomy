@@ -7,6 +7,24 @@ import type { ChatPage, ChatRun, RunEvent } from "./contracts";
 
 type History = ChatPage & { after?: string; scrollTop?: number };
 const historyKey = (botId: string) => ["history", botId] as const;
+const deletedWorkflowKey = (botId: string, id: string) => ["history", botId, "removed", id] as const;
+
+/** A single workflow can occur in several mounted runs and in cached history pages. */
+export function useWorkflowRemoval(botId: string, id: string) {
+  const client = useQueryClient();
+  const queryKey = deletedWorkflowKey(botId, id);
+  const { data: deleted } = useQuery<boolean>({ queryKey, enabled: false, gcTime: Infinity });
+  function remove() {
+    client.setQueryData(queryKey, true);
+    client.setQueryData<History>(historyKey(botId), history => history && ({
+      ...history,
+      runs: history.runs.map(run => run.events?.some(e => e.type === "workflow" && e.workflow.workflow.id === id)
+        ? { ...run, events: run.events.filter(e => e.type !== "workflow" || e.workflow.workflow.id !== id) }
+        : run),
+    }));
+  }
+  return { deleted, remove };
+}
 
 /** A poll can overlap a local send. Keep the live card and insert any missed turns before it. */
 function appendPage(previous: History | undefined, page: ChatPage): History {
@@ -32,6 +50,7 @@ function appendPage(previous: History | undefined, page: ChatPage): History {
 
 /** Save the stream at unmount so switching back can resume without replaying old text. */
 export function saveRunEvents(client: QueryClient, botId: string, runId: string, events: RunEvent[]) {
+  events = events.filter(e => e.type !== "workflow" || !client.getQueryData(deletedWorkflowKey(botId, e.workflow.workflow.id)));
   if (!events.length) return;
   const status = events.findLast(event => event.type === "status");
   client.setQueryData<History>(historyKey(botId), history => {

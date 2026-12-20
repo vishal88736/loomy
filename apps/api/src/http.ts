@@ -161,6 +161,8 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
       if (resource === "usage" && path.length === 1 && method === "GET") return json(planUsage(await owner.usage()));
       const respond = (result: unknown, status = 200) => result == null ? notFound() : json(result, status);
       if (resource === "bots") {
+        const deletion = (result: { conflict?: string; deleted?: boolean } | null) =>
+          !result ? notFound() : result.conflict ? json({ error: result.conflict }, 409) : new Response(null, { status: 204 });
         if (path.length === 1) {
           if (method === "GET") return json(await owner.bots());
           if (method === "POST") {
@@ -171,6 +173,7 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
         if (path.length === 2 && method === "PATCH") {
           return respond(await owner.updateBot(botId, await body(request, botFields.partial())));
         }
+        if (path.length === 2 && method === "DELETE") return deletion(await owner.deleteBot(botId));
         if (sub === "dictate" && path.length === 3 && method === "POST") {
           const file = await audioClip(request);
           const admission = await owner.canDictate(botId);
@@ -185,7 +188,7 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
         }
         if (sub === "screen" && path.length === 3 && method === "GET") return respond(await owner.screen(botId));
         if (sub === "images" && path.length === 4 && method === "GET") {
-          if (!z.uuid().safeParse(id).success) return notFound();
+          if (!z.uuid().safeParse(id).success || !(await owner.hasImage(botId, id))) return notFound();
           const data = await chatImages(ownerId, botId).read(id);
           if (!data) return notFound();
           return new Response(Buffer.from(data, "base64"), {headers:{
@@ -206,7 +209,13 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
               if (request.headers.get("content-type")?.startsWith("multipart/form-data")) {
                 if (!(await owner.bots()).some(bot => bot.id === botId)) return notFound();
                 const {prompt, imageIds, replyTo} = await imageMessage(request, ownerId, botId);
-                return respond(await owner.createRun(botId, prompt, imageIds, replyTo), 202);
+                const run = await owner.createRun(botId, prompt, imageIds, replyTo);
+                // A bot may be deleted or a quote rejected while the upload is being prepared.
+                if (!run) {
+                  const store = chatImages(ownerId, botId);
+                  await Promise.all(imageIds.map(id => store.remove(id)));
+                }
+                return respond(run, 202);
               }
               const input = await body(request, textMessage);
               return respond(await owner.createRun(botId, input.prompt, undefined, input.replyTo), 202);
@@ -267,6 +276,11 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
             }
           }
           if (path.length === 4) {
+            if (method === "DELETE") {
+              const version = Number(url.searchParams.get("version"));
+              if (!Number.isSafeInteger(version) || version < 1) return json({ error: "Provide the workflow version." }, 400);
+              return deletion(await owner.deleteWorkflow(botId, id, version));
+            }
             if (method === "GET") {
               const rawVer = url.searchParams.get("version");
               const ver = rawVer === null ? undefined : Number(rawVer);
@@ -302,7 +316,11 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
           }
         }
       }
-      if (provider) return await providerResponse(owner, provider, ownerId, request);
+      if (provider) {
+        // A saved URL must lose access with its bot, even when the backing object has longer retention.
+        if ((resource === "browser" || resource === "artifacts") && !await owner.hasBrowserResource(resource, botId)) return notFound();
+        return await providerResponse(owner, provider, ownerId, request);
+      }
       return notFound();
     } catch (error) {
       if (error instanceof WorkflowConflictError) return json({error:error.message}, error.status);

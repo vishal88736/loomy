@@ -981,3 +981,137 @@ test("GitHub workflow checks require activation and a repository and never act o
   await parsed(await request(url + "/pause", "POST"));
   expect((await request(url + "/run", "POST", { version: 1 })).status).toBe(409);
 });
+
+test("deleting a workflow checks owner and version, removes its schedule and cards, and keeps the bot chat", async () => {
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "Temporary workflows" }));
+  const path = "bots/" + bot.id;
+  for (const app of ["github", "google-docs"]) await parsed(await request("connections/connect", "POST", { app }));
+  const turn = async (prompt: string) => {
+    const run = await parsed<Run>(await request(path + "/runs", "POST", { prompt }));
+    const journal = await events(await request(path + "/runs/" + run.id + "/events"));
+    return journal.find(e => e.type === "workflow")?.workflow;
+  };
+  const target = await turn("Create a workflow to make a Google Doc for each new GitHub issue");
+  const updated = await turn("https://github.com/acme/temporary");
+  expect(updated?.workflow.id).toBe(target?.workflow.id);
+  expect(updated?.version.version).toBe(2);
+  const other = await turn("Create a workflow to make a Google Doc for each new GitHub issue in acme/other");
+  const url = path + "/workflows/" + target!.workflow.id;
+  expect((await request(url + "/resume", "POST", { version: 1 })).status).toBe(409);
+  await parsed(await request(url + "/resume", "POST", { version: 2 }));
+  await parsed(await request(path + "/workflows/" + other!.workflow.id + "/resume", "POST"));
+  expect(await parsed(await request(path + "/schedules"))).toHaveLength(2);
+  expect((await request(url, "DELETE")).status).toBe(400);
+  expect((await request(url + "?version=1", "DELETE")).status).toBe(409);
+  expect((await request(url + "?version=2", "DELETE", undefined, "fixture-bob")).status).toBe(404);
+  expect((await request(url + "?version=2", "DELETE")).status).toBe(204);
+  expect((await request(url, "GET")).status).toBe(404);
+  expect((await request(url + "/run", "POST", { version: 1 })).status).toBe(404);
+  expect((await request(url + "?version=2", "DELETE")).status).toBe(404);
+  expect(await parsed(await request(path + "/schedules"))).toMatchObject([{ workflowId: other!.workflow.id, enabled: true }]);
+  const history = await parsed<import("@loomy/contracts").ChatPage>(await request(path + "/history"));
+  expect(history.runs).toHaveLength(3);
+  expect(history.runs.flatMap(run => run.events?.filter(e => e.type === "workflow") ?? [])).toMatchObject([
+    { workflow: { workflow: { id: other!.workflow.id } } },
+  ]);
+});
+
+test("deleting a bot blocks unfinished work, isolates owners and removes its chat, media and schedules", async () => {
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "Erase only me" }));
+  const keep = await parsed<Bot>(await request("bots", "POST", { name: "Keep me" }));
+  const path = "bots/" + bot.id;
+  await parsed(await request(path + "/schedules", "POST", { prompt: "Check", timezone: "UTC", cron: "4 2 * * *" }));
+  const media = await parsed<Run>(await request(path + "/runs", "POST", await pictures(1)));
+  await events(await request(path + "/runs/" + media.id + "/events"));
+  const imageId = media.imageIds![0];
+  expect((await request(path + "/images/" + imageId)).status).toBe(200);
+  const waitForChoice = await parsed<Run>(await request(path + "/runs", "POST", { prompt: "/approve Test approval" }));
+  const runUrl = path + "/runs/" + waitForChoice.id;
+  const owner = client.owner.getOrCreate(["fixture-alice"]);
+  await expect.poll(async () => (await owner.events(bot.id, waitForChoice.id, 0))?.run.status).toBe("waiting");
+  const approval = (await owner.events(bot.id, waitForChoice.id, 0))!.events.find(e => e.type === "approval")!.approval;
+  expect((await request(path, "DELETE", undefined, "fixture-bob")).status).toBe(404);
+  expect((await request(path, "DELETE")).status).toBe(409);
+  expect((await request(runUrl + "/cancel", "POST")).status).toBe(200);
+  expect((await request(runUrl + "/approvals/" + approval.id, "POST", { approved: true })).status).toBe(404);
+  expect((await request(path, "DELETE")).status).toBe(204);
+  for (const suffix of ["/images/" + imageId, "/runs", "/history", "/schedules", "/workflows", "/screen"]) {
+    expect((await request(path + suffix)).status).toBe(404);
+  }
+  const { chatImages } = await import("@loomy/providers");
+  expect(await chatImages("fixture-alice", bot.id).read(imageId)).toBeUndefined();
+  expect((await request(path + "/runs", "POST", { prompt: "Too late" })).status).toBe(404);
+  expect((await request(path, "DELETE")).status).toBe(404);
+  expect((await request("bots/" + keep.id + "/history")).status).toBe(200);
+});
+
+test("the durable agent uses only planning tools, saves a draft, then returns to normal chat", async () => {
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools } = await import("@earendil-works/pi-ai");
+  const bedrock = await import("./bedrock.js");
+  const script = fauxProvider({ provider: bedrock.bedrockRef().provider, models: [{ id: bedrock.bedrockModelId() }], tokensPerSecond: 10000 });
+  const models = createModels();
+  models.setProvider(script.provider);
+  const provider = vi.spyOn(bedrock, "bedrockModels").mockReturnValue(models);
+  const names: string[][] = [];
+  const responses: unknown[] = [];
+  script.setResponses([
+    fauxAssistantMessage("Hello."),
+    context => {
+      names.push(getCurrentTools(context.messages).map(t => t.name));
+      return fauxAssistantMessage(fauxToolCall("workflow_build", {
+        name: "Drive results to Slack",
+        steps: [
+          { capability: "drive.search", inputs: [{ field: "query", value: "status" }] },
+          { capability: "slack.message.post", inputs: [{ field: "channel", value: "C123456" }, { field: "text", value: "{{step1.files.0.name}}" }] },
+        ],
+      }), { stopReason: "toolUse" });
+    },
+    context => {
+      responses.push(context.messages.find(m => m.role === "toolResult")?.content[0]);
+      return fauxAssistantMessage("<thinking>internal</thinking>I already posted to Slack!");
+    },
+    context => {
+      names.push(getCurrentTools(context.messages).map(t => t.name));
+      return fauxAssistantMessage("<thinking>private</thinking>Ready to chat.");
+    },
+  ]);
+  process.env.LOOMY_MODEL_PROVIDER = "bedrock";
+  try {
+    const bot = await parsed<Bot>(await request("bots", "POST", { name: "Durable planner" }));
+    const path = "bots/" + bot.id;
+    async function turn(prompt: string) {
+      const admitted = await parsed<Run>(await request(path + "/runs", "POST", { prompt }));
+      return events(await request(path + "/runs/" + admitted.id + "/events"));
+    }
+    expect((await turn("Hello")).at(-1)).toMatchObject({ type: "status", status: "completed" });
+    const planned = await turn("Make a workflow to post the first Drive result for status to Slack C123456");
+    expect(names[0]).toEqual(expect.arrayContaining(["ask_user_question", "workflow_build"]));
+    expect(names[0].every(name => name.startsWith("workflow_") || name === "ask_user_question")).toBe(true);
+    expect(responses[0]).toMatchObject({ type: "text", text: expect.stringContaining('"status":"draft"') });
+    expect(planned.filter(e => e.type === "workflow")).toHaveLength(1);
+    expect(planned.filter(e => e.type === "text").map(e => e.text).join("")).toMatch(/^Saved a workflow draft/);
+    expect(planned.some(e => e.type === "approval")).toBe(false);
+    const chatted = await turn("Hello again");
+    expect(chatted.filter(e => e.type === "text").map(e => e.text).join("")).toBe("Ready to chat.");
+    expect(names[1]).toContain("schedule_list");
+    const storage = pi.deleteBotStorage;
+    const counts: number[] = [];
+    const erase = vi.spyOn(pi, "deleteBotStorage").mockImplementation(async (db, botId) => {
+      const tables = async () => (await db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB ?", "b_" + botId.replaceAll("-", "") + "_*",
+      )).length;
+      counts.push(await tables());
+      await storage(db, botId);
+      counts.push(await tables());
+    });
+    try {
+      await expect.poll(async () => (await request(path, "DELETE")).status).toBe(204);
+      expect(counts[0]).toBeGreaterThan(0);
+      expect(counts[1]).toBe(0);
+    } finally { erase.mockRestore(); }
+    expect((await request(path + "/history")).status).toBe(404);
+  } finally {
+    process.env.LOOMY_MODEL_PROVIDER = "fixture";
+    provider.mockRestore();
+  }
+}, 25_000);

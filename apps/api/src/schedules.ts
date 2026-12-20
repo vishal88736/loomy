@@ -68,6 +68,7 @@ export async function createSchedule(c: Scheduler, botId: string, input: Schedul
 
 async function register(c: Scheduler, schedule: Schedule) {
   await c.cron.set({ name: schedule.id, expression: schedule.cron, timezone: schedule.timezone, action: "fire", args: [schedule.id] });
+  if (!c.state.schedules.some(item => item.id === schedule.id && item.enabled)) await c.cron.delete(schedule.id);
 }
 
 /** Recover a crash between native cron registration and persisted schedule state. */
@@ -103,6 +104,8 @@ export async function reconcileSchedules(c: Scheduler) {
 /** Keep exactly one native cron registration aligned with a workflow's status, schedule, and pinned version. */
 export async function syncWorkflowSchedule(c: Scheduler, snapshot: import("@loomy/contracts").WorkflowSnapshot) {
   const { workflow, version } = snapshot;
+  const current = c.state.workflows?.find(item => item.id === workflow.id && item.botId === workflow.botId);
+  if (!current || current.status !== workflow.status || current.currentVersion !== version.version) return null;
   const linked = c.state.schedules.filter((item) => item.botId === workflow.botId && item.workflowId === workflow.id);
   const shouldSchedule = workflow.status === "active" && Boolean(version.cron && version.timezone);
   if (!shouldSchedule) {
@@ -166,10 +169,9 @@ export async function listSchedules(c: Scheduler, botId: string) {
 }
 
 export async function deleteSchedule(c: Scheduler, botId: string, id: string) {
-  const index = c.state.schedules.findIndex((item) => item.botId === botId && item.id === id);
-  if (index === -1) return false;
+  if (!c.state.schedules.some(item => item.botId === botId && item.id === id)) return false;
   await c.cron.delete(id);
-  c.state.schedules.splice(index, 1);
+  c.state.schedules = c.state.schedules.filter(item => item.id !== id);
   return true;
 }
 

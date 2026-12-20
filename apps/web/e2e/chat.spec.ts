@@ -1269,6 +1269,8 @@ test("F08: a stale tab pins the first of two workflows and cannot overwrite a ne
   const cards = page.getByTestId("workflow-card");
   await send(page, 'Every weekday at 9 AM Asia/Kolkata, summarize Calendar meetings and "meeting notes" files in Drive for Notion page first-page-1.');
   await expect(cards).toHaveCount(1);
+  await cards.first().getByRole("button", { name: "Activate" }).click();
+  await expect(cards.first().getByRole("status")).toContainText("Workflow active");
   await send(page, 'Every weekday at 11 AM Asia/Kolkata, summarize Calendar meetings and "agenda" files in Drive for Notion page second-page-2.');
   await expect(cards).toHaveCount(2);
 
@@ -1656,4 +1658,60 @@ test("app actions expose read, create and edit with a dedicated approval for eac
   }
   expect(gates.size).toBe(2);
   await expect(card).toHaveAttribute("data-workflow-version", "2");
+});
+
+test("delete confirmations protect chat and workflow separately on desktop and mobile", async ({ page }) => {
+  await signIn(page);
+  await createBot(page, "Keep this bot");
+  await createBot(page, "Disposable workspace");
+  const botUrl = page.url();
+  await connectApps(page, ["GitHub", "Google Docs"]);
+  await send(page, "Build a workflow to make a Google Doc for upcoming GitHub issues.");
+  const cards = page.getByTestId("workflow-card");
+  await expect(cards).toHaveCount(1);
+  await send(page, "https://github.com/acme/test");
+  await expect(cards).toHaveCount(2);
+  await cards.last().getByRole("button", { name: "Activate" }).click();
+  await expect(cards.last().getByRole("status")).toContainText("Workflow active");
+  const workflowDialog = page.getByRole("dialog", { name: "Delete workflow?" });
+  await cards.first().getByRole("button", { name: "Delete workflow" }).click();
+  await expect(workflowDialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await workflowDialog.getByRole("button", { name: "Delete workflow" }).click();
+  await expect(workflowDialog.getByRole("alert")).toContainText("latest version");
+  await page.keyboard.press("Escape");
+  await expect(cards).toHaveCount(2);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const trash = cards.last().getByRole("button", { name: "Delete workflow" });
+  await trash.click();
+  await expect(workflowDialog).toContainText("New GitHub issue");
+  await capture(workflowDialog, "remove-workflow.png");
+  await workflowDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(cards).toHaveCount(2);
+  await trash.click();
+  await workflowDialog.getByRole("button", { name: "Delete workflow" }).click();
+  await expect(cards).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId("assistant-reply").last()).toContainText("acme/test");
+  await expect(cards).toHaveCount(0);
+  await page.getByRole("button", { name: "Schedules for Disposable workspace" }).click();
+  await expect(page.getByText("No schedules", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Close schedules" }).click();
+
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  const removeBot = page.getByRole("button", { name: "Delete bot Disposable workspace" });
+  await removeBot.click();
+  const botDialog = page.getByRole("dialog", { name: "Delete bot and chat?" });
+  await expect(botDialog).toContainText("Disposable workspace");
+  await capture(botDialog, "remove-bot.png");
+  await botDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(removeBot).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await page.getByRole("link", { name: /Disposable workspace/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Delete bot" }).click();
+  await botDialog.getByRole("button", { name: "Delete bot" }).click();
+  await expect(page).toHaveURL(/\/bots$/);
+  await expect(removeBot).toHaveCount(0);
+  await expect(page.getByRole("link", { name: /Keep this bot/ })).toBeVisible();
+  await page.goto(botUrl);
+  await expect(page.getByRole("heading", { name: "Bot not found" })).toBeVisible();
 });

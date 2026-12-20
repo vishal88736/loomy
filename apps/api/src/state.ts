@@ -8,6 +8,7 @@ export type UsageReceipt = { id: string; at: number; botId: string; input: numbe
 
 /** One owner's durable state. Actor keys are derived from verified identities. */
 export type OwnerState = {
+  deletionCleanup?: Record<string, import("./deletion.js").DeletionCleanup>;
   push: PushState;
   usage: UsageReceipt[];
   /** Per-owner weekly token cap synced from DynamoDB (undefined falls back to env default). */

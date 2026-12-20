@@ -427,6 +427,15 @@ async function advanceWorkflowSteps(params: {
               nodeId: targetNode.id,
             },
           });
+          if (state.runs.find(run => run.id === runId)?.status === "cancelled") {
+            await connections.markApprovalStale(ownerId, staged.id, runId).catch(() => {});
+            step.status = "skipped";
+            wfRun.status = "cancelled";
+            wfRun.finishedAt = new Date().toISOString();
+            markDependentsSkipped(wfRun.steps, version.edges, nodeId);
+            await save();
+            break;
+          }
           // Re-check workflow version after async staging so concurrent edits never emit a stale pending card.
           if (workflow.currentVersion !== wfRun.version) {
             await connections.markApprovalStale(ownerId, staged.id, runId).catch(() => {});

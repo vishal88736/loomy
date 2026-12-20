@@ -17,8 +17,25 @@ import { installCapabilityTools, type CapabilityBridge } from "./tools.js";
 import { limitMessage, noPlanMessage } from "./usage.js";
 import { webSearchExtension } from "./web-search.js";
 
+const botPrefix = (botId: string) => "b_" + botId.replaceAll("-", "") + "_";
+
 function botStorage(db: RawAccess, botId: string) {
-  return SqliteStorage.open(actorSqlite(db), {prefix:"b_"+botId.replaceAll("-","")+"_"});
+  return SqliteStorage.open(actorSqlite(db), { prefix: botPrefix(botId) });
+}
+
+/** Erase exactly the tables for a deleted bot, keeping the owner's other conversations intact. */
+export async function deleteBotStorage(db: RawAccess, botId: string) {
+  const prefix = botPrefix(botId);
+  if (!/^b_[a-f0-9]{32}_$/.test(prefix)) throw new Error("Invalid bot ID");
+  await actorSqlite(db).transaction(async tx => {
+    const tables = await tx.all<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, ?) = ?", prefix.length, prefix,
+    );
+    for (const { name } of tables) {
+      if (!name.startsWith(prefix) || !/^[a-zA-Z0-9_]+$/.test(name)) throw new Error("Unexpected bot table");
+      await tx.exec('DROP TABLE IF EXISTS "' + name + '"');
+    }
+  });
 }
 
 /** Read committed responses without opening a harness, resuming tasks or calling a model. */

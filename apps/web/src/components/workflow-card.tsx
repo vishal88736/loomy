@@ -7,6 +7,8 @@ import type { AppId, Run, StepStatus, WorkflowEdge, WorkflowNode, WorkflowSnapsh
 import { CAPABILITY_BY_ID, REAL_APPS, isCapabilityId } from "@loomy/contracts/apps";
 import { validateWorkflowGraph, portsForNode, operationFields, isIssueTrigger } from "@loomy/contracts/workflow";
 import { type ApiClient, botPath, message, patch, post } from "@/lib/api";
+import { useWorkflowRemoval } from "@/lib/use-chat-history";
+import { DeleteConfirmation } from "./delete-confirmation";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
@@ -46,6 +48,8 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   onRunStarted?: (run: Run) => void;
 }) {
   const [snap, setSnap] = useState<WorkflowSnapshot>(initial);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const removal = useWorkflowRemoval(botId, initial.workflow.id);
   const [nodes, setNodes] = useState<WorkflowNode[]>(initial.version.nodes);
   const [edges, setEdges] = useState<WorkflowEdge[]>(initial.version.edges);
   const [selectedId, setSelectedId] = useState<string>(initial.version.nodes[0]?.id ?? "");
@@ -74,7 +78,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   const dirty = JSON.stringify(nodes) !== JSON.stringify(snap.version.nodes) || JSON.stringify(edges) !== JSON.stringify(snap.version.edges);
   const executedVersion = snap.latestRun?.version ?? snap.version.version;
   const issueTrigger = nodes.some(isIssueTrigger);
-  const activate = snap.workflow.status === "draft" && issueTrigger;
+  const activate = snap.workflow.status === "draft";
   const basePath = `${botPath(botId)}/workflows/${encodeURIComponent(snap.workflow.id)}`;
 
   const canvasW = Math.max(760, ...nodes.map((n, i) => nodePosition(n, i).x + NODE_W + 16));
@@ -172,7 +176,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     try {
       const resume = activate || snap.workflow.status === "paused";
       const next = await api.json<WorkflowSnapshot>(`${basePath}/${resume ? "resume" : "pause"}`,
-        resume && issueTrigger ? post({ version: snap.version.version }) : post());
+        resume && (activate || issueTrigger) ? post({ version: snap.version.version }) : post());
       // Pause and resume return the latest graph. Keep the displayed draft and its base together,
       // while refreshing hydrated alerts when the displayed version matches the returned version.
       setSnap((prev) => ({
@@ -200,6 +204,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
 
   const missingConns = snap.missingConnections ?? [];
   const missingInputs = validation.ok ? validation.missingInputs : [];
+  if (removal.deleted) return null;
 
   return <section aria-label={`Workflow ${snap.version.name}`} data-testid="workflow-card" data-workflow-version={snap.version.version} className="w-full max-w-4xl rounded-2xl border bg-card p-3 text-sm shadow-xs">
     <header className="flex flex-wrap items-center gap-2 border-b pb-2.5">
@@ -228,10 +233,13 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
           <Button type="button" size="xs" variant="ghost" aria-label="Zoom in workflow" onClick={() => setZoom((z) => Math.min(1.4, Number((z + 0.1).toFixed(1))))}><ZoomIn className="size-3.5" /></Button>
         </span>}
         <Button type="button" size="xs" variant="outline" disabled={busy || !dirty} onClick={() => void save()}><Save className="size-3.5" /> Save</Button>
-        <Button type="button" size="xs" variant="outline" disabled={busy || (activate && (dirty || !validation.ok || !!missingInputs.length))} onClick={() => void togglePause()}>
+        {snap.version.cron && <Button type="button" size="xs" variant="outline" disabled={busy || (activate && (dirty || !validation.ok || !!missingInputs.length || snap.workflow.currentVersion !== snap.version.version))} onClick={() => void togglePause()}>
           {activate ? <><Play className="size-3.5" /> Activate</> : snap.workflow.status === "paused" ? <><Play className="size-3.5" /> Resume</> : <><Pause className="size-3.5" /> Pause</>}
-        </Button>
+        </Button>}
         <Button type="button" size="xs" disabled={busy || dirty || (issueTrigger && snap.workflow.status !== "active")} onClick={() => void runNow()}><Play className="size-3.5" /> {issueTrigger ? "Check now" : "Run"}</Button>
+        <Button type="button" aria-label="Delete workflow" title="Delete workflow" size="icon-sm" variant="ghost"
+          className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive" disabled={busy}
+          onClick={() => setConfirmDelete(true)}><Trash2 /></Button>
       </div>
     </header>
 
@@ -384,5 +392,10 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     {!validation.ok && <p role="alert" className="mt-2 text-xs text-destructive">{validation.errors.join(" ")}</p>}
     {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
     {notice && <p role="status" className="mt-2 text-xs text-emerald-700 dark:text-emerald-400">{notice}</p>}
+    {confirmDelete && <DeleteConfirmation kind="workflow" name={snap.version.name} onClose={() => setConfirmDelete(false)}
+      onConfirm={async () => {
+        await api.request(basePath + "?version=" + snap.version.version, { method: "DELETE" });
+        removal.remove();
+      }} />}
   </section>;
 }

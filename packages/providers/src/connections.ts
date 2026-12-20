@@ -563,6 +563,22 @@ export class ConnectionService {
     });
   }
 
+  /** Remove only the deleted conversation's approval payloads. Keep grants and app artifacts. */
+  async forgetRunApprovals(ownerId: string, runIds: string[]) {
+    const deleted = new Set(runIds);
+    if (!deleted.size) return;
+    await this.transaction(ownerId, async record => {
+      let changed = false;
+      for (const account of Object.values(record.accounts)) {
+        const keep = account.pending.filter(item => !item.runId || !deleted.has(item.runId));
+        if (keep.length === account.pending.length) continue;
+        account.pending = keep;
+        changed = true;
+      }
+      if (changed) await this.write(ownerId, record);
+    });
+  }
+
   /** Durably mark a superseded pending approval stale so provider storage matches actor state. */
   async markApprovalStale(ownerId: string, approvalId: string, runId?: string): Promise<boolean> {
     return this.transaction(ownerId, async (record) => {

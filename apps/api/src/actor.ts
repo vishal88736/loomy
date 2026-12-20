@@ -1,4 +1,5 @@
 import { checkIssueTrigger } from "./workflow-issues.js";
+import { deleteTarget, finishDeletion } from "./deletion.js";
 import { isIssueTrigger } from "@loomy/contracts/workflow";
 import { buildWorkflowDraft } from "./workflow-builder.js";
 import { workflowClarification, workflowRequest } from "./workflow-planner.js";
@@ -178,6 +179,7 @@ export const owner = actor({
     }
     await armPush(c);
     await reconcileSchedules(c);
+    for (const id of Object.keys(c.state.deletionCleanup ?? {})) await finishDeletion(c, id);
     for (const run of c.state.workflowRuns ?? []) {
       if (run.status === "waiting") await c.schedule.after(Math.max(10, approvalDeadlineAt(run) - Date.now() + 1), "pump");
     }
@@ -219,6 +221,12 @@ export const owner = actor({
     },
     retryUsage: (c, id: string, attempt: number) => finishUsage(c, id, attempt, true),
     bots: (c) => c.state.bots,
+    hasImage: (c, botId: string, id: string) => c.state.runs.some(run => run.botId === botId && run.imageIds?.includes(id)),
+    hasBrowserResource: (c, kind: "artifacts" | "browser", id: string) => c.state.events.some(event =>
+      kind === "browser" ? event.type === "browser" && event.session.id === id : event.type === "artifact" && event.artifact.id === id),
+    deleteBot: (c, botId: string) => deleteTarget(c, { kind: "bot", botId }),
+    deleteWorkflow: (c, botId: string, workflowId: string, version: number) =>
+      deleteTarget(c, { kind: "workflow", botId, workflowId, version }),
     createBot: (c, name: string, instructions: string, avatar?: BotAvatar) => {
       const bot: Bot = { id: randomUUID(), name, instructions, avatar: avatar ?? { ...defaultAvatar }, createdAt: new Date().toISOString() };
       c.state.bots.push(bot);
@@ -304,7 +312,26 @@ export const owner = actor({
     cancel: async (c, botId: string, runId: string) => {
       const run = c.state.runs.find((item) => item.botId === botId && item.id === runId);
       if (!run || terminal(run.status) || c.vars.decidingRuns[runId]) return null;
+      const approvals = c.state.approvals.filter(a => a.runId === runId && a.status === "pending");
+      for (const approval of approvals) {
+        approval.status = "stale";
+        emit(c.state, run.id, { type: "approval", approval: { ...approval } });
+      }
+      const workflowRun = c.state.workflowRuns?.find(item => item.runId === runId);
+      if (workflowRun?.status === "waiting") {
+        workflowRun.status = "cancelled";
+        workflowRun.finishedAt = new Date().toISOString();
+        for (const step of workflowRun.steps) {
+          if (step.status === "waiting_approval" || step.status === "pending") step.status = "skipped";
+        }
+        const snap = getWorkflow(c.state, botId, workflowRun.workflowId, workflowRun.version);
+        if (snap) emit(c.state, runId, { type: "workflow", workflow: snap });
+      }
       setStatus(c.state, run, "cancelled");
+      await c.saveState({ immediate: true });
+      for (const approval of approvals) {
+        await configuredConnections()?.markApprovalStale(c.key[0], approval.id, runId).catch(() => {});
+      }
       c.log.info({msg:"Run ended",runId:run.id,status:"cancelled"});
       await c.schedule.after(10, "pump");
       return run;

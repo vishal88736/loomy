@@ -1,4 +1,4 @@
-import { GetObjectCommand, NoSuchKey, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, NoSuchKey, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -37,6 +37,11 @@ export async function withTimeout<T>(
 export class FixtureStore {
   constructor(private readonly directory: string) {}
 
+  /** Idempotent deletion of one private fixture object. */
+  async remove(namespace: string, id: string) {
+    await rm(join(this.directory, namespace, key(id)), { force: true });
+  }
+
   async read<T>(namespace: string, id: string): Promise<T | undefined> {
     try {
       return JSON.parse(await readFile(join(this.directory, namespace, key(id)), "utf8")) as T;
@@ -67,6 +72,10 @@ export function chatImages(owner: string, bot: string) {
   const path = (id: string) => (process.env.LOOMY_ARTIFACTS_PREFIX ?? "loomy/artifacts/") +
     "chat/" + key(owner) + "/" + key(bot) + "/" + key(id) + ".jpg";
   return {
+    async remove(id: string) {
+      if (!bucket) return local.remove("chat", path(id));
+      await imageClient().send(new DeleteObjectCommand({ Bucket: bucket, Key: path(id) }));
+    },
     async write(id: string, bytes: Buffer) {
       if (!bucket) return local.write("chat", path(id), bytes.toString("base64"));
       await imageClient().send(new PutObjectCommand({Bucket:bucket, Key:path(id), Body:bytes, ContentType:"image/jpeg"}));
