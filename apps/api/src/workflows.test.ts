@@ -1440,3 +1440,56 @@ test("resolveWriteRequest preserves Gmail draft recipient and falls back on empt
     payload: { channel: "C12345", text: "Summary fallback" },
   });
 });
+
+test("decideWorkflowGate fails cleanly with stale approval on pre-flight ProviderError(400) and zero outbound calls", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-wf-400-"));
+  let proxyCalls = 0;
+  try {
+    const connections = new ConnectionService(new FixtureStore(dir), {
+      startConnection: async () => ({ providerAccountId: "ca_cal", connectLink: "https://connect.composio.dev/cal" }),
+      status: async () => "connected",
+      revoke: async () => {},
+      read: async () => [],
+      createDraft: async () => {},
+      proxy: async () => {
+        proxyCalls += 1;
+        throw new Error("Should not dispatch on pre-flight 400");
+      },
+    });
+    const conn = await connections.connect("alice", "google-calendar");
+    await connections.get("alice", conn.id);
+    const state = newOwnerState();
+    state.bots.push({ id: "b1", name: "Bot", instructions: "", createdAt: "" });
+    const wf = createWorkflow(state, "b1", {
+      name: "Bad calendar date gate",
+      nodes: [
+        { id: "t", kind: "trigger", label: "Manual", config: {} },
+        { id: "g", kind: "approval", label: "Approve", config: {} },
+        { id: "w", kind: "action", label: "Create event", app: "google-calendar", capability: "calendar.create", config: { calendarId: "primary", summary: "Review", start: "not-a-date", end: "2026-12-26" } },
+      ],
+      edges: [
+        { id: "e1", from: "t", fromOutput: "tick", to: "g", toInput: "trigger" },
+        { id: "e2", from: "g", fromOutput: "approved", to: "w", toInput: "gate" },
+      ],
+    })!;
+    state.runs.push({ id: "r1", botId: "b1", prompt: "run", status: "running", createdAt: new Date().toISOString() });
+    const wfRun = await executeWorkflowRun({
+      state, connections, ownerId: "alice", botId: "b1", runId: "r1",
+      workflowId: wf.workflow.id, occurrenceId: "occ-400", save: async () => {},
+    });
+    expect(wfRun.status).toBe("waiting");
+    const gate = wfRun.steps.find((s) => s.nodeId === "g")!;
+    const result = await decideWorkflowGate({
+      state, connections, ownerId: "alice", botId: "b1",
+      workflowId: wf.workflow.id, workflowRunId: wfRun.id, approvalId: gate.approvalId!,
+      approved: true, save: async () => {},
+    });
+    expect(result?.status).toBe("failed");
+    expect(result?.workflowRun.status).toBe("failed");
+    expect(result?.workflowRun.steps.find((s) => s.nodeId === "w")?.status).toBe("failed");
+    expect(state.approvals.find((a) => a.id === gate.approvalId)?.status).toBe("stale");
+    expect(proxyCalls).toBe(0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

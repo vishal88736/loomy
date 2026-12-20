@@ -9,6 +9,7 @@ import * as metering from "./usage.js";
 import * as pi from "./pi.js";
 import { registry } from "./actor.js";
 import { createHandler } from "./http.js";
+import * as providers from "@loomy/providers";
 import { ConnectionService, FixtureStore, ProviderError, createProviderRouter } from "@loomy/providers";
 import type { Bot, Run, ReplyTarget, RunEvent, Schedule, PlanUsage } from "@loomy/contracts";
 
@@ -1192,7 +1193,8 @@ test("the durable agent uses only planning tools, saves a draft, then returns to
     }
     expect((await turn("Hello")).at(-1)).toMatchObject({ type: "status", status: "completed" });
     const planned = await turn("Make a workflow to post the first Drive result for status to Slack C123456");
-    expect(names[0]).toContain("workflow_build");
+    expect(names[0]).toEqual(expect.arrayContaining(["workflow_list", "workflow_build"]));
+    expect(names[0]).not.toContain("workflow_draft_from_request");
     expect(names[0]).not.toContain("ask_user_question");
     expect(names[0].every(name => name.startsWith("workflow_"))).toBe(true);
     expect(responses[0]).toMatchObject({ type: "text", text: expect.stringContaining('"status":"draft"') });
@@ -1321,5 +1323,77 @@ test("workflow turn withholds ask_user_question and compiles minimal GitHub all-
   } finally {
     process.env.LOOMY_MODEL_PROVIDER = "fixture";
     mockModel.mockRestore();
+  }
+}, 25_000);
+
+test("gmail_request_draft exposes optional recipient, records To in preview, and rejects invalid recipient", async () => {
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools } = await import("@earendil-works/pi-ai");
+  const bedrock = await import("./bedrock.js");
+  const dir = await mkdtemp(join(tmpdir(), "loomy-gmail-to-"));
+  const drafts: { subject: string; body: string; to?: string }[] = [];
+  const gmailBroker = {
+    startConnection: async () => ({ providerAccountId: "ca_gmail", connectLink: "https://connect.composio.dev/gmail" }),
+    status: async () => "connected" as const,
+    revoke: async () => {},
+    read: async () => [],
+    createDraft: async (_owner: string, _acct: string, draft: { subject: string; body: string; to?: string }) => {
+      drafts.push(draft);
+      return { id: "draft_live_1" };
+    },
+  };
+  const gmailSvc = new ConnectionService(new FixtureStore(dir), gmailBroker);
+  const conn = await gmailSvc.connect("fixture-alice", "gmail");
+  await gmailSvc.get("fixture-alice", conn.id);
+  const spyGmail = vi.spyOn(providers, "configuredGmailConnections").mockReturnValue(gmailSvc);
+  const script = fauxProvider({ provider: bedrock.bedrockRef().provider, models: [{ id: bedrock.bedrockModelId() }], tokensPerSecond: 10000 });
+  const models = createModels();
+  models.setProvider(script.provider);
+  const spyModel = vi.spyOn(bedrock, "bedrockModels").mockReturnValue(models);
+  const gmailSchemas: unknown[] = [];
+  script.setResponses([
+    context => {
+      gmailSchemas.push(getCurrentTools(context.messages).find(t => t.name === "gmail_request_draft")?.parameters);
+      return fauxAssistantMessage(fauxToolCall("gmail_request_draft", {
+        subject: "Status note",
+        body: "Here is the update.",
+        to: "Jane Doe <jane@example.com>",
+      }), { stopReason: "toolUse" });
+    },
+    () => fauxAssistantMessage("I staged the draft for your approval."),
+  ]);
+  process.env.LOOMY_MODEL_PROVIDER = "bedrock";
+  try {
+    const bot = await parsed<Bot>(await request("bots", "POST", { name: "Mail helper" }));
+    const path = "bots/" + bot.id;
+    const run = await parsed<Run>(await request(path + "/runs", "POST", { prompt: "Draft an email to Jane" }));
+    const alice = client.owner.getOrCreate(["fixture-alice"]);
+    await expect.poll(async () => (await alice.events(bot.id, run.id, 0))?.run.status, { timeout: 5000 }).toBe("waiting");
+    const ev = (await alice.events(bot.id, run.id, 0))?.events.find(e => e.type === "approval");
+    expect(ev?.type).toBe("approval");
+    expect((gmailSchemas[0] as { properties?: Record<string, unknown> })?.properties).toHaveProperty("to");
+    if (ev?.type === "approval") {
+      expect(ev.approval.preview).toBe("To: Jane Doe <jane@example.com>\n\nHere is the update.");
+      const decided = await request(path + "/runs/" + run.id + "/approvals/" + ev.approval.id, "POST", { approved: true });
+      expect(decided.ok).toBe(true);
+    }
+    const finalEvents = await events(await request(path + "/runs/" + run.id + "/events"));
+    expect(finalEvents.at(-1)).toMatchObject({ type: "status", status: "completed" });
+    expect(drafts).toEqual([expect.objectContaining({
+      operationId: run.id,
+      subject: "Status note",
+      body: "Here is the update.",
+      to: "Jane Doe <jane@example.com>",
+    })]);
+    await expect(gmailSvc.requestDraft("fixture-alice", conn.id, {
+      operationId: "op-bad-to",
+      subject: "Bad recipient",
+      body: "Nope",
+      to: "not-an-email",
+    }, "run-bad-to")).rejects.toThrow(ProviderError);
+  } finally {
+    process.env.LOOMY_MODEL_PROVIDER = "fixture";
+    spyModel.mockRestore();
+    spyGmail.mockRestore();
+    await rm(dir, { recursive: true, force: true });
   }
 }, 25_000);

@@ -38,6 +38,12 @@ function extractDocText(doc: { title?: string; body?: { content?: { paragraph?: 
   return { title: doc.title ?? "", text: fullText };
 }
 
+function resolveTaskListId(value: unknown): string {
+  if (value === undefined || value === null) return "@default";
+  if (typeof value === "string" && !value.trim()) return "@default";
+  return assertMatch(value, /^(?:@default|[A-Za-z0-9_-]{3,128})$/, "taskListId");
+}
+
 function slackErrorCode(raw: unknown): string | undefined {
   return typeof raw === "string" && /^[a-z0-9_.-]{1,64}$/i.test(raw) ? raw : undefined;
 }
@@ -134,8 +140,9 @@ export async function invokeAdapter(
       const body = optionalText(args.body, 10_000);
       const to = args.to !== undefined && args.to !== "" ? normalizeRecipientEmail(args.to) : undefined;
       if (isLive) {
-        await broker!.createDraft(ownerId, account.providerAccountId!, { subject, body, ...(to ? { to } : {}) });
-        return { created: true, subject, ...(to ? { to } : {}) };
+        const created = await broker!.createDraft(ownerId, account.providerAccountId!, { subject, body, ...(to ? { to } : {}) });
+        const draftId = created && typeof created.id === "string" && created.id.trim() ? created.id.trim() : undefined;
+        return { created: true, ...(draftId ? { draftId } : {}), subject, ...(to ? { to } : {}) };
       }
       return { created: true, demo: true, subject, ...(to ? { to } : {}) };
     }
@@ -346,7 +353,7 @@ export async function invokeAdapter(
     }
 
     case "tasks.list": {
-      const listId = typeof args.taskListId === "string" && ID_RE.test(args.taskListId) ? args.taskListId : "@default";
+      const listId = resolveTaskListId(args.taskListId);
       if (!isLive) return { tasks: [{ id: "demo-task-1", title: "Review release checklist", status: "needsAction" }] };
       const res = await proxy<{ items?: { id?: string; title?: string; status?: string; due?: string }[] }>(
         "google-tasks", `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks?maxResults=20`, "GET",
@@ -363,7 +370,7 @@ export async function invokeAdapter(
 
     case "tasks.create": {
       const title = asText(args.title, "task title", 200);
-      const listId = typeof args.taskListId === "string" && ID_RE.test(args.taskListId) ? args.taskListId : "@default";
+      const listId = resolveTaskListId(args.taskListId);
       if (!isLive) return { id: "demo-task-created", title, status: "needsAction", demo: true };
       const res = await proxy<{ id?: string; title?: string; status?: string }>(
         "google-tasks",
@@ -482,8 +489,8 @@ export async function invokeAdapter(
       const res = await proxy<{ ok?: boolean; error?: unknown; messages?: { user?: string; text?: string; ts?: string }[] }>(
         "slack", `https://slack.com/api/conversations.replies?${params}`, "GET",
       );
-      if (res.ok === false) {
-        const code = slackErrorCode(res.error);
+      if (res?.ok !== true) {
+        const code = slackErrorCode(res?.error);
         throw new ProviderError(503, code ? `Slack could not read the thread (${code})` : "Slack could not read the thread");
       }
       return {

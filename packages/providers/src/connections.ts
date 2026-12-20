@@ -6,9 +6,10 @@ import { APP_BY_ID, isAppId, isGitHubRepository } from "@loomy/contracts/apps";
 import { GoogleBroker } from "./google.js";
 import { ComposioGmail } from "./composio.js";
 import { PhotoPickerService } from "./photos.js";
+import { normalizeRecipientEmail } from "./adapter-input.js";
 import { FixtureStore, ProviderError, withTimeout } from "./store.js";
 
-type Draft = { operationId: string; subject: string; body: string };
+type Draft = { operationId: string; subject: string; body: string; to?: string };
 type LegacyPending = { approval: DraftApproval; draft: Draft; runId?: string };
 type LegacyAccount = {
   connection: Connection;
@@ -54,7 +55,7 @@ export type AccountBroker = {
   status(ownerId: string, accountId: string, app?: AppId): Promise<ConnectionState | undefined>;
   revoke(ownerId: string, accountId: string, app?: AppId): Promise<void>;
   read(ownerId: string, accountId: string): Promise<{ subject: string; body: string }[]>;
-  createDraft(ownerId: string, accountId: string, draft: { subject: string; body: string; to?: string }): Promise<void>;
+  createDraft(ownerId: string, accountId: string, draft: { subject: string; body: string; to?: string }): Promise<{ id?: string } | void>;
   proxy?<T = unknown>(ownerId: string, accountId: string, app: AppId, url: string, method: "GET" | "POST" | "PATCH" | "PUT", body?: unknown, headers?: Record<string, string>): Promise<T>;
 };
 
@@ -74,6 +75,9 @@ function draftInput(draft: Draft) {
   if (!draft.operationId || draft.operationId.length > 128 || !draft.subject.trim() || draft.subject.length > 512 ||
       /[\r\n\0]/.test(draft.subject) || typeof draft.body !== "string" || draft.body.length > 10_000) {
     throw new ProviderError(400, "Invalid draft");
+  }
+  if (draft.to !== undefined && draft.to !== "") {
+    normalizeRecipientEmail(draft.to);
   }
 }
 
@@ -662,6 +666,16 @@ export class ConnectionService {
               this.markRevoked(account, ownerId);
               await this.write(ownerId, record);
             }
+            if (error instanceof ProviderError && error.status === 400) {
+              // Pre-flight validation fails before any upstream HTTP dispatch, so mark stale instead of uncertain.
+              approval.status = "stale";
+              await this.write(ownerId, record);
+              console.warn("Connected write rejected before dispatch", {
+                app: pending.app, capability: pending.capability, workflow: Boolean(pending.binding?.workflowId),
+                status: 400,
+              });
+              throw error;
+            }
             // Record only the operation and a safe category. A lost response must never cause a second dispatch.
             console.warn("Connected write unconfirmed", {
               app: pending.app, capability: pending.capability, workflow: Boolean(pending.binding?.workflowId),
@@ -673,7 +687,14 @@ export class ConnectionService {
           approval.status = "uncertain";
           await this.write(ownerId, record);
           try { await this.broker.createDraft(ownerId, account.providerAccountId, pending.draft); }
-          catch { return { ...approval }; }
+          catch (error) {
+            if (error instanceof ProviderError && error.status === 400) {
+              approval.status = "stale";
+              await this.write(ownerId, record);
+              throw error;
+            }
+            return { ...approval };
+          }
         } else if (pending.draft) {
           account.drafts.push(pending.draft);
         }

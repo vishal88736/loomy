@@ -993,35 +993,43 @@ export async function decideWorkflowGate(params: {
     let adapterResult: unknown;
     let executed = false;
     let blockReason: "stale" | "expired" | undefined;
-    const decision = await connections.respondApproval(
-      ownerId,
-      approvalId,
-      "approve",
-      wfRun.runId,
-      async (stored, account) => {
-        executed = true;
-        adapterResult = await invokeAdapter(connections, ownerId, account, stored.capability, payload);
-        return adapterResult;
-      },
-      {
-        connectionId: gate.connectionId,
-        payloadHash: gate.payloadHash,
-        destination: gate.destination,
-        capability: targetNode.capability,
-        binding: {
-          botId,
-          occurrenceId: wfRun.occurrenceId,
-          workflowId,
-          workflowVersion: wfRun.version,
-          nodeId: targetNode.id,
+    let decision: Awaited<ReturnType<typeof connections.respondApproval>>;
+    try {
+      decision = await connections.respondApproval(
+        ownerId,
+        approvalId,
+        "approve",
+        wfRun.runId,
+        async (stored, account) => {
+          executed = true;
+          adapterResult = await invokeAdapter(connections, ownerId, account, stored.capability, payload);
+          return adapterResult;
         },
-      },
-      () => {
-        if (staleReason()) blockReason = "stale";
-        else if (Date.now() > runDeadline) blockReason = "expired";
-        return blockReason;
-      },
-    );
+        {
+          connectionId: gate.connectionId,
+          payloadHash: gate.payloadHash,
+          destination: gate.destination,
+          capability: targetNode.capability,
+          binding: {
+            botId,
+            occurrenceId: wfRun.occurrenceId,
+            workflowId,
+            workflowVersion: wfRun.version,
+            nodeId: targetNode.id,
+          },
+        },
+        () => {
+          if (staleReason()) blockReason = "stale";
+          else if (Date.now() > runDeadline) blockReason = "expired";
+          return blockReason;
+        },
+      );
+    } catch (error) {
+      if (error instanceof ProviderError && error.status === 400) {
+        return failGate("failed", error.message, targetNode.id);
+      }
+      throw error;
+    }
 
     if (blockReason === "expired") {
       return failGate("failed", "Workflow expired immediately before provider dispatch.", targetNode.id);

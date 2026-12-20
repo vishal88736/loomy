@@ -598,3 +598,72 @@ test("GitHub repos.list caps at 10 recent repos and pulls.list returns normalize
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("60-tool trace fixes: strict taskListId, gmail draftId, slack ok:true, and pre-flight 400 marked stale", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-trace-fixes-"));
+  const seenUrls: { app: AppId; url: string; method: string }[] = [];
+  const broker: NonNullable<ConstructorParameters<typeof ConnectionService>[1]> = {
+    startConnection: async (_o, app = "gmail") => ({ providerAccountId: `p-${app}`, connectLink: `https://connect.composio.dev/${app}` }),
+    status: async () => "connected",
+    revoke: async () => {},
+    read: async () => [],
+    createDraft: async () => ({ id: "draft_99" }),
+    proxy: async <T>(_o: string, _a: string, app: AppId, url: string, method: string): Promise<T> => {
+      seenUrls.push({ app, url, method });
+      if (app === "google-tasks" && method === "GET") return { items: [] } as T;
+      if (app === "google-tasks" && method === "POST") return { id: "t_1", title: "Task", status: "needsAction" } as T;
+      if (app === "slack") return {} as T;
+      throw new Error(`Unexpected ${app} ${method} ${url}`);
+    },
+  };
+  try {
+    const svc = new ConnectionService(new FixtureStore(dir), broker);
+    const tasksConn = await svc.connect("alice", "google-tasks");
+    await svc.get("alice", tasksConn.id);
+    const gmailConn = await svc.connect("alice", "gmail");
+    await svc.get("alice", gmailConn.id);
+    const slackConn = await svc.connect("alice", "slack");
+    await svc.get("alice", slackConn.id);
+    const sheetsConn = await svc.connect("alice", "google-sheets");
+    await svc.get("alice", sheetsConn.id);
+
+    // Fix 2: tasks.list and tasks.create default only when omitted/blank; invalid taskListId rejects with 400 and 0 calls.
+    await executeCapability(svc, "alice", "google-tasks", "tasks.list", {});
+    await executeCapability(svc, "alice", "google-tasks", "tasks.list", { taskListId: "   " });
+    assert.equal(seenUrls.filter((c) => c.app === "google-tasks").every((c) => c.url.includes("/lists/%40default/tasks")), true);
+    const beforeBadTasks = seenUrls.length;
+    for (const badId of ["../bad", "bad/id"]) {
+      await assert.rejects(executeCapability(svc, "alice", "google-tasks", "tasks.list", { taskListId: badId }), status(400));
+      const badCreate = await svc.requestAction("alice", tasksConn.id, {
+        operationId: `task-bad-${badId}`, capability: "tasks.create", destination: "@default",
+        payload: { title: "Bad task", taskListId: badId }, summary: "Bad task",
+      }, "run-tasks-bad");
+      await assert.rejects(executeApprovedCapability(svc, "alice", badCreate.id, "run-tasks-bad"), status(400));
+      assert.equal((await svc.respondApproval("alice", badCreate.id, "approve", "run-tasks-bad")).status, "stale");
+    }
+    assert.equal(seenUrls.length, beforeBadTasks);
+
+    // Fix 3: gmail.draft.create includes draftId additively.
+    const draftApproval = await svc.requestAction("alice", gmailConn.id, {
+      operationId: "gmail-draft-id", capability: "gmail.draft.create", destination: "drafts",
+      payload: { to: "Jane Doe <jane@example.com>", subject: "Hi", body: "Hello" }, summary: "Draft",
+    }, "run-gmail-id");
+    const draftRes = await executeApprovedCapability(svc, "alice", draftApproval.id, "run-gmail-id");
+    assert.deepEqual(draftRes.result, { created: true, draftId: "draft_99", subject: "Hi", to: "Jane Doe <jane@example.com>" });
+
+    // Fix 4: slack.thread.read fails closed when ok is omitted.
+    await assert.rejects(executeCapability(svc, "alice", "slack", "slack.thread.read", { channel: "C12345", threadTs: "1.1" }), status(503));
+
+    // Fix 5: pre-flight ProviderError(400) marks approval stale (not uncertain) with zero outbound proxy calls.
+    const beforeBadSheets = seenUrls.length;
+    const badSheets = await svc.requestAction("alice", sheetsConn.id, {
+      operationId: "sheets-bad-range", capability: "sheets.update", destination: "sheet_123",
+      payload: { spreadsheetId: "sheet_123", range: "bad", values: [["x"]] }, summary: "Bad update",
+    }, "run-sheets-bad");
+    await assert.rejects(executeApprovedCapability(svc, "alice", badSheets.id, "run-sheets-bad"), status(400));
+    assert.equal((await svc.respondApproval("alice", badSheets.id, "approve", "run-sheets-bad")).status, "stale");
+    assert.equal(seenUrls.length, beforeBadSheets);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

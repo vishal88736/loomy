@@ -414,23 +414,38 @@ export const owner = actor({
         c.vars.decidingRuns[runId] = true;
         try {
           let receipt = "";
-          const result = await broker.respondApproval(
-            c.key[0],
-            id,
-            approved ? "approve" : "deny",
-            runId,
-            async (stored, account) => {
-              const output = await invokeAdapter(broker, c.key[0], account, stored.capability, meta.payload);
-              receipt = documentReceipt(stored.capability, output);
-              return output;
-            },
-            {
-              connectionId: meta.connectionId,
-              payloadHash: meta.payloadHash,
-              destination: meta.destination,
-              capability: meta.capability,
-            },
-          );
+          let result: Awaited<ReturnType<typeof broker.respondApproval>>;
+          try {
+            result = await broker.respondApproval(
+              c.key[0],
+              id,
+              approved ? "approve" : "deny",
+              runId,
+              async (stored, account) => {
+                const output = await invokeAdapter(broker, c.key[0], account, stored.capability, meta.payload);
+                receipt = documentReceipt(stored.capability, output);
+                return output;
+              },
+              {
+                connectionId: meta.connectionId,
+                payloadHash: meta.payloadHash,
+                destination: meta.destination,
+                capability: meta.capability,
+              },
+            );
+          } catch (error) {
+            if (error instanceof ProviderError && error.status === 400) {
+              pending.status = "stale";
+              emit(c.state, run.id, { type: "approval", approval: { ...pending } });
+              emit(c.state, run.id, { type: "error", code: "provider_error", message: error.message });
+              setStatus(c.state, run, "failed");
+              await c.saveState({ immediate: true });
+              await armPush(c);
+              await c.schedule.after(10, "pump");
+              return pending;
+            }
+            throw error;
+          }
           await syncRevokedWorkflows(c as never, broker);
           pending.status = result.status;
           emit(c.state, run.id, { type: "approval", approval: { ...pending } });
@@ -466,7 +481,22 @@ export const owner = actor({
         if (!pending || !gmail) return null;
         c.vars.decidingRuns[runId] = true;
         try {
-          const result = await gmail.respondApproval(c.key[0], id, approved ? "approve" : "deny", runId);
+          let result: Awaited<ReturnType<typeof gmail.respondApproval>>;
+          try {
+            result = await gmail.respondApproval(c.key[0], id, approved ? "approve" : "deny", runId);
+          } catch (error) {
+            if (error instanceof ProviderError && error.status === 400) {
+              pending.status = "stale";
+              emit(c.state, run.id, { type: "approval", approval: { ...pending } });
+              emit(c.state, run.id, { type: "error", code: "provider_error", message: error.message });
+              setStatus(c.state, run, "failed");
+              await c.saveState({ immediate: true });
+              await armPush(c);
+              await c.schedule.after(10, "pump");
+              return pending;
+            }
+            throw error;
+          }
           pending.status = result.status;
           emit(c.state, run.id, { type: "approval", approval: { ...pending } });
           switch (result.status) {
@@ -968,15 +998,22 @@ export const owner = actor({
                   return JSON.stringify({ untrustedInboxPreview: messages });
                 } catch (error) { return gmailError(error); }
               },
-              requestDraft: async (subject, body) => {
+              requestDraft: async (subject, body, to) => {
                 if (run.status !== "running") return "Run is no longer active.";
                 if (findDraft()) return draftPending;
                 try {
+                  const cleanTo = typeof to === "string" && to.trim() ? to.trim() : undefined;
                   const connection = await resolveOwnerConnection(gmail, ownerId, "gmail");
-                  const proposed = await gmail.requestDraft(ownerId, connection.id, { operationId: run.id, subject, body }, run.id);
+                  const proposed = await gmail.requestDraft(
+                    ownerId,
+                    connection.id,
+                    { operationId: run.id, subject, body, ...(cleanTo ? { to: cleanTo } : {}) },
+                    run.id,
+                  );
                   if (run.status !== "running") return "Run is no longer active.";
                   if (proposed.status !== "pending") return "This draft approval can no longer be requested.";
-                  const approval: Approval = { id: proposed.id, runId: run.id, summary: proposed.summary, preview: body, status: "pending" };
+                  const preview = cleanTo ? `To: ${cleanTo}\n\n${body}` : body;
+                  const approval: Approval = { id: proposed.id, runId: run.id, summary: proposed.summary, preview, status: "pending" };
                   if (!findDraft()) {
                     (c.state.gmailApprovalIds ??= {})[approval.id] = true;
                     c.state.approvals.push(approval);

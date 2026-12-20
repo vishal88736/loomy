@@ -456,3 +456,31 @@ test("ComposioClient.status treats omitted is_disabled as enabled and explicit t
     assert.equal(await client.status("alice", "ca_1", "github"), entry.expected);
   }
 });
+
+test("ComposioClient.createDraft returns id and pre-flight 400 rejects cleanly without uncertain state", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-draft-400-"));
+  try {
+    const client = new ComposioClient("fake-key", async () => Response.json({ status: 200, data: { id: "draft_123" } }));
+    const created = await client.createDraft("alice", "ca_1", { subject: "Hello", body: "World", to: "Jane <jane@example.com>" });
+    assert.deepEqual(created, { id: "draft_123" });
+
+    const service = new ConnectionService(new FixtureStore(dir), {
+      startConnection: async () => ({ providerAccountId: "ca_1", connectLink: "https://connect.composio.dev/gmail" }),
+      status: async () => "connected",
+      revoke: async () => {},
+      read: async () => [],
+      createDraft: async () => { throw new ProviderError(400, "Invalid recipient"); },
+    });
+    const conn = await service.connect("alice", "gmail");
+    await service.get("alice", conn.id);
+    await assert.rejects(
+      service.requestDraft("alice", conn.id, { operationId: "op-bad-to", subject: "Hi", body: "Body", to: "not-an-email" }),
+      status(400),
+    );
+    const pending = await service.requestDraft("alice", conn.id, { operationId: "op-400", subject: "Hi", body: "Body" }, "run-400");
+    await assert.rejects(service.respondApproval("alice", pending.id, "approve", "run-400"), status(400));
+    assert.equal((await service.respondApproval("alice", pending.id, "approve", "run-400")).status, "stale");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

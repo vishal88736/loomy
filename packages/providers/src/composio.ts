@@ -239,11 +239,12 @@ export class ComposioClient implements AccountBroker {
   }
 
   /** Store an unsent plain-text Gmail draft. There is no mail-sending operation. */
-  async createDraft(ownerId: string, accountId: string, draft: { subject: string; body: string; to?: string }) {
+  async createDraft(ownerId: string, accountId: string, draft: { subject: string; body: string; to?: string }): Promise<{ id: string }> {
     const result = await this.proxy<{ id?: string }>(ownerId, accountId, "gmail", gmailBase + "/drafts", "POST", {
       message: { raw: encodeDraft(draft) },
     });
     if (!result.id) throw new ProviderError(503, "Gmail did not confirm that the draft was created");
+    return { id: result.id };
   }
 }
 

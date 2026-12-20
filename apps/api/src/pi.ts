@@ -81,7 +81,7 @@ type PiHooks = {
   schedule(command:string): Promise<string | undefined>;
   mail?: {
     read(): Promise<string>;
-    requestDraft(subject: string, body: string): Promise<string>;
+    requestDraft(subject: string, body: string, to?: string): Promise<string>;
   };
   capabilities?: CapabilityBridge;
   appStatuses?: Partial<Record<AppId, AppConnectionStatus>>;
@@ -202,7 +202,7 @@ function turnTools(hooks: PiHooks, tavilyKey?: string) {
     const textResult = (text: string) => ({ output: [{ type: "text" as const, text }] });
     registry.install(defineExtension({name:"loomy-gmail",tools:[
       defineTool({name:"gmail_read_inbox", description:"Read the five latest Gmail inbox subjects and snippets. Use only when the user has requested mailbox work.", parameters:obj({}), replay:"safe", execute:async () => textResult(await mail.read())}),
-      defineTool({name:"gmail_request_draft", description:"Present one unsent Gmail draft for explicit user approval. This never sends or creates a draft until someone approves it in Loomy.", parameters:obj({subject:str(),body:str()}), replay:"safe", execute:async ({subject,body}) => textResult(await mail.requestDraft(subject,body))}),
+      defineTool({name:"gmail_request_draft", description:"Present one unsent Gmail draft for explicit user approval. This never sends or creates a draft until someone approves it in Loomy.", parameters:obj({subject:str(),body:str(),to:opt(str({maxLength:320}))}), replay:"safe", execute:async ({subject,body,to}) => textResult(await mail.requestDraft(subject,body,to))}),
     ]}));
   }
   if (hooks.capabilities && !hooks.workflows?.planning) installCapabilityTools(registry, hooks.capabilities);
@@ -264,7 +264,9 @@ function turnTools(hooks: PiHooks, tavilyKey?: string) {
           return { output: [{ type: "text" as const, text: await wf.build(payload) }] };
         },
       }),
-      defineTool({ name: "workflow_draft_from_request", description: "Create or update a validated visual node workflow from a natural-language request.", parameters: obj({ request: str({ minLength: 3, maxLength: 2000 }) }), replay: "safe", execute: async ({ request }) => ({ output: [{ type: "text" as const, text: await wf.draft(request) }] }) }),
+      ...(hooks.engine === "bedrock" || hooks.engine === "sarvam" ? [] : [
+        defineTool({ name: "workflow_draft_from_request", description: "Create or update a validated visual node workflow from a natural-language request.", parameters: obj({ request: str({ minLength: 3, maxLength: 2000 }) }), replay: "safe", execute: async ({ request }) => ({ output: [{ type: "text" as const, text: await wf.draft(request) }] }) }),
+      ]),
     ] }));
   }
   if (tavilyKey && !hooks.workflows?.planning) registry.install(webSearchExtension(tavilyKey));
