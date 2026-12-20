@@ -439,3 +439,55 @@ test("new operations reject empty provider receipts instead of confirming a writ
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+/** Exercise the actual agent recipe format, including every read, edit, and creation in the catalog. */
+test("all catalog operations compile into runnable drafts with one explicit approval per write", async () => {
+  const { buildWorkflowDraft } = await import("./workflow-builder.js");
+  const dir = await mkdtemp(join(tmpdir(), "loomy-recipes-"));
+  const ownerId = "fixture-recipes", botId = "recipes";
+  const connections = new ConnectionService(new FixtureStore(dir));
+  const state = newOwnerState();
+  state.bots.push({ id: botId, name: "Recipes", instructions: "", createdAt: "" });
+  try {
+    for (const app of REAL_APPS) await connections.connect(ownerId, app.id);
+    const photos = (await connections.list(ownerId, "google-photos"))[0];
+    const picker = await connections.photos.create(ownerId, photos.id);
+    await connections.photos.fixtureComplete(ownerId, photos.id, picker.sessionId);
+    const inputs = new Map<CapabilityId, Record<string, unknown>>(
+      [...READ_CASES, ...WRITE_CASES, ...additionalWrites].map(item => [item.capability, item.config]),
+    );
+    const reads: Partial<Record<CapabilityId, Record<string, string>>> = {
+      "gmail.read": {}, "docs.read": { documentId: "doc_123" },
+      "sheets.read": { spreadsheetId: "sheet_123", range: "Sheet1!A1" },
+      "slides.read": { presentationId: "slides_123" }, "calendar.list": {},
+      "meet.read": { spaceId: "abc" }, "photos.get_selection": { sessionId: picker.sessionId },
+      "tasks.list": { taskListId: "@default" }, "forms.read": { formId: "form_123" },
+      "chat.spaces.list": {}, "slack.thread.read": { channel: "C01234ABC", threadTs: "12345.123456" },
+      "github.issues.list": { repo: "acme/project" }, "notion.pages.search": { query: "Notes" },
+    };
+    for (const app of REAL_APPS) {
+      for (const cap of app.capabilities) {
+        const config = inputs.get(cap.id) ?? reads[cap.id];
+        if (!config) throw new Error("Missing recipe test for " + cap.id);
+        const fields = Object.entries(config).map(([field, value]) => ({ field, value: String(value) }));
+        const recipe = buildWorkflowDraft({ name: cap.label, steps: [{ capability: cap.id, inputs: fields }] });
+        expect(recipe.nodes.filter(n => n.kind === "approval"), cap.id).toHaveLength(cap.requiresApproval ? 1 : 0);
+        const snap = createWorkflow(state, botId, recipe)!;
+        expect(snap.missingInputs, cap.id).toEqual([]);
+        const params = { state, botId, workflowId: snap.workflow.id, ownerId, connections, save: async () => {} };
+        state.runs.push({ id: cap.id, botId, prompt: "test", status: "running", createdAt: new Date().toISOString() });
+        const run = await executeWorkflowRun({ ...params, runId: cap.id, occurrenceId: cap.id });
+        if (cap.requiresApproval) {
+          expect(run.status, cap.id).toBe("waiting");
+          const gate = run.steps.find(step => step.status === "waiting_approval")!;
+          expect(gate.targetNodeId).toBe("step1");
+          expect(run.steps.at(-1)?.attempt).toBe(0);
+          await decideWorkflowGate({ ...params, workflowRunId: run.id, approvalId: gate.approvalId!, approved: true });
+        }
+        expect(run.status, cap.id + " " + (run.steps.find(s => s.error)?.error ?? "")).toBe("completed");
+        expect(run.steps.at(-1), cap.id).toMatchObject({ status: "completed", attempt: 1 });
+        expect(run.steps.at(-1)?.output, cap.id).toBeDefined();
+      }
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
