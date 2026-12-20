@@ -2,6 +2,8 @@
 
 The single-host AWS pilot uses Pi Durable with Sarvam, AgentCore Browser with private recordings, Composio Gmail, and Supabase OAuth. See the [runtime gate evidence](../docs/runtime-gate.md) and [provider runbook](../packages/providers/README.md) for the live smoke commands. CI verifies the local fixture build. Run the production acceptance checks against the deployed origin and confirm storage recovery before inviting other users.
 
+For Bedrock chat with voice input, store `SARVAM_DICTATION_API_KEY` in Secrets Manager and leave `SARVAM_API_KEY` unset. The latter selects Sarvam for chat and also provides a fallback for dictation. Existing bots retain their original model provider.
+
 ## Credential-free local Compose
 
 Run from a clean checkout with Docker, Compose v2 (2.40.3 verified), curl and jq:

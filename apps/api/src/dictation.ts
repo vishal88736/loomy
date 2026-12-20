@@ -26,8 +26,8 @@ export async function dictate(file: File) {
   if (process.env.LOOMY_MODEL_PROVIDER === "fixture" || !process.env.LOOMY_MODEL_PROVIDER) {
     return {text:"Check my calendar", seconds:2};
   }
-  const key = process.env.SARVAM_API_KEY;
-  if (!key) throw new ProviderError(503, "Voice dictation requires SARVAM_API_KEY.");
+  const key = process.env.SARVAM_DICTATION_API_KEY?.trim() || process.env.SARVAM_API_KEY?.trim();
+  if (!key) throw new ProviderError(503, "Voice dictation is unavailable. Contact the administrator.");
   const body = new FormData();
   body.set("file", file, "clip." + file.type.split(";")[0].slice(6));
   try {

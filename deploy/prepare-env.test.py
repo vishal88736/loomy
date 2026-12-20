@@ -39,6 +39,13 @@ class PrepareEnvTest(unittest.TestCase):
             self.assertIn("LOOMY_TOOL_PROVIDER='none'", rendered)
             self.assertIn("LOOMY_USERS_TABLE='loomy-pilot-users'", rendered)
             self.assertIn("LOOMY_DEFAULT_FREE_TOKENS='25000'", rendered)
+            secret["SARVAM_DICTATION_API_KEY"] = "voice-test"
+            fetch.return_value.stdout = json.dumps(secret)
+            module.main()
+            voice = write.call_args.args[1]
+            self.assertIn("LOOMY_MODEL_PROVIDER='bedrock'", voice)
+            self.assertIn("SARVAM_DICTATION_API_KEY='voice-test'", voice)
+            self.assertNotIn("SARVAM_API_KEY=", voice)
             secret["LOOMY_VAPID_PRIVATE_KEY"] = "test-value"
             fetch.return_value.stdout = json.dumps(secret)
             module.main()
