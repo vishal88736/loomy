@@ -214,29 +214,32 @@ export function workflowClarification(text: string) {
   }
 }
 
-const unsupportedCadence = /\b(?:seconds?|secs?|quarterly|monthly|biweekly|fortnight(?:ly)?|twice\s+a|every\s+other|every\s+\d+\s+(?:days?|weeks?|months?|years?)|every\s+\d+\s+hours?|every\s+\d+\s+minutes?|every\s+\d+\s+mins?)\b/i;
+// Require explicit cadence phrasing and strip hyphenated tokens (e.g. second-page-2, monthly-report)
+// so IDs and ordinals like "second doc" never trigger false unsupported-cadence rejections.
+const unsupportedCadence = /(?:\bevery\s+(?:\d+\s+|other\s+)?(?:seconds?|secs?)\b|\b\d+\s+(?:seconds?|secs?)\b|\bper\s+(?:second|sec)\b|\bquarterly\b|\bmonthly\b|\bbiweekly\b|\bfortnight(?:ly)?\b|\btwice\s+a\b|\bevery\s+other\b|\bevery\s+\d+\s+(?:days?|weeks?|months?|years?|hours?|minutes?|mins?)\b)/i;
 
 /** Parse sub-daily cadences accurately; return null when a cadence is unsupported so we never default to 9 AM daily. */
 function parseCadenceCron(scheduleText: string, fallbackDays = "*"): string | null | undefined {
-  const everyMinutes = /\bevery\s+(\d+)\s+(?:minutes?|mins?)\b/i.exec(scheduleText);
+  const cadenceText = scheduleText.replace(/\b[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)+\b/g, " ");
+  const everyMinutes = /\bevery\s+(\d+)\s+(?:minutes?|mins?)\b/i.exec(cadenceText);
   if (everyMinutes) {
     const n = Number(everyMinutes[1]);
     if (!Number.isInteger(n) || n < 1 || n > 59) return null;
     return `${n === 1 ? "*" : `*/${n}`} * * * ${recurrence(scheduleText, fallbackDays)}`;
   }
-  if (/\bevery\s+minute\b/i.test(scheduleText)) {
+  if (/\bevery\s+minute\b/i.test(cadenceText)) {
     return `* * * * ${recurrence(scheduleText, fallbackDays)}`;
   }
-  const everyHours = /\bevery\s+(\d+)\s+hours?\b/i.exec(scheduleText);
+  const everyHours = /\bevery\s+(\d+)\s+hours?\b/i.exec(cadenceText);
   if (everyHours) {
     const n = Number(everyHours[1]);
     if (!Number.isInteger(n) || n < 1 || n > 23) return null;
     return `0 ${n === 1 ? "*" : `*/${n}`} * * ${recurrence(scheduleText, fallbackDays)}`;
   }
-  if (/\b(?:every\s+hour|hourly)\b/i.test(scheduleText)) {
+  if (/\b(?:every\s+hour|hourly)\b/i.test(cadenceText)) {
     return `0 * * * ${recurrence(scheduleText, fallbackDays)}`;
   }
-  if (unsupportedCadence.test(scheduleText)) return null;
+  if (unsupportedCadence.test(cadenceText)) return null;
   return undefined;
 }
 

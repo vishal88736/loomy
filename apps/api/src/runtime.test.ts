@@ -883,14 +883,45 @@ test("pending approval expires, fails host, completes queued chat, and rejects l
   expect(untouched.notionBlocks ?? []).toEqual([]);
 }, 15_000);
 
-test("Bedrock chat plans future GitHub issues across turns without staging a one-off write", async () => {
+test("Bedrock chat routes every workflow message directly to the model with live app statuses and self-healing validation", async () => {
   process.env.LOOMY_MODEL_PROVIDER = "bedrock";
+  const seenStatuses: (Record<string, string> | undefined)[] = [];
+  const toolResults: string[] = [];
   const model = vi.spyOn(pi, "runPiTurn").mockImplementation(async hooks => {
-    await hooks.append("Ordinary chat");
+    seenStatuses.push(hooks.appStatuses);
+    if (hooks.run.prompt.includes("How do GitHub issues work")) {
+      await hooks.append("Ordinary chat");
+      return "completed";
+    }
+    if (hooks.run.prompt.includes("Create a new workflow")) {
+      // First attempt intentionally includes an invalid capability to confirm structured self-healing error.
+      const bad = await hooks.workflows!.build({
+        name: "Broken draft",
+        nodes: [
+          { id: "t", kind: "trigger", label: "Manual" },
+          { id: "bad", kind: "action", capability: "gmail.send" },
+        ],
+        edges: [{ from: "t", to: "bad" }],
+      });
+      toolResults.push(bad);
+      const good = await hooks.workflows!.build({
+        name: "Issue to Doc",
+        githubRepository: "",
+        nodes: [
+          { id: "trigger", kind: "trigger", label: "New GitHub issue" },
+          { id: "doc", kind: "action", capability: "docs.create", inputs: [{ field: "title", value: "Issue {{trigger.number}}" }] },
+        ],
+        edges: [{ from: "trigger", to: "doc" }],
+      });
+      toolResults.push(good);
+      return "completed";
+    }
+    await hooks.append("Model answered directly.");
     return "completed";
   });
   try {
-    const bot = await parsed<Bot>(await request("bots", "POST", { name: "Plan a workflow" }));
+    await parsed(await request("connections/connect", "POST", { app: "google-docs" }));
+    const bot = await parsed<Bot>(await request("bots", "POST", { name: "AI-first planner" }));
     const path = "bots/" + bot.id;
     const send = async (prompt: string) => {
       const run = await parsed<Run>(await request(path + "/runs", "POST", { prompt }));
@@ -899,25 +930,19 @@ test("Bedrock chat plans future GitHub issues across turns without staging a one
       expect(journal.some(e => e.type === "approval")).toBe(false);
       return journal.filter(e => e.type === "text").map(e => e.text).join("");
     };
-    expect(await send("Create a new workflow that creates a Google Doc with headings.")).toMatch(/trigger|start/i);
-    expect(await send("connect to github")).toMatch(/GitHub/i);
-    expect(await send("github to doc")).toMatch(/issue/i);
-    expect(await send("upcoming issue not present issue")).toMatch(/repository/i);
+    await send("Create a new workflow that creates a Google Doc with headings for new GitHub issues.");
+    expect(model).toHaveBeenCalledOnce();
+    expect(seenStatuses[0]?.["google-docs"]).toBe("connected");
+    expect(seenStatuses[0]?.github).toBe("disconnected");
+    expect(JSON.parse(toolResults[0])).toMatchObject({ ok: false, errors: [expect.stringMatching(/gmail\.send/i)] });
+    expect(JSON.parse(toolResults[1])).toMatchObject({ ok: true, status: "draft" });
     const drafts = await parsed<import("@loomy/contracts").WorkflowSnapshot[]>(await request(path + "/workflows"));
     expect(drafts).toHaveLength(1);
     expect(drafts[0].workflow.status).toBe("draft");
     expect(drafts[0].missingInputs?.join(" ")).toMatch(/repository/i);
-    expect(drafts[0].version.nodes.map(n => n.capability)).not.toContain("github.issue.create");
-    expect(await send("https://github.com/acme/loomy")).toMatch(/acme\/loomy/);
-    const saved = await parsed<import("@loomy/contracts").WorkflowSnapshot[]>(await request(path + "/workflows"));
-    expect(saved).toHaveLength(1);
-    expect(saved[0].workflow).toMatchObject({ id: drafts[0].workflow.id, currentVersion: 2, status: "draft" });
-    expect(saved[0].version.nodes.find(n => n.kind === "trigger")?.config.repo).toBe("acme/loomy");
-    expect(saved[0].version.nodes.find(n => n.app === "google-docs")?.capability).toBe("docs.create");
-    expect(await parsed(await request(path + "/schedules"))).toEqual([]);
-    expect(model).not.toHaveBeenCalled();
+    expect(drafts[0].version.nodes.filter(n => n.kind === "approval")).toHaveLength(1);
     expect(await send("How do GitHub issues work?")).toBe("Ordinary chat");
-    expect(model).toHaveBeenCalledOnce();
+    expect(model).toHaveBeenCalledTimes(2);
   } finally {
     model.mockRestore();
     process.env.LOOMY_MODEL_PROVIDER = "fixture";
@@ -963,17 +988,18 @@ test("a model-planned workflow can use the catalog, but cannot access one-off to
   } finally { model.mockRestore(); process.env.LOOMY_MODEL_PROVIDER = "fixture"; }
 });
 
-test("a model cannot invent a repository or turn the GitHub trigger into a write", async () => {
+test("a model cannot loop a GitHub issue trigger into creating an issue in the same repo, and keeps its chosen repo", async () => {
   process.env.LOOMY_MODEL_PROVIDER = "bedrock";
   const rejected: string[] = [];
   const model = vi.spyOn(pi, "runPiTurn").mockImplementation(async hooks => {
     const wf = hooks.workflows!;
     rejected.push(await wf.build({
-      name: "Wrong direction", githubRepository: "guessed/example",
-      steps: [{ capability: "github.issue.create", inputs: [{ field: "repo", value: "guessed/example" }, { field: "title", value: "Oops" }] }],
+      name: "Wrong direction", githubRepository: "acme/notes",
+      steps: [{ capability: "github.issue.create", inputs: [{ field: "repo", value: "acme/notes" }, { field: "title", value: "Oops" }] }],
     }));
+    const repo = hooks.run.prompt.includes("acme/notes") ? "acme/notes" : "";
     await wf.build({
-      name: "Notify Slack", githubRepository: "guessed/example",
+      name: "Notify Slack", githubRepository: repo,
       steps: [{ capability: "slack.message.post", inputs: [{ field: "channel", value: "C123456" }, { field: "text", value: "{{trigger.title}}" }] }],
     });
     return "completed";
@@ -991,7 +1017,7 @@ test("a model cannot invent a repository or turn the GitHub trigger into a write
       expect(saved?.missingInputs).toEqual(repo ? [] : ["GitHub repository for new issues"]);
       expect(journal.some(e => e.type === "approval")).toBe(false);
     }
-    expect(rejected).toEqual([expect.stringMatching(/trigger/i), expect.stringMatching(/trigger/i)]);
+    expect(rejected).toEqual([expect.stringMatching(/same watched repository|infinite loop/i), expect.stringMatching(/same watched repository|infinite loop/i)]);
     expect(await parsed(await request(path + "/schedules"))).toEqual([]);
   } finally { model.mockRestore(); process.env.LOOMY_MODEL_PROVIDER = "fixture"; }
 });

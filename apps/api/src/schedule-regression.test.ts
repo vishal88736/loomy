@@ -135,6 +135,14 @@ describe("workflow planner schedule parsing", () => {
     ]) {
       expect(planWorkflowFromChat(unsupported), unsupported).toBeUndefined();
     }
+    // F08 regression: hyphenated IDs and ordinals must not trip unsupportedCadence.
+    for (const allowed of [
+      'Every weekday at 11 AM Asia/Kolkata, summarize Calendar meetings and "agenda" files in Drive for Notion page second-page-2.',
+      'Every weekday at 9 AM Asia/Kolkata, summarize Calendar meetings and "monthly-report" files in Drive for Notion page second-doc.',
+      'Every weekday at 9 AM Asia/Kolkata, summarize Calendar meetings and "second doc" files in Drive for Notion page first-page-1.',
+    ]) {
+      expect(createPlan(allowed).draft.cron, allowed).toMatch(/^\d+ \d+ \* \* 1-5$/);
+    }
   });
 });
 

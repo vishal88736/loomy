@@ -156,7 +156,15 @@ export async function invokeAdapter(
       const escaped = query.replace(/['\\]/g, "\\$&");
       const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(`name contains '${escaped}' and trashed = false`)}&pageSize=10&fields=files(id,name,mimeType,webViewLink,modifiedTime)`;
       const res = await proxy<{ files?: { id?: string; name?: string; mimeType?: string; webViewLink?: string; modifiedTime?: string }[] }>("google-drive", url, "GET");
-      return { files: (res.files ?? []).slice(0, 10) };
+      return {
+        files: (res.files ?? []).slice(0, 10).map((file) => ({
+          id: file.id ?? "",
+          name: file.name ?? "",
+          mimeType: file.mimeType ?? "",
+          webViewLink: file.webViewLink ?? "",
+          modifiedTime: file.modifiedTime ?? "",
+        })),
+      };
     }
 
     case "docs.read": {
@@ -343,7 +351,14 @@ export async function invokeAdapter(
       const res = await proxy<{ items?: { id?: string; title?: string; status?: string; due?: string }[] }>(
         "google-tasks", `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks?maxResults=20`, "GET",
       );
-      return { tasks: (res.items ?? []).slice(0, 20) };
+      return {
+        tasks: (res.items ?? []).slice(0, 20).map((task) => ({
+          id: task.id ?? "",
+          title: task.title ?? "",
+          status: task.status ?? "",
+          ...(task.due ? { due: task.due } : {}),
+        })),
+      };
     }
 
     case "tasks.create": {
@@ -440,7 +455,12 @@ export async function invokeAdapter(
       const res = await proxy<{ spaces?: { name?: string; displayName?: string }[] }>(
         "google-chat", "https://chat.googleapis.com/v1/spaces?pageSize=20", "GET",
       );
-      return { spaces: (res.spaces ?? []).slice(0, 20) };
+      return {
+        spaces: (res.spaces ?? []).slice(0, 20).map((space) => ({
+          name: space.name ?? "",
+          displayName: space.displayName ?? "",
+        })),
+      };
     }
 
     case "chat.message.create": {
@@ -466,7 +486,15 @@ export async function invokeAdapter(
         const code = slackErrorCode(res.error);
         throw new ProviderError(503, code ? `Slack could not read the thread (${code})` : "Slack could not read the thread");
       }
-      return { channel, threadTs, messages: (res.messages ?? []).slice(0, 20) };
+      return {
+        channel,
+        threadTs,
+        messages: (res.messages ?? []).slice(0, 20).map((msg) => ({
+          user: msg.user ?? "",
+          text: msg.text ?? "",
+          ts: msg.ts ?? "",
+        })),
+      };
     }
 
     case "slack.message.post": {
@@ -483,16 +511,78 @@ export async function invokeAdapter(
       return { channel: res.channel ?? channel, ts: res.ts };
     }
 
+    case "github.repos.list": {
+      if (!isLive) {
+        return {
+          repos: [
+            { id: 101, name: "demo-repo", full_name: "acme/demo-repo", default_branch: "main", html_url: "https://github.com/acme/demo-repo", private: false },
+          ],
+        };
+      }
+      const res = await proxy<{ id?: number; name?: string; full_name?: string; default_branch?: string; html_url?: string; private?: boolean }[]>(
+        "github",
+        "https://api.github.com/user/repos?sort=updated&direction=desc&per_page=10",
+        "GET",
+      );
+      return {
+        repos: (Array.isArray(res) ? res : []).slice(0, 10).map((repo) => ({
+          id: repo.id ?? 0,
+          name: repo.name ?? "",
+          full_name: repo.full_name ?? "",
+          default_branch: repo.default_branch ?? "main",
+          html_url: repo.html_url ?? "",
+          private: Boolean(repo.private),
+        })),
+      };
+    }
+
+    case "github.pulls.list": {
+      const repo = requireRepository(args.repo);
+      if (!isLive) {
+        return {
+          repo,
+          pulls: [{ number: 10, title: "Demo pull request", state: "open", html_url: `https://github.com/${repo}/pull/10`, user: "demo" }],
+        };
+      }
+      const res = await proxy<{ number?: number; title?: string; state?: string; html_url?: string; user?: { login?: string } }[]>(
+        "github",
+        `https://api.github.com/repos/${repo}/pulls?state=open&per_page=15`,
+        "GET",
+      );
+      return {
+        repo,
+        pulls: (Array.isArray(res) ? res : []).slice(0, 15).map((pr) => ({
+          number: pr.number ?? 0,
+          title: pr.title ?? "",
+          state: pr.state ?? "open",
+          html_url: pr.html_url ?? "",
+          user: typeof pr.user?.login === "string" ? pr.user.login : "",
+        })),
+      };
+    }
+
     case "github.issues.list": {
       const repo = requireRepository(args.repo);
       if (typeof args.after === "number" && typeof args.through === "number") {
         return { repo, issues: isLive ? await listNewIssues(proxy, repo, args.after, args.through) : [] };
       }
-      if (!isLive) return { repo, issues: [{ number: 1, title: "Demo issue", html_url: `https://github.com/${repo}/issues/1` }] };
-      const res = await proxy<{ number?: number; title?: string; state?: string; html_url?: string; pull_request?: unknown }[]>(
+      if (!isLive) return { repo, issues: [{ number: 1, title: "Demo issue", state: "open", html_url: `https://github.com/${repo}/issues/1` }] };
+      const res = await proxy<{ number?: number; title?: string; state?: string; html_url?: string; body?: string | null; pull_request?: unknown }[]>(
         "github", `https://api.github.com/repos/${repo}/issues?state=open&per_page=15`, "GET",
       );
-      return { repo, issues: (Array.isArray(res) ? res : []).filter((item) => !item?.pull_request).slice(0, 15) };
+      return {
+        repo,
+        issues: (Array.isArray(res) ? res : [])
+          .filter((item) => !item?.pull_request)
+          .slice(0, 15)
+          .map((item) => ({
+            number: item.number ?? 0,
+            title: item.title ?? "",
+            state: item.state ?? "open",
+            html_url: item.html_url ?? "",
+            ...(typeof item.body === "string" && item.body.trim() ? { body: item.body.trim().slice(0, 1000) } : {}),
+          })),
+      };
     }
 
     case "github.issue.create": {

@@ -3,6 +3,7 @@ import { outputReference } from "@loomy/contracts/workflow";
 import { ProviderError } from "@loomy/providers";
 import type { AppId, WorkflowNode, StepRun } from "@loomy/contracts";
 import { APP_BY_ID, CAPABILITY_BY_ID } from "@loomy/contracts/apps";
+import { normalizeCapabilityConfig } from "./workflow-builder.js";
 import { catalogWrite, validateDestination } from "./tools.js";
 
 /** Resolve a single pass over original fields. Provider text stays data even if it contains a template. */
@@ -38,96 +39,299 @@ export function extractPortValue(node: WorkflowNode | undefined, rawOutput: unkn
   const record = rawOutput as Record<string, unknown>;
   if (port === "result") return rawOutput;
   if (Object.hasOwn(record, port)) return record[port];
+  if (node?.kind === "summarize" && port === "summary" && typeof record.text === "string") return record.text;
   if (node?.kind === "trigger" && port === "tick") return rawOutput;
   if (node?.kind === "approval" && port === "approved") return Boolean(record.approved);
   if (port === "items" || port === "input") return rawOutput;
   return undefined;
 }
 
-/** Format upstream meeting, file, and port outputs into a bounded summary string. */
+function asArray(value: unknown, field: string): unknown[] | undefined {
+  if (Array.isArray(value)) return value;
+  if (value && typeof value === "object" && field in value && Array.isArray((value as Record<string, unknown>)[field])) {
+    return (value as Record<string, unknown>)[field] as unknown[];
+  }
+  return undefined;
+}
+
+function formatRecordEntry(item: unknown, keys: readonly string[]): string {
+  if (!item || typeof item !== "object") return String(item ?? "");
+  const rec = item as Record<string, unknown>;
+  for (const key of keys) {
+    if (typeof rec[key] === "string" && rec[key]) return rec[key] as string;
+  }
+  return "";
+}
+
+/** Format upstream outputs from any of the 15 apps into a readable, bounded summary string. */
 export function summarizeUpstream(upstream: Record<string, unknown>): string {
   const parts: string[] = [];
   for (const [key, value] of Object.entries(upstream)) {
-    const events = Array.isArray(value) && (key === "meetings" || key === "events")
-      ? value
-      : value && typeof value === "object" && "events" in value && Array.isArray((value as { events: unknown[] }).events)
-        ? (value as { events: unknown[] }).events
-        : undefined;
-    const files = Array.isArray(value) && key === "files"
-      ? value
-      : value && typeof value === "object" && "files" in value && Array.isArray((value as { files: unknown[] }).files)
-        ? (value as { files: unknown[] }).files
-        : undefined;
-    if (events) {
-      const titles = events.map((e) => (e && typeof e === "object" && "summary" in e ? String((e as { summary?: string }).summary ?? "Untitled") : "Untitled")).join(", ");
-      parts.push(`Meetings (${key}): ${titles || "None"}`);
-    } else if (files) {
-      const names = files.map((f) => (f && typeof f === "object" && "name" in f ? String((f as { name?: string }).name ?? "File") : "File")).join(", ");
-      parts.push(`Files (${key}): ${names || "None"}`);
-    } else if (value !== undefined) {
-      parts.push(`${key}: ${(JSON.stringify(value) ?? "").slice(0, 300)}`);
+    if (value === undefined || value === null) continue;
+    const obj = typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+    if (typeof value === "string" && value.trim()) {
+      parts.push(value.trim().slice(0, 1500));
+      continue;
     }
+    if (obj && typeof obj.summary === "string" && obj.summary.trim()) {
+      parts.push(`Summary (${key}): ${obj.summary.trim().slice(0, 1000)}`);
+      continue;
+    }
+    if (obj && typeof obj.text === "string" && obj.text.trim()) {
+      const heading = typeof obj.title === "string" && obj.title.trim() ? `${obj.title.trim()}: ` : "";
+      parts.push(`${heading}${obj.text.trim().slice(0, 1500)}`);
+      continue;
+    }
+    if (obj && typeof obj.meetingUri === "string" && obj.meetingUri.trim()) {
+      parts.push(`Meet (${obj.name ?? key}): ${obj.meetingUri}`);
+      continue;
+    }
+    const events = key === "meetings" || key === "events" ? asArray(value, "events") : obj?.events ? asArray(value, "events") : undefined;
+    if (events) {
+      const titles = events.map((e) => formatRecordEntry(e, ["summary", "title"]) || "Untitled").join(", ");
+      parts.push(`Meetings (${key}): ${titles || "None"}`);
+      continue;
+    }
+    const files = key === "files" ? asArray(value, "files") : obj?.files ? asArray(value, "files") : undefined;
+    if (files) {
+      const names = files.map((f) => formatRecordEntry(f, ["name", "title"]) || "File").join(", ");
+      parts.push(`Files (${key}): ${names || "None"}`);
+      continue;
+    }
+    const messages = key === "messages" ? asArray(value, "messages") : obj?.messages ? asArray(value, "messages") : undefined;
+    if (messages) {
+      const lines = messages.map((m) => formatRecordEntry(m, ["subject", "text", "body"])).filter(Boolean).join("; ");
+      parts.push(`Messages (${key}): ${lines || "None"}`);
+      continue;
+    }
+    const repos = key === "repos" ? asArray(value, "repos") : obj?.repos ? asArray(value, "repos") : undefined;
+    if (repos) {
+      const names = repos.map((r) => formatRecordEntry(r, ["full_name", "name"])).filter(Boolean).join(", ");
+      parts.push(`Repositories (${key}): ${names || "None"}`);
+      continue;
+    }
+    const issues = key === "issues" ? asArray(value, "issues") : obj?.issues ? asArray(value, "issues") : undefined;
+    if (issues) {
+      const lines = issues.map((i) => {
+        const rec = i && typeof i === "object" ? i as { number?: unknown; title?: unknown } : undefined;
+        return rec?.number ? `#${rec.number} ${String(rec.title ?? "")}`.trim() : String(rec?.title ?? "");
+      }).filter(Boolean).join("; ");
+      parts.push(`Issues (${key}): ${lines || "None"}`);
+      continue;
+    }
+    const pulls = key === "pulls" ? asArray(value, "pulls") : obj?.pulls ? asArray(value, "pulls") : undefined;
+    if (pulls) {
+      const lines = pulls.map((p) => {
+        const rec = p && typeof p === "object" ? p as { number?: unknown; title?: unknown } : undefined;
+        return rec?.number ? `PR #${rec.number} ${String(rec.title ?? "")}`.trim() : String(rec?.title ?? "");
+      }).filter(Boolean).join("; ");
+      parts.push(`Pull requests (${key}): ${lines || "None"}`);
+      continue;
+    }
+    const tasks = key === "tasks" ? asArray(value, "tasks") : obj?.tasks ? asArray(value, "tasks") : undefined;
+    if (tasks) {
+      const lines = tasks.map((t) => formatRecordEntry(t, ["title"])).filter(Boolean).join(", ");
+      parts.push(`Tasks (${key}): ${lines || "None"}`);
+      continue;
+    }
+    const contacts = key === "contacts" ? asArray(value, "contacts") : obj?.contacts ? asArray(value, "contacts") : undefined;
+    if (contacts) {
+      const lines = contacts.map((c) => {
+        const rec = c && typeof c === "object" ? c as { name?: unknown; email?: unknown } : undefined;
+        return [rec?.name, rec?.email].filter(Boolean).join(" <") + (rec?.name && rec?.email ? ">" : "");
+      }).filter(Boolean).join(", ");
+      parts.push(`Contacts (${key}): ${lines || "None"}`);
+      continue;
+    }
+    const spaces = key === "spaces" ? asArray(value, "spaces") : obj?.spaces ? asArray(value, "spaces") : undefined;
+    if (spaces) {
+      const lines = spaces.map((s) => formatRecordEntry(s, ["displayName", "name"])).filter(Boolean).join(", ");
+      parts.push(`Chat spaces (${key}): ${lines || "None"}`);
+      continue;
+    }
+    const pages = key === "pages" ? asArray(value, "pages") : obj?.pages ? asArray(value, "pages") : undefined;
+    if (pages) {
+      const lines = pages.map((p) => formatRecordEntry(p, ["title", "url", "id"])).filter(Boolean).join(", ");
+      parts.push(`Notion pages (${key}): ${lines || "None"}`);
+      continue;
+    }
+    const slides = key === "slides" ? asArray(value, "slides") : obj?.slides ? asArray(value, "slides") : undefined;
+    if (slides) {
+      const lines = slides.map((s) => formatRecordEntry(s, ["title"])).filter(Boolean).join(", ");
+      parts.push(`Slides (${key}): ${lines || "None"}`);
+      continue;
+    }
+    const questions = obj?.questions ? asArray(value, "questions") : undefined;
+    if (questions) {
+      const lines = questions.map((q) => formatRecordEntry(q, ["title"])).filter(Boolean).join("; ");
+      parts.push(`Form questions (${key}): ${lines || "None"}`);
+      continue;
+    }
+    const photos = key === "photos" ? asArray(value, "items") : obj?.items ? asArray(value, "items") : undefined;
+    if (photos) {
+      const lines = photos.map((p) => formatRecordEntry(p, ["filename", "title", "name", "id"])).filter(Boolean).join(", ");
+      parts.push(`Items (${key}): ${lines || "None"}`);
+      continue;
+    }
+    const rows = key === "values" ? asArray(value, "values") : obj?.values ? asArray(value, "values") : undefined;
+    if (rows) {
+      const preview = rows.slice(0, 5).map((r) => Array.isArray(r) ? r.join(" | ") : String(r)).join("; ");
+      parts.push(`Sheet rows (${key}): ${preview || "None"}`);
+      continue;
+    }
+    parts.push(`${key}: ${(JSON.stringify(value) ?? "").slice(0, 300)}`);
   }
-  return parts.join("\n") || "No upstream items returned.";
+  return parts.join("\n").slice(0, 4000) || "No upstream items returned.";
 }
 
-/** Validate and resolve the outbound destination and payload for an approval-gated write node. */
+function nonEmptyString(value: unknown, fallback?: string): string | undefined {
+  if (typeof value === "string" && value.trim()) return value;
+  return fallback && fallback.trim() ? fallback : undefined;
+}
+
+function assertCleanPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const check = (value: unknown, field: string) => {
+    if (typeof value === "string") {
+      if (value === "undefined") {
+        throw new ProviderError(400, `Missing value for ${field}.`);
+      }
+      if (/\{\{\s*[\w-]+(?:\.[\w-]+){1,8}\s*\}\}/.test(value)) {
+        throw new ProviderError(400, `Unresolved template placeholder in ${field}.`);
+      }
+    } else if (Array.isArray(value)) {
+      value.forEach((item, index) => check(item, `${field}[${index}]`));
+    }
+  };
+  for (const [key, value] of Object.entries(payload)) check(value, key);
+  return payload;
+}
+
+/** Validate and resolve the outbound destination and payload for an approval-gated write node across all 15 apps. */
 export function resolveWriteRequest(node: WorkflowNode, summaryText: string): { destination: string; payload: Record<string, unknown> } {
   const cap = node.capability!;
   const app = node.app!;
+  const config = normalizeCapabilityConfig(cap, node.config);
+  const safeSummary = summaryText.trim();
   const definition = CAPABILITY_BY_ID.get(cap);
-  if (definition?.fields && definition.requiresApproval) return catalogWrite(definition, node.config);
+
   switch (cap) {
-    case "slack.message.post": {
-      const channel = validateDestination(app, String(node.config.channel ?? ""));
-      const text = typeof node.config.text === "string" && node.config.text.trim() ? node.config.text : summaryText;
-      return { destination: channel, payload: { ...node.config, channel, text } };
-    }
-    case "notion.blocks.append": {
-      const pageId = validateDestination(app, String(node.config.pageId ?? ""));
-      return { destination: pageId, payload: { ...node.config, pageId, text: String(node.config.text ?? summaryText) } };
-    }
     case "gmail.draft.create": {
-      const to = typeof node.config.to === "string" && node.config.to.trim() ? node.config.to.trim() : undefined;
+      const to = typeof config.to === "string" && config.to.trim() ? config.to.trim() : undefined;
+      const subject = nonEmptyString(config.subject, node.label) ?? "Draft update";
+      const body = nonEmptyString(config.body, safeSummary) ?? "";
       return {
         destination: "drafts",
-        payload: {
-          subject: String(node.config.subject ?? node.label),
-          body: String(node.config.body ?? summaryText),
-          ...(to ? { to } : {}),
-        },
+        payload: assertCleanPayload({ subject, body, ...(to ? { to } : {}) }),
       };
     }
-    case "github.issue.create": {
-      const repo = validateDestination(app, String(node.config.repo ?? ""));
-      return { destination: repo, payload: { ...node.config, repo, title: String(node.config.title ?? node.label), body: String(node.config.body ?? summaryText) } };
+    case "gmail.draft.update": {
+      const filled = {
+        ...config,
+        subject: nonEmptyString(config.subject, node.label),
+        body: nonEmptyString(config.body, safeSummary),
+      };
+      const resolved = catalogWrite(definition!, filled);
+      return { destination: resolved.destination, payload: assertCleanPayload(resolved.payload) };
     }
-    case "chat.message.create": {
-      const spaceName = validateDestination(app, String(node.config.spaceName ?? ""));
-      return { destination: spaceName, payload: { ...node.config, spaceName, text: String(node.config.text ?? summaryText) } };
+    case "docs.create": {
+      const title = nonEmptyString(config.title, node.label) ?? "Workflow document";
+      const text = nonEmptyString(config.text, safeSummary);
+      return {
+        destination: "new",
+        payload: assertCleanPayload({ ...config, title, ...(text ? { text: text.slice(0, 4000) } : {}) }),
+      };
     }
-    case "docs.create":
-      return { destination: "new", payload: { ...node.config, title: String(node.config.title ?? node.label) } };
-    case "slides.create":
-      return { destination: "new", payload: { ...node.config, title: String(node.config.title ?? node.label) } };
-    case "meet.create":
-      return { destination: "new", payload: { ...node.config } };
+    case "docs.update": {
+      const filled = { ...config, text: nonEmptyString(config.text, safeSummary?.slice(0, 4000)) };
+      const resolved = catalogWrite(definition!, filled);
+      return { destination: resolved.destination, payload: assertCleanPayload(resolved.payload) };
+    }
     case "sheets.append": {
-      const spreadsheetId = validateDestination(app, String(node.config.spreadsheetId ?? ""));
-      return { destination: spreadsheetId, payload: { ...node.config, spreadsheetId } };
+      const spreadsheetId = validateDestination(app, String(config.spreadsheetId ?? ""));
+      const values = Array.isArray(config.values) && config.values.length > 0
+        ? config.values
+        : safeSummary ? [safeSummary.replace(/[\r\n]+/g, " ").slice(0, 500)] : undefined;
+      return {
+        destination: spreadsheetId,
+        payload: assertCleanPayload({ ...config, spreadsheetId, ...(values ? { values } : {}) }),
+      };
     }
-    case "tasks.create": {
-      const taskListId = validateDestination(app, String(node.config.taskListId ?? "@default"));
-      return { destination: taskListId, payload: { ...node.config, taskListId, title: String(node.config.title ?? node.label) } };
+    case "sheets.update": {
+      const filled = { ...config, value: nonEmptyString(config.value, safeSummary.replace(/[\r\n]+/g, " ").slice(0, 500)) };
+      const resolved = catalogWrite(definition!, filled);
+      return { destination: resolved.destination, payload: assertCleanPayload(resolved.payload) };
+    }
+    case "slides.create": {
+      const title = nonEmptyString(config.title, node.label) ?? "Workflow deck";
+      return { destination: "new", payload: assertCleanPayload({ ...config, title }) };
+    }
+    case "slides.update": {
+      const filled = { ...config, replacement: nonEmptyString(config.replacement, safeSummary.slice(0, 1000)) };
+      const resolved = catalogWrite(definition!, filled);
+      return { destination: resolved.destination, payload: assertCleanPayload(resolved.payload) };
     }
     case "calendar.create": {
-      const calendarId = validateDestination(app, String(node.config.calendarId ?? "primary"));
-      return { destination: calendarId, payload: { ...node.config, calendarId, summary: String(node.config.summary ?? node.label) } };
+      const calendarId = validateDestination(app, nonEmptyString(config.calendarId, "primary")!);
+      const summary = nonEmptyString(config.summary, node.label) ?? "Workflow event";
+      return { destination: calendarId, payload: assertCleanPayload({ ...config, calendarId, summary }) };
+    }
+    case "meet.create": {
+      return { destination: "new", payload: assertCleanPayload({ ...config }) };
+    }
+    case "tasks.create": {
+      const taskListId = validateDestination(app, nonEmptyString(config.taskListId, "@default")!);
+      const title = nonEmptyString(config.title, node.label) ?? "Follow-up task";
+      const notes = nonEmptyString(config.notes, safeSummary.slice(0, 1000));
+      return {
+        destination: taskListId,
+        payload: assertCleanPayload({ ...config, taskListId, title, ...(notes ? { notes } : {}) }),
+      };
+    }
+    case "chat.message.create": {
+      const spaceName = validateDestination(app, String(config.spaceName ?? ""));
+      const text = nonEmptyString(config.text, safeSummary.slice(0, 2000)) ?? "";
+      return { destination: spaceName, payload: assertCleanPayload({ ...config, spaceName, text }) };
+    }
+    case "chat.message.update": {
+      const filled = { ...config, text: nonEmptyString(config.text, safeSummary.slice(0, 2000)) };
+      const resolved = catalogWrite(definition!, filled);
+      return { destination: resolved.destination, payload: assertCleanPayload(resolved.payload) };
+    }
+    case "slack.message.post": {
+      const channel = validateDestination(app, String(config.channel ?? ""));
+      const text = nonEmptyString(config.text, safeSummary.slice(0, 3000)) ?? "";
+      return { destination: channel, payload: assertCleanPayload({ ...config, channel, text }) };
+    }
+    case "slack.message.update": {
+      const filled = { ...config, text: nonEmptyString(config.text, safeSummary.slice(0, 3000)) };
+      const resolved = catalogWrite(definition!, filled);
+      return { destination: resolved.destination, payload: assertCleanPayload(resolved.payload) };
+    }
+    case "github.issue.create": {
+      const repo = validateDestination(app, String(config.repo ?? ""));
+      const title = nonEmptyString(config.title, node.label) ?? "Workflow issue";
+      const body = nonEmptyString(config.body, safeSummary.slice(0, 4000)) ?? "";
+      return { destination: repo, payload: assertCleanPayload({ ...config, repo, title, body }) };
+    }
+    case "notion.blocks.append": {
+      const pageId = validateDestination(app, String(config.pageId ?? ""));
+      const text = nonEmptyString(config.text, safeSummary.slice(0, 2000)) ?? "";
+      return { destination: pageId, payload: assertCleanPayload({ ...config, pageId, text }) };
+    }
+    case "notion.block.update": {
+      const filled = { ...config, text: nonEmptyString(config.text, safeSummary.slice(0, 2000)) };
+      const resolved = catalogWrite(definition!, filled);
+      return { destination: resolved.destination, payload: assertCleanPayload(resolved.payload) };
     }
     default: {
-      const rawDest = String(node.config.spreadsheetId ?? node.config.taskListId ?? node.config.calendarId ?? node.app ?? "default");
+      if (definition?.fields && definition.requiresApproval) {
+        const resolved = catalogWrite(definition, config);
+        return { destination: resolved.destination, payload: assertCleanPayload(resolved.payload) };
+      }
+      const rawDest = String(config.spreadsheetId ?? config.taskListId ?? config.calendarId ?? app ?? "default");
       const destination = validateDestination(app, rawDest === "google-calendar" ? "primary" : rawDest);
-      return { destination, payload: { ...node.config } };
+      return { destination, payload: assertCleanPayload({ ...config }) };
     }
   }
 }
@@ -136,15 +340,16 @@ export function resolveWriteRequest(node: WorkflowNode, summaryText: string): { 
 export function formatApprovalPreview(app: AppId, destination: string, connectionId: string, payload: Record<string, unknown>) {
   const label = APP_BY_ID.get(app)?.displayName ?? app;
   const headerLines = [
+    ...(typeof payload.to === "string" && payload.to ? [`To: ${payload.to}`] : []),
     ...(typeof payload.subject === "string" && payload.subject ? [`Subject: ${payload.subject}`] : []),
     ...(typeof payload.title === "string" && payload.title ? [`Title: ${payload.title}`] : []),
   ];
   const content = payload.draftId || payload.messageId || payload.ts
     ? JSON.stringify(payload, null, 2)
     : typeof payload.text === "string"
-    ? payload.text
-    : typeof payload.body === "string"
-      ? payload.body
-      : JSON.stringify(payload);
+      ? payload.text
+      : typeof payload.body === "string"
+        ? payload.body
+        : JSON.stringify(payload);
   return [`App: ${label}`, `Account: ${connectionId}`, `Destination: ${destination}`, ...headerLines, "", content].join("\n");
 }

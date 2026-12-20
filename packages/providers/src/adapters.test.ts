@@ -557,3 +557,44 @@ test("Batch 2 adapter regressions: GitHub PR/number, Slides 0-match, Meet OPEN, 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("GitHub repos.list caps at 10 recent repos and pulls.list returns normalized pull requests", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-gh-repos-"));
+  const seenUrls: string[] = [];
+  const broker: NonNullable<ConstructorParameters<typeof ConnectionService>[1]> = {
+    startConnection: async () => ({ providerAccountId: "gh-1", connectLink: "https://example.com/gh" }),
+    status: async () => "connected",
+    revoke: async () => {},
+    read: async () => [],
+    createDraft: async () => {},
+    proxy: async <T>(_o: string, _a: string, _app: AppId, url: string): Promise<T> => {
+      seenUrls.push(url);
+      if (url.includes("/user/repos")) {
+        return Array.from({ length: 12 }, (_, i) => ({
+          id: i + 1, name: `r${i + 1}`, full_name: `acme/r${i + 1}`, default_branch: "main",
+          html_url: `https://github.com/acme/r${i + 1}`, private: false,
+        })) as T;
+      }
+      if (url.includes("/pulls?")) {
+        return [{ number: 7, title: "Add tests", state: "open", html_url: "https://github.com/acme/r1/pull/7", user: { login: "alice" } }] as T;
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  };
+  try {
+    const svc = new ConnectionService(new FixtureStore(dir), broker);
+    const pending = await svc.connect("alice", "github");
+    await svc.get("alice", pending.id);
+    const repos = await executeCapability(svc, "alice", "github", "github.repos.list", {}) as { repos: { full_name: string }[] };
+    assert.equal(repos.repos.length, 10);
+    assert.equal(repos.repos[0].full_name, "acme/r1");
+    assert.equal(seenUrls[0], "https://api.github.com/user/repos?sort=updated&direction=desc&per_page=10");
+    const pulls = await executeCapability(svc, "alice", "github", "github.pulls.list", { repo: "acme/r1" }) as {
+      repo: string; pulls: { number: number; title: string; state: string; html_url: string; user: string }[];
+    };
+    assert.equal(pulls.repo, "acme/r1");
+    assert.deepEqual(pulls.pulls, [{ number: 7, title: "Add tests", state: "open", html_url: "https://github.com/acme/r1/pull/7", user: "alice" }]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

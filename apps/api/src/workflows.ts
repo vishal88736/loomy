@@ -72,9 +72,29 @@ export async function missingAppsForNodes(nodes: WorkflowNode[], connections: Co
   return needed.filter((app) => !connected.has(app));
 }
 
-/** Attach missing connection info using cached state first so outages never block drafts or lists. */
+/** Attach missing connection info and per-app connection statuses using cached state first so outages never block drafts or lists. */
 export async function hydrateConnections(snapshot: WorkflowSnapshot, connections: ConnectionService | undefined, ownerId: string): Promise<WorkflowSnapshot> {
-  return { ...snapshot, missingConnections: await missingAppsForNodes(snapshot.version.nodes, connections, ownerId, { cached: true }) };
+  const needed = [...new Set(snapshot.version.nodes.map((n) => n.app).filter((a): a is AppId => Boolean(a)))];
+  if (!connections || needed.length === 0) {
+    const statuses: Partial<Record<AppId, "connected" | "revoked" | "disconnected">> = {};
+    for (const app of needed) statuses[app] = "disconnected";
+    return { ...snapshot, missingConnections: needed, connectionStatuses: statuses };
+  }
+  const list = await connections.listCached(ownerId);
+  const statuses: Partial<Record<AppId, "connected" | "revoked" | "disconnected">> = {};
+  const missingConnections: AppId[] = [];
+  for (const app of needed) {
+    const entries = list.filter((c) => c.app === app);
+    if (entries.some((c) => c.status === "connected")) statuses[app] = "connected";
+    else if (entries.some((c) => c.status === "revoked")) {
+      statuses[app] = "revoked";
+      missingConnections.push(app);
+    } else {
+      statuses[app] = "disconnected";
+      missingConnections.push(app);
+    }
+  }
+  return { ...snapshot, missingConnections, connectionStatuses: statuses };
 }
 
 export function listWorkflows(state: OwnerState, botId: string, includeArchived = false): WorkflowSnapshot[] | null {
@@ -393,11 +413,23 @@ async function advanceWorkflowSteps(params: {
         return target?.kind === "action" && target.capability && CAPABILITY_BY_ID.get(target.capability)?.requiresApproval;
       });
       const targetNode = targetEdge ? nodeMap.get(targetEdge.to) : undefined;
-      const summaryText = typeof inputObj.preview === "string"
-        ? inputObj.preview
-        : typeof (inputObj.preview as { text?: string } | undefined)?.text === "string"
-          ? (inputObj.preview as { text: string }).text
-          : summarizeUpstream(inputObj);
+      const gateSources = incomingEdges.get(node.id) ?? [];
+      const hasNonTriggerOrIssueData = gateSources.some((edge) => {
+        const src = nodeMap.get(edge.from);
+        if (!src) return false;
+        return src.kind !== "trigger" || Boolean(state.workflowTriggers?.[runId]?.issue);
+      });
+      const summaryText = !hasNonTriggerOrIssueData
+        ? ""
+        : typeof inputObj.preview === "string"
+          ? inputObj.preview
+          : typeof (inputObj.preview as { text?: string } | undefined)?.text === "string"
+            ? (inputObj.preview as { text: string }).text
+            : typeof inputObj.text === "string"
+              ? inputObj.text
+              : typeof (inputObj.input as { text?: string } | undefined)?.text === "string"
+                ? (inputObj.input as { text: string }).text
+                : summarizeUpstream(inputObj);
 
       if (targetNode?.app && targetNode.capability) {
         if (!connections) {
@@ -532,29 +564,62 @@ async function advanceWorkflowSteps(params: {
         }
         step.input = actionArgs;
         // Bounded exponential backoff (with Retry-After and jitter) for safe read-only steps on 429/503.
-        let result: unknown;
-        let lastErr: unknown;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          if (state.runs.find((r) => r.id === runId)?.status === "cancelled") break;
-          if (Date.now() > deadline) throw new ProviderError(408, "Workflow runtime limit exceeded.");
-          try {
-            result = await executeCapability(connections, ownerId, node.app, node.capability, actionArgs);
-            lastErr = undefined;
-            break;
-          } catch (err) {
-            lastErr = err;
-            const retryable = err instanceof ProviderError && (err.status === 429 || err.status === 503);
-            if (!retryable || attempt === 2) break;
-            const expBackoff = Math.max(100, Math.round(250 * 2 ** attempt * (0.5 + random() * 0.5)));
-            const delayMs = err.retryAfterMs !== undefined && err.retryAfterMs > 0
-              ? Math.min(err.retryAfterMs, 30_000)
-              : expBackoff;
-            if (Date.now() + delayMs > deadline) break;
-            await sleep(delayMs);
+        const runReadWithRetry = async (args: Record<string, unknown>): Promise<unknown> => {
+          let value: unknown;
+          let lastErr: unknown;
+          for (let attempt = 0; attempt < 3; attempt++) {
             if (state.runs.find((r) => r.id === runId)?.status === "cancelled") break;
+            if (Date.now() > deadline) throw new ProviderError(408, "Workflow runtime limit exceeded.");
+            try {
+              value = await executeCapability(connections, ownerId, node.app!, node.capability!, args);
+              lastErr = undefined;
+              break;
+            } catch (err) {
+              lastErr = err;
+              const retryable = err instanceof ProviderError && (err.status === 429 || err.status === 503);
+              if (!retryable || attempt === 2) break;
+              const expBackoff = Math.max(100, Math.round(250 * 2 ** attempt * (0.5 + random() * 0.5)));
+              const delayMs = err.retryAfterMs !== undefined && err.retryAfterMs > 0
+                ? Math.min(err.retryAfterMs, 30_000)
+                : expBackoff;
+              if (Date.now() + delayMs > deadline) break;
+              await sleep(delayMs);
+              if (state.runs.find((r) => r.id === runId)?.status === "cancelled") break;
+            }
           }
+          if (lastErr !== undefined) throw lastErr;
+          return value;
+        };
+
+        let result: unknown;
+        // Bounded fan-out (top 10 recent repos) when github.repos.list feeds issues/pulls without a static repo.
+        const upstreamRepos = Array.isArray(inputObj.repos)
+          ? inputObj.repos
+          : inputObj.items && typeof inputObj.items === "object" && "repos" in inputObj.items && Array.isArray((inputObj.items as { repos?: unknown[] }).repos)
+            ? (inputObj.items as { repos: unknown[] }).repos
+            : undefined;
+        if ((node.capability === "github.issues.list" || node.capability === "github.pulls.list") &&
+            !String(actionArgs.repo ?? "").trim() && upstreamRepos) {
+          const repoNames = upstreamRepos
+            .map((item) => item && typeof item === "object" && "full_name" in item ? String((item as { full_name?: unknown }).full_name ?? "").trim() : "")
+            .filter(Boolean)
+            .slice(0, 10);
+          const collected: unknown[] = [];
+          for (const repoName of repoNames) {
+            if (state.runs.find((r) => r.id === runId)?.status === "cancelled") break;
+            const part = await runReadWithRetry({ ...actionArgs, repo: repoName }) as Record<string, unknown> | undefined;
+            const key = node.capability === "github.pulls.list" ? "pulls" : "issues";
+            const items = Array.isArray(part?.[key]) ? part![key] as unknown[] : [];
+            for (const entry of items) {
+              collected.push(entry && typeof entry === "object" ? { repo: repoName, ...(entry as Record<string, unknown>) } : entry);
+            }
+          }
+          result = node.capability === "github.pulls.list"
+            ? { reposChecked: repoNames, pulls: collected }
+            : { reposChecked: repoNames, issues: collected };
+        } else {
+          result = await runReadWithRetry(actionArgs);
         }
-        if (lastErr !== undefined) throw lastErr;
         if (state.runs.find((r) => r.id === runId)?.status === "cancelled") {
           step.status = "skipped";
           wfRun.status = "cancelled";
@@ -804,11 +869,49 @@ export async function decideWorkflowGate(params: {
       await connections.respondApproval(ownerId, approvalId, "deny", wfRun.runId).catch(() => {});
     }
     markDependentsSkipped(wfRun.steps, version.edges, gate.nodeId);
-    wfRun.status = hostRun?.status === "cancelled" ? "cancelled" : "completed";
-    wfRun.finishedAt = new Date().toISOString();
     emit(state, wfRun.runId, { type: "approval", approval: { ...approval } });
     emit(state, wfRun.runId, { type: "text", text: "Workflow step denied; downstream write skipped with zero posts." });
-    if (hostRun && hostRun.status !== "cancelled") setStatus(state, hostRun, "completed");
+    if (hostRun?.status === "cancelled") {
+      wfRun.status = "cancelled";
+      wfRun.finishedAt = new Date().toISOString();
+      emit(state, wfRun.runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, wf, wfRun.version), connections, ownerId) });
+      await save();
+      return { status: "denied", workflowRun: wfRun };
+    }
+    // Keep advancing independent sibling branches (e.g., gate2/gate3 in multi-write DAGs).
+    const hasPending = wfRun.steps.some((step) => step.status === "pending");
+    if (hasPending) {
+      const nextDeadline = resolveRunDeadline(wfRun, maxRuntimeMs) + Math.max(0, Date.now() - (wfRun.approvalStartedAt ?? Date.now()));
+      wfRun.deadlineAt = new Date(nextDeadline).toISOString();
+      delete wfRun.approvalStartedAt;
+      wfRun.status = "running";
+      if (hostRun) setStatus(state, hostRun, "running");
+      await save();
+      const updated = await advanceWorkflowSteps({
+        state,
+        workflow: wf,
+        version,
+        wfRun,
+        order: check.order,
+        connections,
+        ownerId,
+        botId,
+        runId: wfRun.runId,
+        save,
+        deadline: nextDeadline,
+      });
+      if (hostRun && updated.status !== "waiting") {
+        if (updated.status === "completed") setStatus(state, hostRun, "completed");
+        else if (updated.status === "cancelled") setStatus(state, hostRun, "cancelled");
+        else if (updated.status === "failed") setStatus(state, hostRun, "failed");
+        else setStatus(state, hostRun, "interrupted");
+        await save();
+      }
+      return { status: "denied", workflowRun: updated };
+    }
+    wfRun.status = "completed";
+    wfRun.finishedAt = new Date().toISOString();
+    if (hostRun) setStatus(state, hostRun, "completed");
     emit(state, wfRun.runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, wf, wfRun.version), connections, ownerId) });
     await save();
     return { status: "denied", workflowRun: wfRun };

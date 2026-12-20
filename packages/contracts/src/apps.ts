@@ -62,6 +62,8 @@ export type CapabilityId =
   | "chat.message.create"
   | "slack.thread.read"
   | "slack.message.post"
+  | "github.repos.list"
+  | "github.pulls.list"
   | "github.issues.list"
   | "github.issue.create"
   | "notion.pages.search"
@@ -420,10 +422,12 @@ export const REAL_APPS: readonly AppDefinition[] = [
     id: "github",
     displayName: "GitHub",
     toolkitSlug: "github",
-    description: "List issues, open new ones and edit their titles.",
+    description: "List repositories, issues and pull requests, open new issues and edit their titles.",
     icon: "github",
     requiredScopes: ["repo"],
     capabilities: [
+      { id: "github.repos.list", app: "github", kind: "read", label: "List repositories", description: "List up to 10 recently updated repositories.", requiresApproval: false },
+      { id: "github.pulls.list", app: "github", kind: "read", label: "List pull requests", description: "List open pull requests in a selected repository.", requiresApproval: false },
       { id: "github.issue.update", app: "github", kind: "write", label: "Rename issue", description: "Rename issue.", requiresApproval: true, fields: ["repo", "issueNumber", "title"], targetField: "repo" },
       { id: "github.issues.list", app: "github", kind: "read", label: "List issues", description: "List issues in a selected repository.", requiresApproval: false },
       { id: "github.issue.create", app: "github", kind: "write", label: "Create issue", description: "Create an approved issue in a selected repository.", requiresApproval: true },

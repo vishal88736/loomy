@@ -4,15 +4,15 @@ import { CAPABILITY_BY_ID, isAppId, isCapabilityId, isGitHubRepository } from "@
 
 /** Configuration for the original tools. Newer operations declare inputs in the catalog. */
 const baseFields: Partial<Record<CapabilityId, readonly string[]>> = {
-  "gmail.draft.create": ["subject", "body"], "drive.search": ["query"],
+  "gmail.draft.create": ["to", "subject", "body"], "drive.search": ["query"],
   "docs.read": ["documentId"], "docs.create": ["title", "text"],
   "sheets.read": ["spreadsheetId", "range"], "sheets.append": ["spreadsheetId", "range", "values"],
   "slides.read": ["presentationId"], "slides.create": ["title"],
-  "calendar.list": ["timeMin", "timeMax"], "calendar.create": ["calendarId", "summary", "start", "end"],
+  "calendar.list": ["calendarId", "timeMin", "timeMax", "timeZone"], "calendar.create": ["calendarId", "summary", "start", "end", "timeZone"],
   "photos.get_selection": ["sessionId"], "tasks.list": ["taskListId"], "tasks.create": ["taskListId", "title", "notes"],
   "contacts.search": ["query"], "forms.read": ["formId"], "forms.summarize": ["formId"],
   "chat.message.create": ["spaceName", "text"], "slack.thread.read": ["channel", "threadTs"],
-  "slack.message.post": ["channel", "text"], "github.issues.list": ["repo"],
+  "slack.message.post": ["channel", "text"], "github.repos.list": [], "github.pulls.list": ["repo"], "github.issues.list": ["repo"],
   "github.issue.create": ["repo", "title", "body"], "notion.pages.search": ["query"], "notion.blocks.append": ["pageId", "text"],
 };
 
@@ -160,7 +160,15 @@ export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): N
   }
   if (node.kind === "summarize") {
     return {
-      inputs: { meetings: "events", events: "events", files: "files", items: "items", text: "text", input: "any" },
+      inputs: {
+        meetings: "events", events: "events", files: "files", items: "items", text: "text",
+        input: "any", input1: "any", input2: "any", input3: "any", input4: "any",
+        input5: "any", input6: "any", input7: "any", input8: "any", input9: "any",
+        input10: "any", input11: "any", input12: "any",
+        messages: "items", repos: "items", issues: "items", pulls: "items",
+        contacts: "items", tasks: "items", spaces: "items", pages: "items",
+        photos: "items", form: "any", doc: "text", sheet: "items", slides: "items",
+      },
       outputs: { text: "text", summary: "text" },
     };
   }
@@ -178,6 +186,8 @@ export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): N
     };
   }
   switch (node.capability) {
+    case "gmail.read":
+      return { inputs: { trigger: "schedule", input: "any" }, outputs: { messages: "items", items: "items", result: "any" } };
     case "calendar.list":
       return { inputs: { trigger: "schedule", input: "any" }, outputs: { events: "events", result: "any" } };
     case "drive.search":
@@ -189,10 +199,28 @@ export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): N
     case "forms.read":
     case "forms.summarize":
       return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { items: "items", text: "text", result: "any" } };
+    case "meet.read":
+      return { inputs: { trigger: "schedule", input: "any" }, outputs: { space: "any", result: "any" } };
     case "photos.pick":
       return { inputs: { trigger: "schedule", input: "any" }, outputs: { sessionId: "text", pickerUri: "text", result: "any" } };
     case "photos.get_selection":
-      return { inputs: { trigger: "schedule", sessionId: "text", input: "any" }, outputs: { items: "items", result: "any" } };
+      return { inputs: { trigger: "schedule", sessionId: "text", input: "any" }, outputs: { items: "items", photos: "items", result: "any" } };
+    case "tasks.list":
+      return { inputs: { trigger: "schedule", input: "any" }, outputs: { tasks: "items", items: "items", result: "any" } };
+    case "contacts.search":
+      return { inputs: { trigger: "schedule", query: "text", input: "any" }, outputs: { contacts: "items", items: "items", result: "any" } };
+    case "chat.spaces.list":
+      return { inputs: { trigger: "schedule", input: "any" }, outputs: { spaces: "items", items: "items", result: "any" } };
+    case "slack.thread.read":
+      return { inputs: { trigger: "schedule", input: "any" }, outputs: { messages: "items", items: "items", result: "any" } };
+    case "github.repos.list":
+      return { inputs: { trigger: "schedule", input: "any" }, outputs: { repos: "items", items: "items", result: "any" } };
+    case "github.pulls.list":
+      return { inputs: { trigger: "schedule", repos: "items", items: "items", input: "any" }, outputs: { pulls: "items", items: "items", result: "any" } };
+    case "github.issues.list":
+      return { inputs: { trigger: "schedule", repos: "items", items: "items", input: "any" }, outputs: { issues: "items", items: "items", result: "any" } };
+    case "notion.pages.search":
+      return { inputs: { trigger: "schedule", query: "text", input: "any" }, outputs: { pages: "items", items: "items", result: "any" } };
     default:
       return { inputs: { trigger: "schedule", query: "text", input: "any" }, outputs: { items: "items", result: "any" } };
   }
@@ -273,6 +301,7 @@ export type WorkflowSnapshot = {
   version: WorkflowVersion;
   latestRun?: WorkflowRun;
   missingConnections?: AppId[];
+  connectionStatuses?: Partial<Record<AppId, "connected" | "revoked" | "disconnected">>;
   missingInputs?: string[];
 };
 
@@ -343,19 +372,33 @@ export function validateWorkflowGraph(
         if (node.capability === "notion.blocks.append" && !String(node.config.pageId ?? "").trim()) {
           missingInputs.push(`Notion page ID for "${node.label}"`);
         }
-        if (node.app === "github" && !isGitHubRepository(node.config.repo)) {
+        const hasDynamicRepoInput = (node.capability === "github.issues.list" || node.capability === "github.pulls.list") &&
+          edges.some((edge) => edge.to === node.id && nodeById.get(edge.from)?.capability === "github.repos.list");
+        if (node.app === "github" && node.capability !== "github.repos.list" && !hasDynamicRepoInput && !isGitHubRepository(node.config.repo)) {
           missingInputs.push('GitHub repository for "' + node.label + '" (enter the actual owner and repository)');
         }
         if (node.capability === "sheets.append") {
           if (!String(node.config.spreadsheetId ?? "").trim()) missingInputs.push(`Sheets spreadsheet ID for "${node.label}"`);
           if (!String(node.config.range ?? "").trim()) missingInputs.push(`Sheets range for "${node.label}"`);
-          if (!Array.isArray(node.config.values) || node.config.values.length === 0) missingInputs.push(`Sheets row values for "${node.label}"`);
+          const approvalUpstream = edges.filter((edge) => edge.to === node.id).map((edge) => edge.from);
+          const hasUpstreamData = approvalUpstream.some((gateId) =>
+            edges.some((edge) => edge.to === gateId && nodeById.get(edge.from)?.kind !== "trigger"),
+          );
+          if (!hasUpstreamData && (!Array.isArray(node.config.values) || node.config.values.length === 0)) {
+            missingInputs.push(`Sheets row values for "${node.label}"`);
+          }
         }
         if (node.capability === "calendar.create" && (!String(node.config.start ?? "").trim() || !String(node.config.end ?? "").trim())) {
           missingInputs.push(`Calendar start/end times for "${node.label}"`);
         }
-        if (node.capability === "chat.message.create" && !String(node.config.spaceName ?? "").trim()) {
+        if (node.capability === "chat.message.create" && !String(node.config.spaceName ?? node.config.space ?? node.config.spaceId ?? "").trim()) {
           missingInputs.push(`Google Chat space ID for "${node.label}"`);
+        }
+        if (node.capability === "photos.get_selection") {
+          const hasPickerUpstream = edges.some((edge) => edge.to === node.id && nodeById.get(edge.from)?.capability === "photos.pick");
+          if (!hasPickerUpstream && !String(node.config.sessionId ?? "").trim()) {
+            missingInputs.push(`Photos Picker session ID for "${node.label}" (select photos with Google Photos Picker first)`);
+          }
         }
       }
     }

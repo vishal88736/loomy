@@ -1,9 +1,9 @@
 import { checkIssueTrigger, clearRecoveredPollFailure } from "./workflow-issues.js";
 import { deleteTarget, finishDeletion } from "./deletion.js";
 import { isIssueTrigger } from "@loomy/contracts/workflow";
-import { buildWorkflowDraft } from "./workflow-builder.js";
-import { requestedIssueRepository, workflowClarification, workflowRequest } from "./workflow-planner.js";
-import { CAPABILITY_BY_ID, isGitHubRepository } from "@loomy/contracts/apps";
+import { buildWorkflowFromInput, type AppConnectionStatus } from "./workflow-builder.js";
+import { workflowClarification, workflowRequest } from "./workflow-planner.js";
+import { CAPABILITY_BY_ID, REAL_APPS } from "@loomy/contracts/apps";
 import { armPush, deliverPush, deviceFor, newPushState, removeDevice, subscribe, type subscriptionInput } from "./push.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -780,7 +780,8 @@ export const owner = actor({
         }
         const planning = workflowRequest(run.prompt, priorPrompts);
         const existingDraft = () => c.state.events.find(event => event.runId === run.id && event.type === "workflow");
-        const direct = !answers.size && !run.imageIds?.length && c.state.baseByRun[run.id] === undefined &&
+        const isLiveAi = engine === "sarvam" || engine === "bedrock";
+        const direct = !isLiveAi && !answers.size && !run.imageIds?.length && c.state.baseByRun[run.id] === undefined &&
           !/^\/(?:ask|approve|schedule)\b/.test(run.prompt);
         if (direct) {
           const draftEvent = existingDraft();
@@ -803,7 +804,7 @@ export const owner = actor({
             return;
           }
           const clarify = planning && (workflowClarification(planning) ??
-            (engine === "fixture" ? "Which apps and actions should this workflow use, and what should trigger it?" : undefined));
+            "Which apps and actions should this workflow use, and what should trigger it?");
           if (clarify) {
             emit(c.state, run.id, { type: "text", text: clarify });
             setStatus(c.state, run, "completed");
@@ -815,14 +816,16 @@ export const owner = actor({
         if (schedule !== undefined) {
           emit(c.state, run.id, {type:"text",text:schedule});
           setStatus(c.state, run, "completed");
-        } else if (engine === "sarvam" || engine === "bedrock") {
+        } else if (isLiveAi) {
           const bot = c.state.bots.find(item => item.id === run.botId)!;
           const gmail = configuredGmailConnections();
           const broker = configuredConnections();
           const ownerId = c.key[0];
           const findDraft = () => c.state.approvals.find(item => item.runId === run.id && (c.state.gmailApprovalIds?.[item.id] || c.state.actionApprovals?.[item.id]));
-          const discoverApps = async (): Promise<AppId[]> => {
-            if (!broker) return [];
+          const discoverAppStatuses = async (): Promise<{ connectedApps: AppId[]; appStatuses: Partial<Record<AppId, AppConnectionStatus>> }> => {
+            const appStatuses: Partial<Record<AppId, AppConnectionStatus>> = {};
+            for (const app of REAL_APPS) appStatuses[app.id] = "disconnected";
+            if (!broker) return { connectedApps: [], appStatuses };
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
               const items = await Promise.race([
@@ -832,15 +835,27 @@ export const owner = actor({
                   timer.unref?.();
                 }),
               ]);
-              return [...new Set(items.filter(item => item.status === "connected").map(item => item.app))];
+              const connectedApps: AppId[] = [];
+              for (const app of REAL_APPS) {
+                const entries = items.filter((item) => item.app === app.id);
+                if (entries.some((item) => item.status === "connected")) {
+                  appStatuses[app.id] = "connected";
+                  connectedApps.push(app.id);
+                } else if (entries.some((item) => item.status === "revoked")) {
+                  appStatuses[app.id] = "revoked";
+                }
+              }
+              return { connectedApps, appStatuses };
             } catch {
               c.log.warn({ msg: "Connector discovery skipped for turn", runId: run.id });
-              return [];
+              return { connectedApps: [], appStatuses };
             } finally {
               if (timer) clearTimeout(timer);
             }
           };
-          const connectedApps = planning ? [] : await discoverApps();
+          const discovered = await discoverAppStatuses();
+          const connectedApps = planning ? [] : discovered.connectedApps;
+          const appStatuses = discovered.appStatuses;
           meter = usageMeter(c.state, c.vars.usageBuffer, run.id, bot.id);
           if (c.state.baseByRun[run.id] !== undefined) {
             // Restore already billed tool rounds before a resumed turn requests another call.
@@ -861,6 +876,7 @@ export const owner = actor({
           }
           const outcome = await runPiTurn({
             engine, meter, answers, ownerId, db:c.db, bot:{...bot}, run:{...run},
+            appStatuses,
             base:c.state.baseByRun[run.id],
             emitted:readEvents(c.state, bot.id, run.id, 0)!.events.filter(event => event.type === "text").map(event => event.text).join(""),
             hasPendingApproval: () => findDraft()?.status === "pending" || !!existingDraft(),
@@ -885,26 +901,43 @@ export const owner = actor({
             },
             workflows: {
               planning,
-              build: async recipe => {
+              build: async input => {
                 if (run.status !== "running" || existingDraft()) return "A draft is already saved or the turn is closed.";
+                const compiled = buildWorkflowFromInput(input);
+                if (!compiled.ok) {
+                  return JSON.stringify({ ok: false, errors: compiled.errors });
+                }
+                const triggerNode = compiled.draft.nodes.find((node) => node.kind === "trigger" && node.config.event === "github.issue.opened");
+                const watchedRepo = typeof triggerNode?.config.repo === "string" ? triggerNode.config.repo.toLowerCase() : "";
+                if (triggerNode && compiled.draft.nodes.some((node) => {
+                  if (node.capability !== "github.issue.create") return false;
+                  const targetRepo = typeof node.config.repo === "string" ? node.config.repo.toLowerCase() : "";
+                  return !targetRepo || (watchedRepo !== "" && targetRepo === watchedRepo);
+                })) {
+                  return JSON.stringify({
+                    ok: false,
+                    errors: ["GitHub issue trigger cannot create an issue in the same watched repository (infinite loop). Remove github.issue.create or target a different repository."],
+                  });
+                }
                 try {
-                  const rawRepo = requestedIssueRepository(planning ?? run.prompt);
-                  const repo = rawRepo === undefined || rawRepo === "" || isGitHubRepository(rawRepo) ? rawRepo : undefined;
-                  if (repo !== undefined && recipe.steps.some(step => step.capability === "github.issue.create")) {
-                    return "GitHub is the trigger. Remove github.issue.create and include just the requested downstream actions.";
-                  }
-                  if (repo === undefined && recipe.githubRepository !== undefined) {
-                    return "Use githubRepository only for an explicit new GitHub issue trigger. Ask for clarification if needed.";
-                  }
-                  const draft = buildWorkflowDraft(repo === undefined ? recipe : { ...recipe, githubRepository: repo });
-                  const snapshot = createWorkflow(c.state, run.botId, draft);
-                  if (!snapshot) return "Bot not found.";
+                  const snapshot = createWorkflow(c.state, run.botId, compiled.draft);
+                  if (!snapshot) return JSON.stringify({ ok: false, errors: ["Bot not found."] });
                   const hydrated = await hydrateConnections(snapshot, broker, ownerId);
                   emit(c.state, run.id, { type: "workflow", workflow: hydrated });
                   await c.saveState({ immediate: true });
-                  return JSON.stringify({ status: "draft", missingInputs: hydrated.missingInputs, missingConnections: hydrated.missingConnections });
-                } catch {
-                  return "Invalid workflow. Check the required fields, app operations and schedule. No action was run.";
+                  return JSON.stringify({
+                    ok: true,
+                    status: "draft",
+                    workflowId: hydrated.workflow.id,
+                    missingInputs: hydrated.missingInputs,
+                    missingConnections: hydrated.missingConnections,
+                    connectionStatuses: hydrated.connectionStatuses,
+                  });
+                } catch (error) {
+                  return JSON.stringify({
+                    ok: false,
+                    errors: [error instanceof Error ? error.message : "Invalid workflow. Check the required fields, app operations, and schedule."],
+                  });
                 }
               },
               list: async () => JSON.stringify((listWorkflows(c.state, run.botId) ?? []).map(item => ({ id: item.workflow.id, name: item.version.name, version: item.workflow.currentVersion, status: item.workflow.status }))),

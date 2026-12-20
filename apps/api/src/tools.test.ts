@@ -113,7 +113,7 @@ test("F09: installCapabilityTools registers typed tools for all 15 apps (reads f
     "forms_read", "forms_summarize",
     "chat_list_spaces", "chat_request_message",
     "slack_read_thread", "slack_request_post",
-    "github_list_issues", "github_request_issue",
+    "github_list_repos", "github_list_pulls", "github_list_issues", "github_request_issue",
     "notion_search_pages", "notion_request_append",
   ];
   for (const name of expectedTools) {

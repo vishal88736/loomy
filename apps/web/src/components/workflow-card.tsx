@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import Image from "next/image";
 import { AlertTriangle, CheckCircle2, Clock, Link2, List, Network, Pause, Play, Plus, Save, Trash2, ZoomIn, ZoomOut } from "lucide-react";
 import type { AppId, Run, StepStatus, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
-import { CAPABILITY_BY_ID, REAL_APPS, isCapabilityId } from "@loomy/contracts/apps";
+import { APP_BY_ID, CAPABILITY_BY_ID, REAL_APPS, isCapabilityId } from "@loomy/contracts/apps";
 import { formatSheetRowValues, validateWorkflowGraph, portsForNode, operationFields, isIssueTrigger, parseSheetRowValues } from "@loomy/contracts/workflow";
 import { type ApiClient, botPath, message, patch, post } from "@/lib/api";
 import { useWorkflowRemoval } from "@/lib/use-chat-history";
@@ -38,8 +38,61 @@ const statusLabel: Record<StepStatus, string> = {
   skipped: "skipped",
 };
 
-function nodePosition(node: WorkflowNode, index: number) {
-  return node.position ?? { x: 16 + index * 185, y: 96 };
+function computePositions(nodes: WorkflowNode[], edges: WorkflowEdge[], order: string[]): Map<string, { x: number; y: number }> {
+  const result = new Map<string, { x: number; y: number }>();
+  const allPositioned = nodes.length > 0 && nodes.every((n) => n.position && Number.isFinite(n.position.x) && Number.isFinite(n.position.y));
+  if (allPositioned) {
+    const coords = new Set(nodes.map((n) => `${n.position!.x}:${n.position!.y}`));
+    if (coords.size === nodes.length) {
+      for (const n of nodes) result.set(n.id, n.position!);
+      return result;
+    }
+  }
+  const depth = new Map<string, number>();
+  const incoming = new Map<string, string[]>();
+  for (const node of nodes) {
+    depth.set(node.id, 0);
+    incoming.set(node.id, []);
+  }
+  for (const edge of edges) incoming.get(edge.to)?.push(edge.from);
+  for (const id of order) {
+    const parents = incoming.get(id) ?? [];
+    depth.set(id, parents.reduce((max, parent) => Math.max(max, (depth.get(parent) ?? 0) + 1), 0));
+  }
+  const layers = new Map<number, string[]>();
+  for (const id of order) {
+    const col = depth.get(id) ?? 0;
+    const list = layers.get(col) ?? [];
+    list.push(id);
+    layers.set(col, list);
+  }
+  const maxLayer = Math.max(1, ...[...layers.values()].map((list) => list.length));
+  const midY = Math.max(96, ((maxLayer - 1) * 86) / 2 + 24);
+  for (const [col, ids] of layers.entries()) {
+    const startY = Math.max(24, Math.round(midY - ((ids.length - 1) * 86) / 2));
+    ids.forEach((id, row) => result.set(id, { x: 16 + col * 168, y: startY + row * 86 }));
+  }
+  return result;
+}
+
+function fieldLabel(field: string, app?: AppId): string {
+  switch (field) {
+    case "repo": return "GitHub repository";
+    case "pageId": return "Notion page ID";
+    case "blockId": return "Notion block ID";
+    case "channel": return "Slack channel";
+    case "spaceName":
+    case "space": return "Google Chat space ID";
+    case "documentId": return "Document ID";
+    case "spreadsheetId": return "Spreadsheet ID";
+    case "presentationId": return "Presentation ID";
+    case "formId": return "Form ID";
+    case "sessionId": return "Photos Picker session ID";
+    case "taskListId": return "Task list ID";
+    case "to": return "To (recipient)";
+    case "query": return app === "google-drive" ? "Drive query" : "Query";
+    default: return field.replace(/([A-Z])/g, " $1").replace(/^./, (ch) => ch.toUpperCase());
+  }
 }
 
 export function WorkflowCard({ api, botId, initial, onRunStarted }: {
@@ -82,8 +135,10 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   const activate = snap.workflow.status === "draft";
   const basePath = `${botPath(botId)}/workflows/${encodeURIComponent(snap.workflow.id)}`;
 
-  const canvasW = Math.max(760, ...nodes.map((n, i) => nodePosition(n, i).x + NODE_W + 16));
-  const canvasH = Math.max(256, ...nodes.map((n, i) => nodePosition(n, i).y + NODE_H + 24));
+  const positions = useMemo(() => computePositions(nodes, edges, orderedIds), [nodes, edges, orderedIds]);
+  const posOf = (id: string, index: number) => positions.get(id) ?? { x: 16 + index * 168, y: 96 };
+  const canvasW = Math.max(760, ...nodes.map((n, i) => posOf(n.id, i).x + NODE_W + 16));
+  const canvasH = Math.max(256, ...nodes.map((n, i) => posOf(n.id, i).y + NODE_H + 24));
 
   function updateNode(id: string, change: Partial<WorkflowNode>) {
     setNodes((prev) => prev.map((node) => node.id === id ? { ...node, ...change } : node));
@@ -204,6 +259,10 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   }
 
   const missingConns = snap.missingConnections ?? [];
+  const statusByApp = snap.connectionStatuses ?? {};
+  const revokedApps = [...new Set(nodes.map((n) => n.app).filter((a): a is AppId => Boolean(a && statusByApp[a] === "revoked")))];
+  const disconnectedApps = missingConns.filter((app) => !revokedApps.includes(app));
+  const workspaceApps = [...new Set(nodes.map((n) => n.app).filter((a): a is AppId => Boolean(a && APP_BY_ID.get(a)?.workspaceOnly)))];
   const missingInputs = validation.ok ? validation.missingInputs : [];
   if (removal.deleted) return null;
 
@@ -252,10 +311,23 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     </select>
 
     {issueTrigger && <p className="mt-2 text-xs text-muted-foreground">Only issues opened after activation are included. Each write needs your approval.</p>}
-    {(missingConns.length > 0 || missingInputs.length > 0) && (
+    {(revokedApps.length > 0 || disconnectedApps.length > 0 || workspaceApps.length > 0 || missingInputs.length > 0) && (
       <div className="mt-2 space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/10 p-2 text-xs text-amber-800 dark:text-amber-200">
-        {missingConns.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Missing app connection(s): {missingConns.join(", ")}. Connect them in Apps before running.</p>}
-        {missingInputs.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Needed before activation: {missingInputs.join("; ")}</p>}
+        {revokedApps.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Reconnect revoked app(s): {revokedApps.map((app) => APP_BY_ID.get(app)?.displayName ?? app).join(", ")}.</p>}
+        {disconnectedApps.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Missing app connection(s): {disconnectedApps.join(", ")}. Connect them in Apps before running.</p>}
+        {workspaceApps.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Workspace-only app(s): {workspaceApps.map((app) => APP_BY_ID.get(app)?.displayName ?? app).join(", ")} (requires Google Workspace).</p>}
+        {missingInputs.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <AlertTriangle className="size-3.5 shrink-0" />
+            <span>Needed before activation: {missingInputs.join("; ")}</span>
+            {nodes.filter((n) => missingInputs.some((msg) => msg.includes(`"${n.label}"`) || (isIssueTrigger(n) && /repository/i.test(msg)))).map((n) => (
+              <button key={n.id} type="button" onClick={() => setSelectedId(n.id)}
+                className="rounded-full border border-amber-500/40 bg-background/80 px-2 py-0.5 text-[11px] font-medium hover:bg-background">
+                Edit {n.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     )}
 
@@ -272,8 +344,8 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
               const fromEntry = nodeMap.get(edge.from);
               const toEntry = nodeMap.get(edge.to);
               if (!fromEntry || !toEntry) return null;
-              const p1 = nodePosition(fromEntry.node, fromEntry.index);
-              const p2 = nodePosition(toEntry.node, toEntry.index);
+              const p1 = posOf(fromEntry.node.id, fromEntry.index);
+              const p2 = posOf(toEntry.node.id, toEntry.index);
               const x1 = p1.x + NODE_W;
               const y1 = p1.y + NODE_H / 2;
               const x2 = p2.x;
@@ -283,17 +355,20 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
             })}
           </svg>
           {nodes.map((node, index) => {
-            const pos = nodePosition(node, index);
+            const pos = posOf(node.id, index);
             const active = node.id === selectedId;
             const st = stepStatus.get(node.id);
+            const appStatus = node.app ? statusByApp[node.app] : undefined;
+            const isRevoked = appStatus === "revoked";
             const missing = node.app ? missingConns.includes(node.app) : false;
+            const isWorkspace = Boolean(node.app && APP_BY_ID.get(node.app)?.workspaceOnly);
             return <button
               key={node.id}
               type="button"
               onClick={() => setSelectedId(node.id)}
               style={{ left: pos.x, top: pos.y, width: NODE_W, height: NODE_H }}
               aria-pressed={active}
-              className={`absolute flex flex-col justify-center rounded-xl border bg-card px-2.5 py-1.5 text-left shadow-xs transition ${active ? "border-primary ring-2 ring-primary/25" : "border-border hover:border-primary/50"} ${missing ? "border-amber-500" : ""}`}
+              className={`absolute flex flex-col justify-center rounded-xl border bg-card px-2.5 py-1.5 text-left shadow-xs transition ${active ? "border-primary ring-2 ring-primary/25" : "border-border hover:border-primary/50"} ${isRevoked ? "border-destructive" : missing ? "border-amber-500" : ""}`}
             >
               <span className="flex items-center gap-1.5 truncate text-xs font-medium">
                 {node.app && appSvg.has(node.app) && svgName[node.app] && (
@@ -301,8 +376,11 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
                 )}
                 <span className="truncate">{node.label}</span>
               </span>
-              <span className="mt-0.5 flex items-center gap-1 text-[10px] text-muted-foreground">
+              <span className="mt-0.5 flex items-center gap-1 truncate text-[10px] text-muted-foreground">
                 <span>{node.kind}</span>
+                {isRevoked && <span className="rounded bg-destructive/15 px-1 font-medium text-destructive">revoked</span>}
+                {!isRevoked && missing && <span className="rounded bg-amber-500/15 px-1 font-medium text-amber-700 dark:text-amber-300">connect</span>}
+                {isWorkspace && <span className="rounded bg-muted px-1 font-medium">WS</span>}
                 {st && <span className="rounded bg-muted px-1 font-medium">{statusLabel[st]}</span>}
                 {st === "completed" && <CheckCircle2 className="size-3 text-emerald-600" />}
               </span>
@@ -318,11 +396,20 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
         if (!entry) return null;
         const { node } = entry;
         const st = stepStatus.get(node.id);
+        const appStatus = node.app ? statusByApp[node.app] : undefined;
+        const isRevoked = appStatus === "revoked";
+        const isMissing = node.app ? missingConns.includes(node.app) : false;
+        const isWorkspace = Boolean(node.app && APP_BY_ID.get(node.app)?.workspaceOnly);
         return <li key={node.id}>
           <button type="button" onClick={() => setSelectedId(node.id)} aria-pressed={node.id === selectedId}
             className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs ${node.id === selectedId ? "border-primary bg-muted/60" : "border-border"}`}>
             <span className="font-medium">{idx + 1}. {node.label}</span>
-            <span className="text-muted-foreground">{st ? statusLabel[st] : node.kind}</span>
+            <span className="flex items-center gap-1.5 text-muted-foreground">
+              {isRevoked && <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive">revoked</span>}
+              {!isRevoked && isMissing && <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">connect</span>}
+              {isWorkspace && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium">Workspace</span>}
+              <span>{st ? statusLabel[st] : node.kind}</span>
+            </span>
           </button>
         </li>;
       })}
@@ -346,16 +433,14 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
             </optgroup>)}
           </select>}
           {fields.map(field => {
-            const title = field.replace(/([A-Z])/g, " $1").replace(/^./, ch => ch.toUpperCase());
-            const label = field === "repo" ? "GitHub repository" : field === "pageId" ? "Notion page ID" : field === "channel" ? "Slack channel" :
-              field === "query" && selected.app === "google-drive" ? "Drive query" : title;
+            const label = fieldLabel(field, selected.app);
             const value = selected.config[field];
             const multiline = field === "text" || field === "body" || field === "notes";
             const Field = multiline ? Textarea : Input;
             return <label key={field} className={`flex min-w-44 items-center gap-1.5 ${multiline ? "basis-full" : "flex-1"}`}>
               <span className="text-muted-foreground">{label}</span>
               <Field aria-label={label} className={multiline ? "min-h-20 max-h-52 min-w-0 text-xs" : "h-8 min-w-0 text-xs"}
-                placeholder={field === "values" ? 'e.g. "Smith, John", Urgent' : field === "accessType" ? "TRUSTED or RESTRICTED" : undefined}
+                placeholder={field === "values" ? 'e.g. "Smith, John", Urgent' : field === "accessType" ? "OPEN, TRUSTED, or RESTRICTED" : undefined}
                 value={Array.isArray(value) ? formatSheetRowValues(value) : String(value ?? "")}
                 onChange={event => {
                   const config = { ...selected.config };

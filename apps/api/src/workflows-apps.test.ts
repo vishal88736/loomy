@@ -477,6 +477,7 @@ test("all catalog operations compile into runnable drafts with one explicit appr
       "meet.read": { spaceId: "abc" }, "photos.get_selection": { sessionId: picker.sessionId },
       "tasks.list": { taskListId: "@default" }, "forms.read": { formId: "form_123" },
       "chat.spaces.list": {}, "slack.thread.read": { channel: "C01234ABC", threadTs: "12345.123456" },
+      "github.repos.list": {}, "github.pulls.list": { repo: "acme/project" },
       "github.issues.list": { repo: "acme/project" }, "notion.pages.search": { query: "Notes" },
     };
     for (const app of REAL_APPS) {

@@ -378,6 +378,20 @@ export function installCapabilityTools(registry: ReturnType<typeof createRegistr
   if (enabled.has("github")) {
     tools.push(
       defineTool({
+        name: "github_list_repos",
+        description: "List up to 10 recently updated GitHub repositories for the connected account.",
+        parameters: obj({}),
+        replay: "safe",
+        execute: () => readTool("github", "github.repos.list")({}),
+      }),
+      defineTool({
+        name: "github_list_pulls",
+        description: "List open pull requests in a repository named by the user.",
+        parameters: obj({ repo: str({ minLength: 3, maxLength: 160 }) }),
+        replay: "safe",
+        execute: ({ repo }) => readTool("github", "github.pulls.list")({ repo }),
+      }),
+      defineTool({
         name: "github_list_issues",
         description: "List existing open issues in a repository named by the user. Ask for the repository if missing.",
         parameters: obj({ repo: str({ minLength: 3, maxLength: 160 }) }),
