@@ -1744,6 +1744,39 @@ test("delete confirmations protect chat and workflow separately on desktop and m
   await expect(page.getByRole("heading", { name: "Bot not found" })).toBeVisible();
 });
 
+test("chat adds sources and changes timing on the same draft across screen sizes and reloads", async ({ page }) => {
+  await signIn(page);
+  await createBot(page, "Source edits");
+  await send(page, "Monitor Gmail and Calendar every two hours");
+  const cards = page.getByTestId("workflow-card");
+  const current = cards.last();
+  const steps = current.getByRole("list", { name: "Workflow steps" }).getByRole("listitem");
+  await expect(current).toHaveAttribute("data-workflow-version", "1");
+  await expect(current.getByRole("button", { name: /Gmail .*Read inbox action/ })).toBeVisible();
+  await expect(current.getByRole("button", { name: /Google Calendar .*List events action/ })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(steps).toHaveCount(4);
+  await send(page, "Also include Google Tasks in this digest");
+  await expect(current).toHaveAttribute("data-workflow-version", "2");
+  await expect(current).toContainText("0 */2 * * *");
+  await expect(steps).toHaveCount(5);
+  await expect(page.getByTestId("assistant-reply").last()).toContainText("Updated your workflow draft to v2 for 3 apps");
+  await send(page, "Change this to every 30 minutes");
+  await expect(current).toHaveAttribute("data-workflow-version", "3");
+  await page.reload();
+  await expect(current).toHaveAttribute("data-workflow-version", "3");
+  await expect(current).toContainText("*/30 * * * *");
+  await expect(steps).toHaveCount(5);
+  await expect(current.getByText(/Missing app connection/)).toContainText("google-tasks");
+  await expect(current.getByRole("button", { name: "Activate" })).toBeDisabled();
+  await expect(current.getByRole("button", { name: "Run", exact: true })).toBeDisabled();
+  expect(await current.evaluate(el => el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await connectApps(page, ["Gmail", "Google Calendar", "Google Tasks"]);
+  await expect(current.getByRole("button", { name: "Activate" })).toBeEnabled();
+  await expect(current.getByRole("button", { name: "Run", exact: true })).toBeEnabled();
+});
+
 test("chat builds, edits and runs an unattended digest across the entire app catalog", async ({ page }) => {
   test.setTimeout(100_000);
   await signIn(page);

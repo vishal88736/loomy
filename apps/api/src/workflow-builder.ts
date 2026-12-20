@@ -285,14 +285,15 @@ export function workflowCatalog(statuses?: AppConnectionStatuses) {
 }
 
 /** Keep all operations visible on every turn. The lookup tool includes the full field and result details. */
-export function formatCapabilityRegistry(statuses?: AppConnectionStatuses): string {
+export function formatCapabilityRegistry(statuses?: AppConnectionStatuses, compact = false): string {
   const lines = [
     "App catalog. Each operation lists inputs (* required unless supplied upstream). Writes need approval. Disconnected apps are available for drafts.",
   ];
   for (const app of workflowCatalog(statuses)) {
     const ops = app.operations.map(op => {
       const fields = op.fields.map(field => field + (op.required.includes(field) ? "*" : "")).join(",");
-      return op.id + "(" + fields + ") [" + op.kind + (op.interactive ? ", interactive" : "") + "] " + op.description;
+      const signature = op.id + "(" + fields + ") [" + op.kind + (op.interactive ? ", interactive" : "") + "]";
+      return compact ? signature : signature + " " + op.description;
     });
     lines.push("- " + app.name + " (" + app.id + ") [" + app.status + (app.workspaceOnly ? ", workspace-only" : "") + "] " + ops.join(" | "));
   }

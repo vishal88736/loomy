@@ -320,6 +320,8 @@ export function WorkflowCard({ api, botId, initial, fixture, onRunStarted }: {
   const revokedApps = missingConns.filter(app => statusByApp[app] === "revoked");
   const workspaceApps = missingConns.filter(app => APP_BY_ID.get(app)?.workspaceOnly);
   const missingInputs = validation.ok ? validation.missingFields : [];
+  const needsSetup = dirty || !validation.ok || !!missingInputs.length || !!missingConns.length;
+  const cannotActivate = activate && (needsSetup || snap.workflow.currentVersion !== snap.version.version);
   const setupFields = setup.flatMap(({ nodeId, fields }) => {
     const node = nodeMap.get(nodeId)?.node;
     const original = snap.version.nodes.find(n => n.id === nodeId);
@@ -362,10 +364,10 @@ export function WorkflowCard({ api, botId, initial, fixture, onRunStarted }: {
           <Button type="button" size="xs" variant="ghost" aria-label="Zoom in workflow" onClick={() => setZoom((z) => Math.min(1.4, Number((z + 0.1).toFixed(1))))}><ZoomIn className="size-3.5" /></Button>
         </span>}
         <Button type="button" size="xs" variant="outline" disabled={busy || !dirty} onClick={() => void save()}><Save className="size-3.5" /> Save</Button>
-        {snap.version.cron && <Button type="button" size="xs" variant="outline" disabled={busy || (activate && (dirty || !validation.ok || !!missingInputs.length || snap.workflow.currentVersion !== snap.version.version))} onClick={() => void togglePause()}>
+        {snap.version.cron && <Button type="button" size="xs" variant="outline" disabled={busy || cannotActivate} onClick={() => void togglePause()}>
           {activate ? <><Play className="size-3.5" /> Activate</> : snap.workflow.status === "paused" ? <><Play className="size-3.5" /> Resume</> : <><Pause className="size-3.5" /> Pause</>}
         </Button>}
-        <Button type="button" size="xs" disabled={busy || dirty || !validation.ok || !!missingInputs.length || (issueTrigger && snap.workflow.status !== "active")} onClick={() => void runNow()}><Play className="size-3.5" /> {issueTrigger ? "Check now" : "Run"}</Button>
+        <Button type="button" size="xs" disabled={busy || needsSetup || (issueTrigger && snap.workflow.status !== "active")} onClick={() => void runNow()}><Play className="size-3.5" /> {issueTrigger ? "Check now" : "Run"}</Button>
         <Button type="button" aria-label="Delete workflow" title="Delete workflow" size="icon-sm" variant="ghost"
           className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive" disabled={busy}
           onClick={() => setConfirmDelete(true)}><Trash2 /></Button>

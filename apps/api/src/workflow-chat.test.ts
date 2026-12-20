@@ -3,7 +3,7 @@ import { expect, test } from "vitest";
 import { REAL_APPS } from "@loomy/contracts/apps";
 import { operationFields } from "@loomy/contracts/workflow";
 import { formatCapabilityRegistry, workflowCatalog } from "./workflow-builder.js";
-import { compileChatWorkflow } from "./workflow-chat.js";
+import { compileChatWorkflow, extendChatWorkflow, isScopeMonitor, isWorkflowAddition, workflowReceipt } from "./workflow-chat.js";
 import { planWorkflowFromChat, requestedWorkflowSchedule, workflowRequest } from "./workflow-planner.js";
 
 test("standing agent requests and handoffs enter planning without hijacking ordinary chat", () => {
@@ -70,6 +70,18 @@ test("a broad monitoring request covers the catalog without inventing mutations,
   }
 });
 
+test("only catalog digests with known timing can use the narrower read tool", () => {
+  expect(isScopeMonitor("Check every connected app every hour even if chat is closed.")).toBe(true);
+  expect(isScopeMonitor('Every morning, check all apps and search Drive for "send to Slack".')).toBe(true);
+  for (const text of [
+    "Check all apps weekly and post the summary to Slack",
+    "Every hour, check all apps and filter out old items",
+    "Every morning, check all apps if there are overdue tasks",
+    "Check all apps on the first business day of each quarter",
+    "When a new GitHub issue opens, check all apps",
+  ]) expect(isScopeMonitor(text), text).toBe(false);
+});
+
 test("scope, exclusions and explicit schedules come from this request and owner", () => {
   const statuses = { gmail: "connected", github: "connected", slack: "revoked", "google-tasks": "disconnected" } as const;
   for (const [prompt, apps, cron] of [
@@ -103,6 +115,22 @@ test("the model cannot pass off an empty graph, a fake field, or an invented wri
   expect(compileChatWorkflow("Make a workflow to inspect Gmail", {
     nodes: [{ id: "start", kind: "trigger" }],
   }, statuses).ok).toBe(false);
+});
+
+test("catalog monitoring asks for one read per app unless the user requests the extra operations", () => {
+  const statuses = { github: "connected", "google-forms": "connected" } as const;
+  const nodes = ["github.repos.list", "github.pulls.list", "github.issues.list"].map((capability, i) => ({
+    kind: "action" as const, capability, id: "source" + i,
+  }));
+  const monitor = "Check every connected app hourly";
+  expect(compileChatWorkflow(monitor, { nodes }, statuses).ok).toBe(false);
+  const detailed = monitor + " including GitHub issues and pull requests across my repos";
+  const result = compileChatWorkflow(detailed, { nodes }, statuses);
+  expect(result.ok && result.draft.nodes.filter(n => n.app === "github")).toHaveLength(3);
+  const extra = ["forms.read", "forms.summarize"].map((capability, i) => ({
+    kind: "action" as const, capability, id: "form" + i,
+  }));
+  expect(compileChatWorkflow(detailed, { nodes: [...nodes, ...extra] }, statuses).ok).toBe(false);
 });
 
 test("a smaller scope, quoted payload, or informational request cannot silently expand permissions", () => {
@@ -261,6 +289,18 @@ test("a search term stays with its source and cannot set the schedule or redirec
   expect(unrelated.draft.nodes.find(n => n.app === "notion")?.config.query).toBe("Release notes");
 });
 
+test("quoted search data and negative clauses do not grant extra destinations or name a channel", () => {
+  const prompt = 'Monitor Notion for "channel C012345" and post the digest to Slack';
+  const draft = compileChatWorkflow(prompt, undefined, {});
+  expect(draft.ok && draft.draft.nodes.at(-1)?.config.channel).toBeUndefined();
+  const reads = [{ id: "source", kind: "action" as const, capability: "notion.pages.search" }];
+  const post = { id: "post", kind: "action" as const, capability: "slack.message.post" };
+  expect(compileChatWorkflow(prompt, { nodes: [...reads, { ...post, config: { channel: "C012345" } }] }, {}).ok).toBe(false);
+  expect(compileChatWorkflow(prompt, { nodes: [...reads, post, { id: "extra", kind: "action", capability: "docs.create" }] }, {}).ok).toBe(false);
+  const monitor = compileChatWorkflow("Monitor Gmail but do not post the summary in Slack", undefined, {});
+  expect(monitor.ok && monitor.draft.nodes.flatMap(node => node.app ?? [])).toEqual(["gmail"]);
+});
+
 test("cadence edits preserve the workflow and do not invent a channel from an uppercase word", () => {
   const result = compileChatWorkflow("Monitor Slack DAILY at 11:30 UTC", undefined, {});
   if (!result.ok) throw new Error(result.errors.join(" "));
@@ -272,4 +312,105 @@ test("cadence edits preserve the workflow and do not invent a channel from an up
   const edit = planWorkflowFromChat("Change it to every Saturday", saved);
   expect(edit).toMatchObject({ kind: "update", workflowId: "wf", draft: { cron: "30 11 * * 6" } });
   expect(edit?.draft.edges).toEqual(saved.version.edges);
+});
+
+test("follow-up source requests are distinct from unrelated questions, one-off actions and new drafts", () => {
+  for (const text of [
+    "Also include Google Tasks in this digest.", "Can you add GitHub pulls to it?",
+    "Add Calendar too", "Add Google Tasks", "Please pull in my upcoming meetings for the same report",
+    "Could you also include Slack?", "Include the latest form responses in that summary.",
+  ]) expect(isWorkflowAddition(text), text).toBe(true);
+  for (const text of [
+    "Add a Google Task", "Add a meeting to Calendar too", "What does the summary include?",
+    "Don't add Gmail to the summary", "Include Gmail in a new workflow", "Make a new digest",
+    'Post "add Gmail to this digest" to Slack', "Read the latest email", "Change this to hourly",
+  ]) expect(isWorkflowAddition(text), text).toBe(false);
+});
+
+test("each app can join every other app in a digest without a write or a schedule change", () => {
+  for (const first of REAL_APPS) {
+    const plan = compileChatWorkflow("Summarize " + first.displayName + " every two hours", undefined, {});
+    if (!plan.ok) throw new Error(first.id + ": " + plan.errors.join(", "));
+    for (const second of REAL_APPS) {
+      if (second.id === first.id) continue;
+      const pair = first.id + " + " + second.id;
+      const result = extendChatWorkflow(plan.draft, "Also include " + second.displayName + " in that summary.", undefined, {});
+      if (!result.ok) throw new Error(pair + ": " + result.errors.join(", "));
+      const { nodes, edges, cron } = result.draft;
+      const summary = nodes.find(n => n.kind === "summarize");
+      expect(nodes.flatMap(n => n.app ?? []).sort(), pair).toEqual([first.id, second.id].sort());
+      expect(edges.filter(e => e.to === summary?.id), pair).toHaveLength(2);
+      expect(nodes.some(n => n.kind === "approval"), pair).toBe(false);
+      expect(cron, pair).toBe(plan.draft.cron);
+    }
+  }
+});
+
+test("the model can select a new read without replacing manual timing, user inputs or approval links", () => {
+  const base = compileChatWorkflow('Build a manual workflow to search Drive for "briefs" and post the digest to Slack channel C012345', undefined, {});
+  if (!base.ok) throw new Error(base.errors.join(" "));
+  const before = structuredClone(base.draft);
+  const result = extendChatWorkflow(base.draft, "Include upcoming meetings in that summary", {
+    nodes: [{ id: "trigger", kind: "action", capability: "calendar.list" }],
+  }, {});
+  if (!result.ok) throw new Error(result.errors.join(" "));
+  expect(base.draft).toEqual(before);
+  expect(result.draft.name).toBe(before.name);
+  expect(result.draft.cron).toBeUndefined();
+  expect(result.draft.edges.slice(0, before.edges.length)).toEqual(before.edges);
+  for (const { position: _, ...node } of before.nodes) expect(result.draft.nodes.find(n => n.id === node.id)).toMatchObject(node);
+  const source = result.draft.nodes.find(n => n.capability === "calendar.list")!;
+  const summary = result.draft.nodes.find(n => n.kind === "summarize")!;
+  expect(result.draft.edges).toContainEqual(expect.objectContaining({ from: source.id, to: summary.id }));
+  expect(result.draft.nodes.filter(n => n.kind === "approval")).toHaveLength(1);
+  expect(result.missingInputs).toEqual([]);
+});
+
+test("chat asks for one missing setting at a time and accepts answers without interpreting quoted instructions", () => {
+  const result = compileChatWorkflow("Monitor Drive and Notion every two hours", undefined, {});
+  if (!result.ok) throw new Error(result.errors.join(" "));
+  const first = {
+    workflow: { id: "wf", botId: "bot", status: "draft" as const, currentVersion: 1, createdAt: "", updatedAt: "" },
+    version: { ...result.draft, version: 1, createdAt: "" }, missingInputs: result.missingInputs,
+  };
+  expect(workflowReceipt(first)).toContain("Set the Google Drive query");
+  const next = planWorkflowFromChat('Set the Google Drive query to "send to Slack every minute"', first);
+  expect(next).toMatchObject({ kind: "update", workflowId: "wf", expectedVersion: 1, draft: { cron: "0 */2 * * *" } });
+  expect(next!.reply).toContain("Set the Notion query");
+  const second = {
+    workflow: { ...first.workflow, currentVersion: 2 },
+    version: { ...next!.draft, version: 2, createdAt: "" },
+  };
+  const finished = planWorkflowFromChat("Set the Notion query to weekly reports", second);
+  expect(finished?.reply).toContain("Review the card");
+  expect(finished?.draft.nodes.flatMap(n => n.app ? [[n.app, n.config.query]] : [])).toEqual([
+    ["google-drive", "send to Slack every minute"], ["notion", "weekly reports"],
+  ]);
+  expect(finished?.draft.edges).toEqual(first.version.edges);
+  expect(planWorkflowFromChat('Set the Notion query to "{{trigger.cron}}"', second)).toBeUndefined();
+});
+
+test("a source edit rejects writes, unexpected sources, duplicate reads, temporary pickers and invented inputs", () => {
+  const base = compileChatWorkflow("Monitor Gmail every hour", undefined, {});
+  if (!base.ok) throw new Error(base.errors.join(" "));
+  for (const [app, capability, config] of [
+    ["Calendar", "calendar.create"], ["Calendar", "tasks.list"], ["Gmail", "gmail.read"],
+    ["Photos", "photos.pick"], ["Photos", "photos.get_selection"], ["Docs", "docs.read", { documentId: "imagined" }],
+    ["Drive", "drive.search", { query: "secret" }],
+  ] as const) {
+    const result = extendChatWorkflow(base.draft, "Include " + app + " in this digest", {
+      nodes: [{ id: "extra", kind: "action", capability, config }],
+    }, {});
+    expect(result.ok, capability).toBe(false);
+  }
+  for (const text of [
+    "Include Tasks in this digest and send it to Slack", "Add Tasks to this workflow and run it now",
+    "Add Tasks to this workflow every five minutes", "Also include Tasks in this digest instead of Gmail",
+  ]) expect(extendChatWorkflow(base.draft, text, undefined, {}).ok, text).toBe(false);
+  const proposed = extendChatWorkflow(base.draft, "Include Calendar in this digest", {
+    cron: "* * * * *", nodes: [{ id: "extra", kind: "action", capability: "calendar.list" }],
+  }, {});
+  expect(proposed.ok).toBe(false);
+  const recovered = extendChatWorkflow(base.draft, "Add Tasks too", undefined, {});
+  expect(recovered.ok && recovered.draft.nodes.map(n => n.capability).filter(Boolean)).toEqual(["gmail.read", "tasks.list"]);
 });

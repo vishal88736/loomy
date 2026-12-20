@@ -1,16 +1,16 @@
 /** Compile a model proposal against the user's app scope, or recover an unambiguous catalog request. */
-import type { AppConnectionStatuses, AppId, CapabilityId, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
+import type { AppConnectionStatuses, AppId, CapabilityId, WorkflowDraftBody, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
 import { APP_BY_ID, CAPABILITY_BY_ID, REAL_APPS, type AppDefinition } from "@loomy/contracts/apps";
 import { describeSchedule } from "@loomy/contracts/schedule";
 import { isIssueTrigger, operationOutputs, outputReference, requiredOperationFields, validateWorkflowGraph } from "@loomy/contracts/workflow";
 import {
-  buildWorkflowFromInput, normalizeCapabilitySlug,
+  buildWorkflowFromInput, compileWorkflowGraph, layoutWorkflowNodes, normalizeCapabilitySlug,
   type CompiledWorkflowResult, type WorkflowBuildInput, type WorkflowGraphNodeInput,
 } from "./workflow-builder.js";
 import {
   applyNamedInputs, excludesPlanning, extractDriveQuery, extractNotionPage, extractSlackChannel, mentionedApps, repositoryIn,
   requestedAppScope, requestedIssueRepository, requestedWorkflowSchedule, unsupportedWorkflowEvent,
-  workflowClarification, workflowIntent,
+  workflowClarification, workflowIntent, workflowSetupQuestion,
 } from "./workflow-planner.js";
 
 const invalid = (message: string): CompiledWorkflowResult => ({ ok: false, errors: [message] });
@@ -39,7 +39,7 @@ function requestedChanges(intent: string) {
       if (app) targets.add(app.id);
     }
   }
-  return { write, targets };
+  return { actions, write, targets };
 }
 
 /** Find the scope on the server even if the model returns only a subset, or a short scope-only proposal. */
@@ -47,9 +47,91 @@ export function workflowScope(text: string, statuses: AppConnectionStatuses) {
   return requestedAppScope(text, REAL_APPS.filter(app => statuses[app.id] === "connected").map(app => app.id));
 }
 
+/** Narrow simple catalog digests to reads. Keep the graph builder for triggers, transformations and destinations. */
+export function isScopeMonitor(text: string) {
+  const intent = workflowIntent(text);
+  return !!requestedWorkflowSchedule(text) && !requestedChanges(intent).write && requestedIssueRepository(intent) === undefined &&
+    !/\b(?:(?<!even )if|unless|filter|branch|condition|transform|format|template|depend(?:s|ency|encies)?)\b/i.test(intent);
+}
+
+const sourceLead = /^((?:(?:can|could|would) you )?(?:please )?(?:also )?)(?:include|add|incorporate|bring in|pull in)\s+/i;
+
+/** Route an explicit follow-up to the preceding card. Ordinary app commands keep their own tools. */
+export function isWorkflowAddition(text: string) {
+  const intent = workflowIntent(text);
+  if (excludesPlanning(intent)) return false;
+  const lead = sourceLead.exec(intent);
+  if (!lead || /\b(?:new|another|separate) (?:workflow|digest|automation|agent)\b/i.test(intent)) return false;
+  const reference = /\b(?:(?:this|that|the|my|same|our) (?:workflow|summary|digest|report|brief|draft|automation)|(?:to|in|into) (?:it|that|this))\b/i;
+  if (reference.test(intent)) return true;
+  // "Add a task" is a one-off action. A short "add <app>" must name just the source.
+  const source = intent.slice(lead[0].length).replace(/\s+(?:too|as well)\b[.!?]*$/i, "").replace(/[.!?]+$/, "");
+  return mentionedApps(source).some(app =>
+    [app.id, app.displayName, app.displayName.replace(/^Google /, "")].some(name => name.toLowerCase() === source.toLowerCase()));
+}
+
+/** Merge only new, unattended reads into one saved digest. Keep all original inputs, approvals and links. */
+export function extendChatWorkflow(
+  current: WorkflowDraftBody, text: string, input: WorkflowBuildInput | undefined, statuses: AppConnectionStatuses,
+): CompiledWorkflowResult {
+  if (!isWorkflowAddition(text) || current.nodes.filter(n => n.kind === "summarize").length !== 1 || current.nodes.some(isIssueTrigger)) {
+    return invalid("Choose a draft with one summary to add a source.");
+  }
+  const request = text.trim().replace(sourceLead, "Include ");
+  const intent = workflowIntent(request);
+  if (requestedWorkflowSchedule(request) !== undefined || requestedChanges(intent).write ||
+      /\b(?:remove|replace|exclude|except|instead|without|do not|don['’]t|never|activate|start|run)\b/i.test(intent)) {
+    return invalid("Add the sources for this summary first. Request changes to timing or destinations separately.");
+  }
+  if (input && (input.githubRepository !== undefined || input.cron || input.timezone ||
+      ("nodes" in input && (input.edges?.length || input.nodes.some(n => n.kind !== "action" && n.kind !== "summarize"))))) {
+    return invalid("Supply just the new read operations. The draft already has its own trigger and links.");
+  }
+  const proposal = compileChatWorkflow("Summarize " + request, input, statuses);
+  if (!proposal.ok) return proposal;
+  const additions: WorkflowNode[] = [];
+  const ids = new Set(current.nodes.map(n => n.id));
+  const capabilities = new Set(current.nodes.map(n => n.capability));
+  const named = mentionedApps(intent);
+  const scope = workflowScope(request, statuses);
+  for (const node of proposal.draft.nodes) {
+    if (node.kind !== "action") continue;
+    const cap = node.capability && CAPABILITY_BY_ID.get(node.capability);
+    if (!cap || cap.kind !== "read" || cap.requiresApproval || cap.interactive || cap.id === "photos.get_selection") {
+      return invalid("Only unattended reads can be added to this summary.");
+    }
+    if (!scope && named.length && !named.some(app => app.id === cap.app)) return invalid("Use only the newly requested apps.");
+    if (Object.values(node.config).some(value => typeof value !== "string" || value.includes("{{") || !text.includes(value))) {
+      return invalid("Leave unknown settings blank. Use only inputs from the current message.");
+    }
+    if (capabilities.has(cap.id)) continue;
+    capabilities.add(cap.id);
+    let id = "source" + (additions.length + 1);
+    while (ids.has(id)) id += "_";
+    ids.add(id);
+    additions.push({ ...node, id, label: cap.label });
+  }
+  if (!additions.length) return invalid("Which new source should I add? The existing draft is unchanged.");
+  if (!scope && !named.length && additions.length > 1) return invalid("Name the apps to include in this summary.");
+  // Reuse the compiler's port matching and GitHub fan-out. Take only links for the new sources
+  // so auto-wiring can never rewrite the owner's existing graph or turn manual runs into schedules.
+  const { name, cron, timezone, nodes, edges } = current;
+  const combined = compileWorkflowGraph({ name, cron, timezone, nodes: [...nodes, ...additions], edges });
+  if (!combined.ok) return combined;
+  const added = new Set(additions.map(n => n.id));
+  const draft = {
+    name, cron, timezone, nodes: [...nodes, ...additions],
+    edges: [...edges, ...combined.draft.edges.filter(e => added.has(e.from) || added.has(e.to))],
+  };
+  const check = validateWorkflowGraph(draft);
+  if (!check.ok) return check;
+  draft.nodes = layoutWorkflowNodes(draft.nodes, draft.edges, check.order);
+  return { ...check, draft };
+}
+
 /** Preserve explicit inputs for the small, unambiguous subset of instructions that needs no model. */
 function fallbackNodes(text: string, scope: AppDefinition[] | undefined, changes: ReturnType<typeof requestedChanges>): WorkflowGraphNodeInput[] {
-  const apps = scope ?? mentionedApps(text);
+  const apps = scope ?? mentionedApps(changes.actions);
   const intent = workflowIntent(text);
   const explicit = intent.toLowerCase().split(/[^a-z0-9_.]+/).map(token => CAPABILITY_BY_ID.get(token.replace(/\.$/, "") as CapabilityId));
   const steps: WorkflowGraphNodeInput[] = [];
@@ -86,8 +168,8 @@ function fallbackNodes(text: string, scope: AppDefinition[] | undefined, changes
     const app = APP_BY_ID.get(target)!;
     const creates = app.capabilities.filter(cap => cap.kind === "write" && !cap.id.endsWith(".update"));
     if (creates.length !== 1) return [];
-    const channel = target === "slack" && extractSlackChannel(text);
-    const pageId = target === "notion" && extractNotionPage(text);
+    const channel = target === "slack" && extractSlackChannel(intent);
+    const pageId = target === "notion" && extractNotionPage(intent);
     add(creates[0].id, channel ? { channel } : pageId ? { pageId } : {});
   }
   return steps;
@@ -151,7 +233,7 @@ export function compileChatWorkflow(
     ...schedule,
   };
   const changes = requestedChanges(intent);
-  const named = mentionedApps(intent);
+  const named = mentionedApps(changes.actions);
   const monitor = !changes.write && issueRepo === undefined && Boolean(scope || (named.length &&
     (schedule || /\b(?:watch|monitor|check|track|digest|summary|summari[sz]e)\b/i.test(intent))));
   let proposal: WorkflowBuildInput;
@@ -176,6 +258,11 @@ export function compileChatWorkflow(
           return invalid("Use non-interactive reads only for monitoring. Remove " + cap.id + ".");
         }
         if (input && scope && monitor) {
+          if (covered.has(cap.app) && !named.some(app => app.id === cap.app) &&
+              !(cap.app === "github" && /\b(?:pull requests?|prs?|issues?)\b/i.test(intent)) &&
+              !/\b(?:all|every|multiple) (?:reads?|operations?)\b/i.test(intent)) {
+            return invalid("Select one read for " + APP_BY_ID.get(cap.app)!.displayName + ". Omit any extra operations.");
+          }
           const args = [...Object.values(node.config ?? {}), ...(node.inputs ?? []).map(pair => pair.value)];
           if (args.some(arg => typeof arg === "string" && arg.trim() && !text.includes(arg.trim()) && !arg.includes("{{"))) {
             return invalid("Remove guessed inputs from " + cap.id + ". Leave unknown settings blank for the owner.");
@@ -221,6 +308,10 @@ export function compileChatWorkflow(
       return invalid("Include the requested write to " + APP_BY_ID.get(app)!.displayName + " with its destination.");
     }
   }
+  if (changes.targets.size && compiled.draft.nodes.some(n => n.app && n.capability &&
+      CAPABILITY_BY_ID.get(n.capability)?.kind === "write" && !changes.targets.has(n.app) && !named.some(app => app.id === n.app))) {
+    return invalid("Keep writes limited to the requested destinations.");
+  }
   if (scope && changes.write && !compiled.draft.nodes.some(n => n.kind === "approval")) {
     return invalid("Specify which action and destination to use for the requested write.");
   }
@@ -235,7 +326,7 @@ export function compileChatWorkflow(
     if (node.kind !== "action") continue;
     for (const [field, value] of Object.entries(node.config)) {
       if (!/(?:Id|^channel|^repo|^threadTs|^spaceName|^to)$/.test(field) || typeof value !== "string" || !value) continue;
-      if (value.includes("{{") || text.includes(value) || value === "primary" || value === "@default") continue;
+      if (value.includes("{{") || intent.includes(value) || value === "primary" || value === "@default") continue;
       return invalid("Use only user-supplied identifiers or output references. Omit " + field + " on " + node.capability + ".");
     }
   }
@@ -252,7 +343,8 @@ export function compileChatWorkflow(
 export function workflowReceipt(snapshot: WorkflowSnapshot): string {
   const { workflow, version, missingConnections = [], missingInputs = [] } = snapshot;
   const apps = new Set(version.nodes.flatMap(n => n.app ? [n.app] : []));
-  const notes = [workflow.status === "active" ? "Updated the active workflow." : "Saved a workflow draft for " + apps.size + (apps.size === 1 ? " app." : " apps.")];
+  const action = version.version > 1 ? "Updated your workflow draft to v" + version.version : "Saved a workflow draft";
+  const notes = [workflow.status === "active" ? "Updated the active workflow." : action + " for " + apps.size + (apps.size === 1 ? " app." : " apps.")];
   if (version.cron && workflow.status === "draft") {
     notes.push("After activation it runs in the background, even with chat closed. " + describeSchedule(version.cron) + " (" + version.timezone + ").");
   }
@@ -260,6 +352,6 @@ export function workflowReceipt(snapshot: WorkflowSnapshot): string {
   if (version.nodes.some(n => n.capability === "gmail.draft.create")) notes.push("Gmail creates unsent drafts only.");
   if (version.nodes.some(n => n.capability === "photos.albums.list")) notes.push("Photos checks only albums created by Loomy.");
   if (missingConnections.length) notes.push("Connect " + missingConnections.length + (missingConnections.length === 1 ? " app" : " apps") + " in Apps.");
-  if (missingInputs.length) notes.push("Fill in the highlighted inputs on the card before running.");
+  if (missingInputs.length) notes.push(workflowSetupQuestion(version));
   return notes.join(" ");
 }

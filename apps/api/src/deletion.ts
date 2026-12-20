@@ -77,6 +77,7 @@ export async function deleteTarget(c: DeletionContext, target: Target) {
     }
     for (const id of runIds) {
       delete state.baseByRun[id];
+      delete state.workflowEdits?.[id];
       delete state.workflowTriggers?.[id];
     }
     state.approvals = state.approvals.filter(a => !runIds.has(a.runId));

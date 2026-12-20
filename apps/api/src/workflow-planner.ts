@@ -1,7 +1,7 @@
 /** Deterministic natural-language workflow planner and timezone day-window calculation. */
 import type { AppId, WorkflowDraftBody, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
 import { buildWorkflowDraft } from "./workflow-builder.js";
-import { isGitHubRepository, REAL_APPS } from "@loomy/contracts/apps";
+import { APP_BY_ID, isGitHubRepository, REAL_APPS } from "@loomy/contracts/apps";
 import { isIssueTrigger, operationFields, validateWorkflowGraph } from "@loomy/contracts/workflow";
 import { describeSchedule, describeTimeZone } from "@loomy/contracts/schedule";
 import { validateTimezone } from "./state.js";
@@ -69,7 +69,7 @@ export function applyNamedInputs(text: string, nodes: WorkflowNode[]) {
         }
         continue;
       }
-      if (!/(?:Id|^channel|^range|^threadTs|^spaceName)$/.test(field)) continue;
+      if (!/(?:Id|^channel|^range|^threadTs|^spaceName|^repo)$/.test(field)) continue;
       const list = byField.get(field) ?? [];
       list.push(node);
       byField.set(field, list);
@@ -78,10 +78,11 @@ export function applyNamedInputs(text: string, nodes: WorkflowNode[]) {
   for (const [field, targets] of byField) {
     if (targets.length !== 1) continue;
     const target = targets[0];
-    const label = field.replace(/[A-Z]/g, letter => "\\s*" + letter);
+    const label = field === "threadTs" ? "thread\\s*(?:timestamp|ts)" : field.replace(/[A-Z]/g, letter => "\\s*" + letter);
     const matches = [...intent.matchAll(new RegExp("\\b" + label + "(?:\\s*[:=]\\s*|\\s+(?:(?:is|to)\\s+)?)((?:spaces/)?[\\w.-]+)\\b(?![/@])", "gi"))];
     if (matches.length > 1) continue;
     let value: string | undefined = matches[0]?.[1];
+    if (field === "repo") value = /^(?:please )?(?:use|set|change) (?:the )?(?:github )?repo(?:sitory)?\b/i.test(intent) ? repositoryIn(intent) : undefined;
     if (field === "channel") value = extractSlackChannel(intent);
     if (field === "pageId") value ??= extractNotionPage(intent);
     if (field === "spreadsheetId") {
@@ -93,6 +94,29 @@ export function applyNamedInputs(text: string, nodes: WorkflowNode[]) {
   }
   if (!changes.size) return nodes;
   return nodes.map(node => changes.has(node.id) ? { ...node, config: { ...node.config, ...changes.get(node.id) } } : node);
+}
+
+/** Ask about one unambiguous field, using only catalog names and never model-provided text. */
+export function workflowSetupQuestion(draft: WorkflowDraftBody) {
+  const check = validateWorkflowGraph(draft);
+  if (!check.ok || !check.missingFields.length) return "";
+  const { nodeId, fields } = check.missingFields[0];
+  const node = draft.nodes.find(n => n.id === nodeId);
+  const field = fields[0];
+  if (node?.app && node.capability && fields.length === 1 && node.kind === "action") {
+    const app = APP_BY_ID.get(node.app)!.displayName;
+    const targets = draft.nodes.filter(n => n.kind === "action" && n.capability &&
+      (field === "query" ? n.capability === node.capability : operationFields(n.capability).includes(field)));
+    if (targets.length === 1) {
+      if (field === "query") return "What should I search for in " + app + '? Reply with “Set the ' + app + ' query to …” or edit the card.';
+      if (field === "repo") return "Which GitHub repository should I use? Reply with “Use repository owner/name” or edit the card.";
+      if (/(?:Id|^channel|^range|^threadTs|^spaceName)$/.test(field)) {
+        const label = field === "threadTs" ? "thread timestamp" : field.replace(/Id$/, " ID").replace(/([a-z])([A-Z])/g, "$1 $2");
+        return "Which " + label + " should I use for " + app + "? Reply with “Set " + label + " to …” or edit the card.";
+      }
+    }
+  }
+  return "Fill in the highlighted inputs on the card before running.";
 }
 
 // A single quote inside a word is an apostrophe, not a payload boundary.
@@ -201,9 +225,11 @@ export function mentionedApps(text: string) {
 /** Keep search terms local to their named source, outside scheduling and destination parsing. */
 function workflowSearches(text: string) {
   const queries = new Map<AppId, string | undefined>();
+  const queryEdit = /^(?:please\s+)?(?:set|use|change)\s+(?:the\s+)?((?:google[ -])?\w+)\s+query(?:\s*[:=]\s*|\s+(?:(?:is|to)\s+)?)/i;
+  const request = text.replace(queryEdit, "Search $1 for ");
   // Mask quoted text at its original offset so a message body cannot introduce a second search.
   const quoted = new Map<number, string>();
-  const masked = text.replace(quotedPayload, (whole, double, single, offset) => {
+  const masked = request.replace(quotedPayload, (whole, double, single, offset) => {
     const start = whole.search(/["']/);
     quoted.set(offset + start, (double ?? single).replace(/\\(["'\\])/g, "$1").trim());
     return whole.slice(0, start) + '"'.padEnd(whole.length - start);
@@ -219,7 +245,7 @@ function workflowSearches(text: string) {
     queries.set(app.id, queries.has(app.id) ? undefined : query);
     return prefix;
   }).replace(/" */g, " ").trim();
-  return { intent, queries };
+  return { intent: request === text ? intent : intent.replace(/^Search /i, "Set "), queries };
 }
 
 /** Ignore instructions and app names inside a search string or message body. */
@@ -409,7 +435,7 @@ export function planWorkflowFromChat(
   | undefined {
   const text = prompt.trim();
   if (excludesPlanning(text)) return;
-  const scheduleText = text.replace(quotedPayload, " ");
+  const scheduleText = workflowIntent(text);
 
   const repo = repositoryIn(text);
   const trigger = latest?.version.nodes.find(isIssueTrigger);
@@ -430,7 +456,8 @@ export function planWorkflowFromChat(
     if (updated !== nodes) return {
       kind: "update", workflowId: latest.workflow.id, expectedVersion: latest.workflow.currentVersion,
       draft: { name, cron, timezone, nodes: updated, edges },
-      reply: "Updated the inputs on your draft. Review the card before running or activating it.",
+      reply: "Updated the inputs on your draft. " + (workflowSetupQuestion({ name, cron, timezone, nodes: updated, edges }) ||
+        "Review the card before running or activating it."),
     };
   }
   if (requestedIssueRepository(text) !== undefined && docsRequest.test(text) &&

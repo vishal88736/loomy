@@ -1493,12 +1493,13 @@ test("a broad agent request sees every operation, repairs invalid input, and sav
   const models = createModels();
   models.setProvider(script.provider);
   const provider = vi.spyOn(bedrock, "bedrockModels").mockReturnValue(models);
-  let instructions = "", catalog = "", error = "", ordinary = "";
+  let instructions = "", catalog = "", error = "", ordinary = "", schema = "";
   let tools: string[] = [];
   script.setResponses([
     context => {
       instructions = getCurrentSystemPrompt(context.messages);
       tools = getCurrentTools(context.messages).map(tool => tool.name);
+      schema = JSON.stringify(getCurrentTools(context.messages).find(tool => tool.name === "workflow_build"));
       return fauxAssistantMessage(fauxToolCall("workflow_catalog", { app: "Google Sheets" }), { stopReason: "toolUse" });
     },
     context => {
@@ -1529,6 +1530,10 @@ test("a broad agent request sees every operation, repairs invalid input, and sav
     expect(tools).toContain("workflow_catalog");
     expect(tools.every(name => name.startsWith("workflow_"))).toBe(true);
     for (const app of REAL_APPS) for (const op of app.capabilities) expect(instructions).toContain(op.id);
+    expect(schema).toContain("slack.thread.read");
+    expect(schema).not.toContain("slack.message.post");
+    expect(schema).not.toContain("photos.pick");
+    expect(schema).not.toContain("photos.get_selection");
     expect(instructions).toContain("Gmail (gmail) [connected]");
     expect(instructions).toContain("Google Meet (google-meet) [disconnected");
     expect(catalog).toContain("sheets.read");
@@ -1556,6 +1561,75 @@ test("a broad agent request sees every operation, repairs invalid input, and sav
     provider.mockRestore();
   }
 }, 30_000);
+
+test("Pi extends the displayed draft once, preserves its schedule and refuses edits from an outdated card", async () => {
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import("@earendil-works/pi-ai");
+  const bedrock = await import("./bedrock.js");
+  const script = fauxProvider({ provider: bedrock.bedrockRef().provider, models: [{ id: bedrock.bedrockModelId() }], tokensPerSecond: 10000 });
+  const models = createModels();
+  models.setProvider(script.provider);
+  const provider = vi.spyOn(bedrock, "bedrockModels").mockReturnValue(models);
+  let instructions = "", tools: string[] = [];
+  const add = (capability: string) => fauxToolCall("workflow_add_sources", { nodes: [{ capability, id: "step1" }] });
+  script.setResponses([
+    () => fauxAssistantMessage(fauxToolCall("workflow_build", {
+      nodes: [{ capability: "drive.search", config: { query: "private-briefs" } }],
+    }), { stopReason: "toolUse" }),
+    context => {
+      tools = getCurrentTools(context.messages).map(t => t.name);
+      instructions = getCurrentSystemPrompt(context.messages);
+      return fauxAssistantMessage(add("calendar.create"), { stopReason: "toolUse" });
+    },
+    () => fauxAssistantMessage([add("calendar.list"), add("calendar.list")], { stopReason: "toolUse" }),
+  ]);
+  process.env.LOOMY_MODEL_PROVIDER = "bedrock";
+  try {
+    const bot = await parsed<Bot>(await request("bots", "POST", { name: "Edit one draft" }));
+    const path = "bots/" + bot.id;
+    async function turn(prompt: string) {
+      const run = await parsed<Run>(await request(path + "/runs", "POST", { prompt }));
+      return events(await request(path + "/runs/" + run.id + "/events"));
+    }
+    const first = await turn('Monitor Drive for "private-briefs" every two hours');
+    const original = first.find(e => e.type === "workflow")!.workflow;
+    const log = await turn("Include my upcoming meetings in that digest");
+    expect(tools).toContain("workflow_add_sources");
+    expect(tools).not.toContain("workflow_build");
+    expect(tools.every(name => name.startsWith("workflow_"))).toBe(true);
+    expect(instructions).toContain("drive.search");
+    expect(instructions).not.toContain("private-briefs");
+    expect(log.filter(e => e.type === "workflow")).toHaveLength(1);
+    expect(log.some(e => e.type === "approval" || e.type === "question")).toBe(false);
+    const edited = log.find(e => e.type === "workflow")!.workflow;
+    expect(edited.workflow).toMatchObject({ id: original.workflow.id, currentVersion: 2, status: "draft" });
+    expect(edited.version.cron).toBe("0 */2 * * *");
+    expect(edited.version.nodes.map(n => n.capability).filter(Boolean)).toEqual(["drive.search", "calendar.list"]);
+    expect(edited.version.nodes.find(n => n.capability === "calendar.list")?.id).not.toBe("step1");
+    expect(edited.version.nodes.find(n => n.capability === "drive.search")?.config.query).toBe("private-briefs");
+    expect(log.find(e => e.type === "text")?.text).toContain("Updated your workflow draft to v2");
+    const url = path + "/workflows/" + original.workflow.id;
+    const { nodes, edges, cron, timezone } = edited.version;
+    // The editor refreshes the card in place. Change it while the model is deciding what to add.
+    const model = vi.spyOn(pi, "runPiTurn").mockImplementationOnce(async hooks => {
+      await parsed(await request(url, "PATCH", { expectedVersion: 2, name: "Changed elsewhere", nodes, edges, cron, timezone }));
+      const response = await hooks.workflows!.build({ nodes: [{ id: "new", kind: "action", capability: "tasks.list" }] });
+      expect(JSON.parse(response).ok).toBe(false);
+      return "completed";
+    });
+    try {
+      const stale = await turn("Add Google Tasks to this digest");
+      expect(stale.some(e => e.type === "workflow")).toBe(false);
+      expect(stale.find(e => e.type === "text")?.text).toContain("draft changed");
+    } finally { model.mockRestore(); }
+    const saved = await parsed<WorkflowSnapshot[]>(await request(path + "/workflows"));
+    expect(saved).toHaveLength(1);
+    expect(saved[0].version).toMatchObject({ version: 3, name: "Changed elsewhere", nodes, edges });
+    expect(await parsed(await request(path + "/schedules"))).toEqual([]);
+  } finally {
+    process.env.LOOMY_MODEL_PROVIDER = "fixture";
+    provider.mockRestore();
+  }
+}, 25_000);
 
 test.runIf(process.env.LOOMY_TEST_NATIVE_CRON === "1")("a chat-built monitor runs every app on native cron with chat closed and a question pending", async () => {
   const user = "fixture-bob";
@@ -1688,3 +1762,109 @@ test("a planner that exhausts its tool limit still saves a clear monitor without
     provider.mockRestore();
   }
 }, 20_000);
+
+/** Only the inference transport is local. Use the real planner, actor, graph validation and isolated fixture accounts. */
+test.runIf(workflowModel === "ollama")("local workflow model builds across the catalog and edits a single draft in chat", async () => {
+  const { createModels, createProvider } = await import("@earendil-works/pi-ai");
+  const { openAICompletionsApi } = await import("@earendil-works/pi-ai/api/openai-completions.lazy");
+  const bedrock = await import("./bedrock.js");
+  const id = process.env.LOOMY_OLLAMA_MODEL || "gemma4:e4b";
+  const models = createModels();
+  const provider = createProvider({
+    id: "ollama", name: "Ollama", api: openAICompletionsApi(),
+    models: [{
+      id, name: id, api: "openai-completions", provider: "ollama", baseUrl: "http://127.0.0.1:11434/v1",
+      reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      // Ollama owns the runtime context limit. Pi's 4096-token reserve would leave just one
+      // output token if we also applied its client-side estimate to a 4K local server.
+      contextWindow: 0, maxTokens: 2048,
+      compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false, maxTokensField: "max_tokens" },
+    }],
+    auth: { apiKey: { name: "local", resolve: async () => ({ auth: { apiKey: "local" }, source: "local" }) } },
+  });
+  const stream = provider.streamSimple.bind(provider);
+  const rounds: string[] = [];
+  provider.streamSimple = (model, context, options) => {
+    const response = stream(model, context, {
+      ...options, onPayload: payload => ({ ...payload as object, temperature: 0, reasoning_effort: "none" }),
+    });
+    void response.result().then(message => rounds.push([message.stopReason, message.usage.input, message.usage.output,
+      ...message.content.filter(part => part.type === "toolCall").map(part => part.name)].join(" ")));
+    return response;
+  };
+  models.setProvider(provider);
+  const modelSpy = vi.spyOn(bedrock, "bedrockModels").mockReturnValue(models);
+  const refSpy = vi.spyOn(bedrock, "bedrockRef").mockReturnValue({ provider: "ollama", modelId: id });
+  const turn = pi.runPiTurn;
+  let accepted = 0;
+  const selections = new Set<string>();
+  const observe = vi.spyOn(pi, "runPiTurn").mockImplementation(hooks => {
+    const bridge = hooks.workflows!;
+    return turn({ ...hooks, workflows: { ...bridge, async build(input) {
+      const receipt = await bridge.build(input);
+      if (JSON.parse(receipt).ok) {
+        accepted++;
+        for (const node of "nodes" in input ? input.nodes : input.steps) {
+          if (node.capability) selections.add(node.capability);
+        }
+      }
+      return receipt;
+    } } });
+  });
+  const tools = process.env.LOOMY_TOOL_PROVIDER;
+  process.env.LOOMY_MODEL_PROVIDER = "bedrock";
+  process.env.LOOMY_TOOL_PROVIDER = "fixture";
+  try {
+    for (const app of REAL_APPS) await parsed(await request("connections/connect", "POST", { app: app.id }));
+    async function send(path: string, prompt: string, calls = 1) {
+      accepted = 0;
+      rounds.length = 0;
+      selections.clear();
+      const run = await parsed<Run>(await request(path + "/runs", "POST", { prompt }));
+      const journal = await events(await request(path + "/runs/" + run.id + "/events"));
+      expect(journal.at(-1)).toMatchObject({ status: "completed" });
+      expect(accepted, "Accepted model proposals, excluding recovery (" + rounds.join(", ") + ")").toBe(calls);
+      expect(journal.filter(e => e.type === "workflow")).toHaveLength(1);
+      expect(journal.some(e => e.type === "approval" || e.type === "question")).toBe(false);
+      expect(await parsed(await request(path + "/schedules"))).toEqual([]);
+      const saved = await parsed<WorkflowSnapshot[]>(await request(path + "/workflows"));
+      expect(saved).toHaveLength(1);
+      expect(saved[0].workflow.status).toBe("draft");
+      return saved[0];
+    }
+    const all = await parsed<Bot>(await request("bots", "POST", { name: "Catalog smoke" }));
+    const broad = await send("bots/" + all.id, "Make an autonomous agent to work all day and night and check every app while I sleep.");
+    expect(selections.size, "Model-selected operations before catalog completion").toBeGreaterThan(1);
+    expect(broad.version.cron).toBe("0 * * * *");
+    expect(broad.version.nodes.flatMap(n => n.app ?? []).sort()).toEqual(REAL_APPS.map(app => app.id).sort());
+    expect(broad.version.nodes.some(n => n.kind === "approval")).toBe(false);
+    const bot = await parsed<Bot>(await request("bots", "POST", { name: "Interactive smoke" }));
+    const path = "bots/" + bot.id;
+    const first = await send(path, "Set up a workflow to give me a digest from Gmail and Google Calendar every two hours.");
+    const second = await send(path, "Also include Google Tasks in this digest.");
+    const third = await send(path, "Can you include open pull requests from GitHub repository nodejs/node in that summary too?");
+    const last = await send(path, "Change this to every 30 minutes.", 0);
+    for (const [index, snap] of [first, second, third, last].entries()) {
+      expect(snap.workflow.id).toBe(first.workflow.id);
+      expect(snap.version.version).toBe(index + 1);
+      expect(snap.version.cron).toBe(index === 3 ? "*/30 * * * *" : "0 */2 * * *");
+      expect(snap.version.nodes.flatMap(n => n.capability ?? []).sort()).toEqual(
+        ["gmail.read", "calendar.list", "tasks.list", "github.pulls.list"].slice(0, index + 2).sort(),
+      );
+    }
+    const url = path + "/workflows/" + last.workflow.id;
+    const run = await parsed<Run>(await request(url + "/run", "POST", { version: last.version.version }));
+    await events(await request(path + "/runs/" + run.id + "/events"));
+    const done = await parsed<WorkflowSnapshot>(await request(url));
+    expect(done.latestRun?.status).toBe("completed");
+    expect(done.latestRun?.steps.filter(step => step.status === "completed")).toHaveLength(6);
+    expect(done.version.edges.filter(edge => edge.to === done.version.nodes.find(n => n.kind === "summarize")?.id)).toHaveLength(4);
+  } finally {
+    observe.mockRestore();
+    modelSpy.mockRestore();
+    refSpy.mockRestore();
+    process.env.LOOMY_MODEL_PROVIDER = "fixture";
+    if (tools === undefined) delete process.env.LOOMY_TOOL_PROVIDER;
+    else process.env.LOOMY_TOOL_PROVIDER = tools;
+  }
+}, 600_000);

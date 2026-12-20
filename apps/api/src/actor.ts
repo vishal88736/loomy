@@ -2,7 +2,7 @@ import { checkIssueTrigger, clearRecoveredPollFailure } from "./workflow-issues.
 import { deleteTarget, finishDeletion } from "./deletion.js";
 import { isIssueTrigger } from "@loomy/contracts/workflow";
 import type { WorkflowBuildInput } from "./workflow-builder.js";
-import { compileChatWorkflow, workflowReceipt, workflowScope } from "./workflow-chat.js";
+import { compileChatWorkflow, extendChatWorkflow, isScopeMonitor, isWorkflowAddition, workflowReceipt, workflowScope } from "./workflow-chat.js";
 import { workflowRequest } from "./workflow-planner.js";
 import { CAPABILITY_BY_ID, REAL_APPS } from "@loomy/contracts/apps";
 import { armPush, deliverPush, deviceFor, newPushState, removeDevice, subscribe, type subscriptionInput } from "./push.js";
@@ -21,7 +21,7 @@ import { classifyTurnError, runPiTurn, recoverUsage } from "./pi.js";
 import { configuredConnections, configuredGmailConnections, executeCapability, invokeAdapter, ProviderError } from "@loomy/providers";
 import { documentReceipt, resolveOwnerConnection, stageBoundWrite } from "./tools.js";
 import { appConnectionStatuses, withConnectionStatuses, approvalDeadlineAt, expireWorkflowApprovals, createWorkflow, decideWorkflowGate, draftAndEmitWorkflow, executeWorkflowRun, getWorkflow, hydrateConnections, isReadOnlyWorkflow, listWorkflows, missingAppsForNodes, planWorkflowFromChat, setWorkflowStatus, syncStaleProviderApprovals, updateWorkflow, WorkflowConflictError } from "./workflows.js";
-import type { AppId, CapabilityId, WorkflowDraftBody, WorkflowDraftInput, WorkflowStatus } from "@loomy/contracts";
+import type { AppId, CapabilityId, WorkflowDraftBody, WorkflowDraftInput, WorkflowSnapshot, WorkflowStatus } from "@loomy/contracts";
 
 const configuredEngine = (): "fixture" | "sarvam" | "bedrock" =>
   process.env.LOOMY_MODEL_PROVIDER === "bedrock" ? "bedrock"
@@ -811,7 +811,7 @@ export const owner = actor({
         }
         // Plan from user messages before handing a turn to any model. Never reinterpret a resumed submission.
         const priorPrompts: string[] = [];
-        let previousCardId: string | undefined;
+        let previousCard: WorkflowSnapshot | undefined;
         for (let i = c.state.runs.findIndex(item => item.id === run.id) - 1; i >= 0 && priorPrompts.length < 5; --i) {
           const prior = c.state.runs[i];
           if (prior.botId !== run.botId) continue;
@@ -820,12 +820,17 @@ export const owner = actor({
           if (prior.status === "cancelled") break;
           const card = c.state.events.find(event => event.runId === prior.id && event.type === "workflow");
           if (card?.type === "workflow") {
-            if (!priorPrompts.length) previousCardId = card.workflow.workflow.id;
+            if (!priorPrompts.length) previousCard = card.workflow;
             break;
           }
           priorPrompts.unshift(prior.prompt);
         }
-        const planning = workflowRequest(run.prompt, priorPrompts);
+        const previousCardId = previousCard?.workflow.id;
+        const direct = !answers.size && !run.imageIds?.length && !run.replyTo && c.state.baseByRun[run.id] === undefined &&
+          !/^\/(?:ask|approve|schedule)\b/.test(run.prompt);
+        const addition = c.state.workflowEdits?.[run.id] ?? (direct && previousCard && isWorkflowAddition(run.prompt)
+          ? { id: previousCard.workflow.id, version: previousCard.version.version } : undefined);
+        const planning = addition ? run.prompt : workflowRequest(run.prompt, priorPrompts);
         const existingDraft = () => c.state.events.find(event => event.runId === run.id && event.type === "workflow");
         const isLiveAi = engine === "sarvam" || engine === "bedrock";
         const ownerId = c.key[0];
@@ -837,14 +842,21 @@ export const owner = actor({
         const scope = planning ? workflowScope(planning, appStatuses) : undefined;
         const buildDraft = async (input?: WorkflowBuildInput) => {
           if (run.status !== "running" || existingDraft()) return { ok: false as const, errors: ["A draft is already saved or the turn is closed."] };
-          const compiled = compileChatWorkflow(planning ?? run.prompt, input, appStatuses);
+          const current = addition && getWorkflow(c.state, run.botId, addition.id);
+          if (addition && (current?.workflow.status !== "draft" || current.version.version !== addition.version)) {
+            return { ok: false as const, errors: ["This draft changed or is no longer editable. Review the current workflow before adding sources."] };
+          }
+          const compiled = current ? extendChatWorkflow(current.version, run.prompt, input, appStatuses)
+            : compileChatWorkflow(planning ?? run.prompt, input, appStatuses);
           if (!compiled.ok) {
             if (input) c.log.warn({ msg: "workflow_build validation failed", runId: run.id, errorCount: compiled.errors.length });
             return compiled;
           }
           let saved;
           try {
-            saved = createWorkflow(c.state, run.botId, compiled.draft);
+            saved = addition
+              ? updateWorkflow(c.state, run.botId, addition.id, addition.version, compiled.draft)
+              : createWorkflow(c.state, run.botId, compiled.draft);
           } catch (error) {
             if (!(error instanceof WorkflowConflictError)) throw error;
             return { ok: false as const, errors: [error.message] };
@@ -854,6 +866,7 @@ export const owner = actor({
           const snapshot = withConnectionStatuses(saved, appStatuses);
           emit(c.state, run.id, { type: "workflow", workflow: snapshot });
           await c.saveState({ immediate: true });
+          if (addition) await syncStaleProviderApprovals(c.state, broker, ownerId, saved.workflow.id, saved.version.version);
           return {
             ok: true as const, status: snapshot.workflow.status, workflowId: snapshot.workflow.id,
             missingInputs: snapshot.missingInputs, missingConnections: snapshot.missingConnections,
@@ -870,8 +883,6 @@ export const owner = actor({
           emit(c.state, run.id, { type: "text", text: notice + text });
           setStatus(c.state, run, "completed");
         };
-        const direct = !answers.size && !run.imageIds?.length && !run.replyTo && c.state.baseByRun[run.id] === undefined &&
-          !/^\/(?:ask|approve|schedule)\b/.test(run.prompt);
         const latest = direct && previousCardId && isLiveAi ? getWorkflow(c.state, run.botId, previousCardId) : undefined;
         const edit = latest && latest.workflow.status !== "archived" && planWorkflowFromChat(run.prompt, latest);
         if (direct && (!isLiveAi || (edit && edit.kind === "update"))) {
@@ -879,7 +890,7 @@ export const owner = actor({
             await finishPlan();
             return;
           }
-          const draft = !scope && await draftAndEmitWorkflow({
+          const draft = !addition && !scope && await draftAndEmitWorkflow({
             state: c.state, connections: broker, ownerId, botId: run.botId, runId: run.id,
             workflowId: previousCardId, prompt: planning ?? run.prompt, save: () => c.saveState({ immediate: true }),
           });
@@ -932,6 +943,7 @@ export const owner = actor({
             hasPendingApproval: () => findDraft()?.status === "pending" || !!existingDraft(),
             storeBase:async base=>{
               c.state.baseByRun[run.id]=base;
+              if (addition) (c.state.workflowEdits ??= {})[run.id] = addition;
               c.state.usagePending[run.id] = {botId:bot.id, base, attempt:0};
               await c.saveState({immediate:true});
             },
@@ -951,6 +963,11 @@ export const owner = actor({
             },
             workflows: {
               planning, scope: scope?.map(app => app.id),
+              monitor: !!scope?.length && !!planning && !addition && isScopeMonitor(planning),
+              addition: addition && {
+                version: addition.version,
+                operations: getWorkflow(c.state, run.botId, addition.id, addition.version)?.version.nodes.flatMap(node => node.capability ?? []) ?? [],
+              },
               saved: () => !!existingDraft(),
               build: async input => JSON.stringify(await buildDraft(input)),
               list: async () => JSON.stringify((listWorkflows(c.state, run.botId) ?? []).map(item => ({

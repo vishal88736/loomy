@@ -137,8 +137,8 @@ See [docs/google-service-coverage.md](docs/google-service-coverage.md) for Works
 
 Try **“Check every connected app every two hours and give me a digest.”** Asking for **all apps** also includes integrations you have yet to connect. Chat uses the shared catalog to look up operations, account status, input fields and available outputs. If the model misses an app or only describes a plan, Loomy can complete an unambiguous monitoring request using catalog reads. An always-on request without a specific interval defaults to hourly in UTC.
 
-1. Review the draft in chat. Check the selected operations and the schedule. Ask for a change such as **“Change it to every 30 minutes in Asia/Kolkata.”**
-2. Connect missing accounts in **Apps**. Fill in the highlighted fields on the workflow card, such as a spreadsheet ID and range or a Slack channel and thread timestamp. Save your changes.
+1. Review the draft in chat. To add sources to the most recent draft with a single summary, try **“Also include Google Tasks in this digest.”** The new version preserves the earlier steps, settings, approvals and schedule. Ask for timing changes separately with **“Change it to every 30 minutes in Asia/Kolkata.”**
+2. Connect missing accounts in **Apps** (the **Connections** button). Answer setup questions in chat, for example **“Set the Google Drive query to quarterly reports.”** You can also fill in highlighted fields on the workflow card and save your changes.
 3. Select **Run** to test the workflow, then **Activate** to start background runs. Review the latest results on the card. **Pause** stops the schedule. Closing the browser does not pause it.
 
 A general monitor reads one supported source per app and combines bounded excerpts. It cannot inspect every resource in an account. Google Chat and Meet require eligible Workspace accounts. Background Photos checks list only albums created by Loomy and may require reconnecting Photos. Picker selections are temporary. Each write waits for your approval, including writes in scheduled runs.
@@ -232,6 +232,7 @@ git diff --check
 ```
 
 Optional live/env-gated checks:
+- **Local workflow model** runs with `LOOMY_SMOKE_WORKFLOW_MODEL=ollama pnpm --filter @loomy/api exec vitest run src/runtime.test.ts -t "local workflow model"`. Start Ollama on the local default port with `gemma4:e4b` installed or set `LOOMY_OLLAMA_MODEL` to a tool-capable model. This checks accepted model calls for a catalog-wide workflow and a separate multi-turn draft, then runs the edited draft with fixture accounts. It leaves the production model and schedules unchanged.
 - **Native unattended cron:** `LOOMY_TEST_NATIVE_CRON=1 pnpm test:integration` (enabled in CI)
 - **Live workflow model** with fixture accounts and a synthetic prompt runs with `LOOMY_SMOKE_WORKFLOW_MODEL=bedrock pnpm --filter @loomy/api exec vitest run src/runtime.test.ts -t "live workflow model"`. Use `sarvam` for the alternative provider. This uses a real model call, verifies a builder invocation, and leaves the workflow inactive.
 - **Live AgentCore Browser smoke** (run inside the scoped EC2 `HostRole` container): `LOOMY_AGENTCORE_SMOKE=1 pnpm --filter @loomy/providers exec tsx src/agentcore-live.smoke.ts`

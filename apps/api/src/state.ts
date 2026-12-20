@@ -45,6 +45,8 @@ export type OwnerState = {
   /** Fixed harness per bot; bases make streamed replay relative to the admitted turn. */
   botEngines: Record<string,"fixture" | "sarvam" | "bedrock">;
   baseByRun: Record<string,number>;
+  /** A recovered tool call must target the version shown when its edit began. */
+  workflowEdits?: Record<string, { id: string; version: number }>;
 };
 
 export const newOwnerState = (): OwnerState => ({
@@ -77,6 +79,7 @@ export function botScreen(state: OwnerState, botId: string): BotScreen | null {
 
 export function setStatus(state: OwnerState, run: Run, status: RunStatus) {
   run.status = status;
+  if (terminal(status)) delete state.workflowEdits?.[run.id];
   emit(state, run.id, { type: "status", status });
   queuePush(state, run);
 }
