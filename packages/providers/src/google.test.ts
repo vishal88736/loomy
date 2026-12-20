@@ -9,8 +9,8 @@ import type { CatalogEntry } from "@loomy/contracts";
 import { REAL_APPS } from "@loomy/contracts/apps";
 import { ConnectionService } from "./connections.js";
 import { GoogleBroker, googleCallback } from "./google.js";
-import { createProviderRouter } from "./index.js";
-import { FixtureStore } from "./store.js";
+import { createProviderRouter, executeApprovedCapability } from "./index.js";
+import { FixtureStore, ProviderError } from "./store.js";
 
 test("Google OAuth only grants the requested app to its owner, refreshes and disconnects", async () => {
   const dir = await mkdtemp(join(tmpdir(), "loomy-grants-"));
@@ -288,6 +288,49 @@ test("GoogleBroker refreshes once on 401, preserves grant on transient refresh o
     const catalogAfterDirectWipe = await service.catalog("owner");
     assert.equal(catalogAfterDirectWipe.find((item) => item.id === conn2.id)?.status, "revoked");
     assert.deepEqual(service.drainRevokedApps("owner"), ["google-docs"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Meet explains a rejected access change and never replays a rejected or uncertain update", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-meet-access-"));
+  const store = new FixtureStore(dir);
+  const settings = { client: "testclient", secret: "testsecret", origin: "https://example.org", encryptionKey: Buffer.alloc(32, 12) };
+  let sent = 0;
+  const broker = new GoogleBroker("broker", store, settings, async (url, init) => {
+    if (String(url) === "https://oauth2.googleapis.com/token") {
+      return Response.json({ access_token: "tok", refresh_token: "ref", expires_in: 3600, scope: "https://www.googleapis.com/auth/meetings.space.created" });
+    }
+    assert.equal(init?.method, "PATCH");
+    sent++;
+    if (sent === 2) throw new Error("Lost response");
+    return Response.json({ error: {
+      status: "FAILED_PRECONDITION", message: "Private upstream detail",
+      details: [{ reason: "FEATURE_NOT_AVAILABLE" }],
+    } }, { status: 400 });
+  });
+  const service = new ConnectionService(store, broker);
+  try {
+    const conn = await service.connect("owner", "google-meet");
+    await service.completeGoogle("owner", new URL(conn.connectLink!).searchParams.get("state")!, "code");
+    const stage = (run: string) => service.requestAction("owner", conn.id, {
+      operationId: run, capability: "meet.update", destination: "space123",
+      payload: { spaceId: "space123", accessType: "RESTRICTED" }, summary: "Restrict access",
+    }, run);
+    const rejected = await stage("rejected");
+    const approve = () => executeApprovedCapability(service, "owner", rejected.id, "rejected");
+    await assert.rejects(approve(), e => e instanceof ProviderError && e.status === 400 &&
+      /Google Meet.*access setting/.test(e.message) && !e.message.includes("Private upstream"));
+    assert.equal((await approve()).status, "stale");
+    assert.equal(sent, 1);
+
+    const lost = await stage("lost");
+    for (let i = 0; i < 2; i++) {
+      assert.equal((await executeApprovedCapability(service, "owner", lost.id, "lost")).status, "uncertain");
+    }
+    assert.equal(sent, 2);
+    assert.equal((await service.get("owner", conn.id)).status, "connected");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

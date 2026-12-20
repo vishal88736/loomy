@@ -161,6 +161,17 @@ export class GoogleBroker extends ComposioClient {
       await this.save(owner, id, null);
       throw new ProviderError(409, "Check Google permissions and reconnect this app.", { revoked: true });
     }
+    if (response.status === 400 && app === "google-meet" && method === "PATCH") {
+      const payload = await response.json().catch(() => undefined) as {
+        error?: { status?: string; details?: { reason?: string }[] };
+      } | undefined;
+      const error = payload?.error;
+      // Only a definitive rejection of this single update can rule out a completed write.
+      if (error?.status === "FAILED_PRECONDITION" && Array.isArray(error.details) &&
+          error.details.some(detail => detail?.reason === "FEATURE_NOT_AVAILABLE")) {
+        throw new ProviderError(400, "Google Meet rejected this access setting. The feature is unavailable for this account. The meeting is unchanged.");
+      }
+    }
     if (response.status === 403) {
       const payload = await response.json().catch(() => undefined) as {
         error?: { status?: unknown; errors?: { reason?: unknown }[]; message?: unknown };

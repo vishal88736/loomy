@@ -667,10 +667,10 @@ export class ConnectionService {
               await this.write(ownerId, record);
             }
             if (error instanceof ProviderError && error.status === 400) {
-              // Pre-flight validation fails before any upstream HTTP dispatch, so mark stale instead of uncertain.
+              // Validation failures and definitive rejections leave no write to reconcile.
               approval.status = "stale";
               await this.write(ownerId, record);
-              console.warn("Connected write rejected before dispatch", {
+              console.warn("Connected write rejected", {
                 app: pending.app, capability: pending.capability, workflow: Boolean(pending.binding?.workflowId),
                 status: 400,
               });
