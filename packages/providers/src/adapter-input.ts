@@ -1,14 +1,20 @@
 /** Input validation and account-bound transport shared by the REST adapters. */
 import { ProviderError } from "./store.js";
 import type { AppId } from "@loomy/contracts";
+import { isGitHubRepository } from "@loomy/contracts/apps";
 
 export type AdapterProxy = <T>(app: AppId, url: string, method: "GET" | "POST" | "PATCH" | "PUT", body?: unknown, headers?: Record<string, string>) => Promise<T>;
 
 export const ID_RE = /^[A-Za-z0-9_-]{3,128}$/;
 export const RANGE_RE = /^[A-Za-z0-9 _'-]{1,64}![A-Za-z0-9:]{2,20}$/;
 export const SLACK_CH_RE = /^[CGD][A-Z0-9]{4,32}$/;
-export const REPO_RE = /^[A-Za-z0-9_.-]{1,64}\/[A-Za-z0-9_.-]{1,100}$/;
 export const SPACE_RE = /^spaces\/[A-Za-z0-9_-]{3,64}$/;
+
+/** Resolve an explicit GitHub repository before making any provider request. */
+export function requireRepository(value: unknown): string {
+  if (!isGitHubRepository(value)) throw new ProviderError(400, "Enter the actual GitHub owner and repository.");
+  return value;
+}
 
 export function assertMatch(value: unknown, re: RegExp, label: string): string {
   if (typeof value !== "string" || !re.test(value.trim())) {

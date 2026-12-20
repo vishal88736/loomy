@@ -7,7 +7,7 @@ import { workspaceActions } from "./workspace-actions.js";
 import { collaborationActions } from "./collaboration-actions.js";
 import { ProviderError } from "./store.js";
 
-import { ID_RE, RANGE_RE, SLACK_CH_RE, REPO_RE, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
+import { ID_RE, RANGE_RE, SLACK_CH_RE, requireRepository, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
 
 function optionalText(value: unknown, max = 2000): string {
   return typeof value === "string" ? value.slice(0, max) : "";
@@ -424,7 +424,7 @@ export async function invokeAdapter(
     }
 
     case "github.issues.list": {
-      const repo = assertMatch(args.repo, REPO_RE, "repository");
+      const repo = requireRepository(args.repo);
       if (!isLive) return { repo, issues: [{ number: 1, title: "Demo issue", html_url: `https://github.com/${repo}/issues/1` }] };
       const res = await proxy<{ number?: number; title?: string; state?: string; html_url?: string }[]>(
         "github", `https://api.github.com/repos/${repo}/issues?state=open&per_page=15`, "GET",
@@ -433,7 +433,7 @@ export async function invokeAdapter(
     }
 
     case "github.issue.create": {
-      const repo = assertMatch(args.repo, REPO_RE, "repository");
+      const repo = requireRepository(args.repo);
       const title = asText(args.title, "issue title", 240);
       const body = optionalText(args.body, 4000);
       if (!isLive) return { repo, number: 42, title, html_url: `https://github.com/${repo}/issues/42`, demo: true };

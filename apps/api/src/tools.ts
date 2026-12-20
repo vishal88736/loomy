@@ -3,7 +3,7 @@ import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-
 import { arr, num, obj, opt, str, union, bool } from "@earendil-works/pi-schema";
 import type { CapabilityDefinition } from "@loomy/contracts/apps";
 import type { ActionApproval, AppId, ApprovalBinding, CapabilityId } from "@loomy/contracts";
-import { APP_BY_ID, CAPABILITY_BY_ID } from "@loomy/contracts/apps";
+import { APP_BY_ID, CAPABILITY_BY_ID, isGitHubRepository } from "@loomy/contracts/apps";
 import { hashPayload, ProviderError, type ConnectionService } from "@loomy/providers";
 
 export type BoundWriteRequest = {
@@ -53,7 +53,7 @@ export function validateDestination(app: AppId, raw: string): string {
       if (!/^[CGD][A-Z0-9]{4,32}$/.test(destination)) throw new ProviderError(400, "Use a valid Slack channel ID");
       return destination;
     case "github":
-      if (!/^[A-Za-z0-9_.-]{1,64}\/[A-Za-z0-9_.-]{1,100}$/.test(destination)) throw new ProviderError(400, "Use owner/repo format");
+      if (!isGitHubRepository(destination)) throw new ProviderError(400, "Ask the user for the actual GitHub owner and repository.");
       return destination;
     case "notion":
       if (!/^[A-Za-z0-9-]{8,64}$/.test(destination)) throw new ProviderError(400, "Use a valid Notion page ID");
@@ -371,14 +371,14 @@ export function installCapabilityTools(registry: ReturnType<typeof createRegistr
     tools.push(
       defineTool({
         name: "github_list_issues",
-        description: "List open issues in an owner/repo repository.",
+        description: "List existing open issues in a repository named by the user. Ask for the repository if missing.",
         parameters: obj({ repo: str({ minLength: 3, maxLength: 160 }) }),
         replay: "safe",
         execute: ({ repo }) => readTool("github", "github.issues.list")({ repo }),
       }),
       defineTool({
         name: "github_request_issue",
-        description: "Stage an approval-gated GitHub issue creation.",
+        description: "Propose one new issue only when the user asks to open it in a specific repository. Never use this to watch for future issues or build a workflow.",
         parameters: obj({ repo: str({ minLength: 3, maxLength: 160 }), title: str({ minLength: 1, maxLength: 240 }), body: str({ maxLength: 4000 }) }),
         replay: "safe",
         execute: async ({ repo, title, body }) => ({ output: [{ type: "text" as const, text: await bridge.requestWrite("github", "github.issue.create", repo, { repo, title, body }, `Create GitHub issue in ${repo}: ${title}`, body) }] }),

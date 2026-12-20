@@ -17,6 +17,9 @@ test("C4: untrusted framing bounds output and destination validation blocks unsa
 
   expect(validateDestination("slack", "C01234ABC")).toBe("C01234ABC");
   expect(validateDestination("github", "acme/loomy")).toBe("acme/loomy");
+  for (const repo of ["owner/repo", "OWNER/Repo", "owner/repository", "acme/.", "a/.."]) {
+    expect(() => validateDestination("github", repo)).toThrow(ProviderError);
+  }
   expect(validateDestination("google-chat", "spaces/AAAA1234")).toBe("spaces/AAAA1234");
   expect(() => validateDestination("slack", "https://evil.example")).toThrow(ProviderError);
   expect(() => validateDestination("github", "../etc/passwd")).toThrow(ProviderError);

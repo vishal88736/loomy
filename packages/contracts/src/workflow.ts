@@ -1,6 +1,6 @@
 /** Shared visual workflow graph types and pure DAG validation logic. */
 import type { AppId, CapabilityId } from "./apps.js";
-import { CAPABILITY_BY_ID, isAppId, isCapabilityId } from "@loomy/contracts/apps";
+import { CAPABILITY_BY_ID, isAppId, isCapabilityId, isGitHubRepository } from "@loomy/contracts/apps";
 
 export const WORKFLOW_NODE_KINDS = ["trigger", "action", "summarize", "approval"] as const;
 export const WORKFLOW_DATA_TYPES = ["schedule", "events", "files", "items", "text", "approval", "any"] as const;
@@ -209,8 +209,8 @@ export function validateWorkflowGraph(
         if (node.capability === "notion.blocks.append" && !String(node.config.pageId ?? "").trim()) {
           missingInputs.push(`Notion page ID for "${node.label}"`);
         }
-        if (node.capability === "github.issue.create" && !String(node.config.repo ?? "").trim()) {
-          missingInputs.push(`GitHub repo (owner/repo) for "${node.label}"`);
+        if (node.app === "github" && !isGitHubRepository(node.config.repo)) {
+          missingInputs.push('GitHub repository for "' + node.label + '" (enter the actual owner and repository)');
         }
         if (node.capability === "sheets.append") {
           if (!String(node.config.spreadsheetId ?? "").trim()) missingInputs.push(`Sheets spreadsheet ID for "${node.label}"`);

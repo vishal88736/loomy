@@ -113,6 +113,13 @@ export function validatePhotoPickerUri(link: unknown): string | undefined {
   }
 }
 
+/** Keep examples and path segments out of GitHub reads, approvals, and execution. */
+export function isGitHubRepository(value: unknown): value is string {
+  return typeof value === "string" &&
+    /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i.test(value) &&
+    !value.includes("..") && !value.endsWith("/.") && !/^owner\/repo(?:sitory)?$/i.test(value);
+}
+
 export type CapabilityDefinition = {
   id: CapabilityId;
   app: AppId;

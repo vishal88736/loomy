@@ -11,6 +11,25 @@ import { FixtureStore, ProviderError } from "./store.js";
 
 const status = (code: number) => (error: unknown) => error instanceof ProviderError && error.status === code;
 
+test("GitHub example repositories never reach an adapter or an approval", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-github-target-"));
+  try {
+    const service = new ConnectionService(new FixtureStore(dir));
+    const connection = await service.connect("alice", "github");
+    const account = { connection, drafts: [], pending: [] };
+    const args = { repo: "Owner/Repo", title: "A real issue", issueNumber: "7" };
+    for (const capability of ["github.issues.list", "github.issue.create", "github.issue.update"] as const) {
+      await assert.rejects(invokeAdapter(service, "alice", account, capability, args), status(400));
+    }
+    await assert.rejects(service.requestAction("alice", connection.id, {
+      operationId: "mismatch", capability: "github.issue.create", destination: "acme/loomy",
+      payload: args, summary: "Create issue",
+    }, "run-1"), status(400));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 type Case = {
   app: AppId;
   capability: CapabilityId;

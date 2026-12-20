@@ -1,6 +1,6 @@
 /** Provider requests and receipt checks for collaboration actions. */
 import { ProviderError } from "./store.js";
-import { type AdapterProxy, ID_RE, SLACK_CH_RE, REPO_RE, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
+import { type AdapterProxy, ID_RE, SLACK_CH_RE, requireRepository, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
 
 /** Run only after account and capability checks in invokeAdapter. */
 export async function collaborationActions(
@@ -179,7 +179,7 @@ export async function collaborationActions(
     }
 
     case "github.issue.update": {
-      const repo = assertMatch(args.repo, REPO_RE, "repo");
+      const repo = requireRepository(args.repo);
       const [owner, repoName] = repo.split("/");
       if (!owner || !repoName || owner === "." || owner === ".." || repoName === "." || repoName === "..") {
         throw new ProviderError(400, "Invalid repo");

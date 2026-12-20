@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { ActionApproval, AppId, ApprovalBinding, CapabilityId, Connection, ConnectionState, DraftApproval, ExpectedApprovalBinding } from "@loomy/contracts";
-import { APP_BY_ID, isAppId } from "@loomy/contracts/apps";
+import { APP_BY_ID, isAppId, isGitHubRepository } from "@loomy/contracts/apps";
 import { GoogleBroker } from "./google.js";
 import { ComposioGmail } from "./composio.js";
 import { PhotoPickerService } from "./photos.js";
@@ -406,6 +406,12 @@ export class ConnectionService {
     if (!input.operationId || input.operationId.length > 200 || !input.destination.trim() || !input.summary.trim()) {
       throw new ProviderError(400, "Invalid action approval request");
     }
+    if (input.capability === "github.issue.create" || input.capability === "github.issue.update") {
+      const repo = (input.payload as { repo?: unknown } | null)?.repo;
+      if (!isGitHubRepository(repo) || repo !== input.destination) {
+        throw new ProviderError(400, "Choose the GitHub repository before requesting approval.");
+      }
+    }
     return this.transaction(ownerId, async (record) => {
       const current = await this.requireInTx(ownerId, record, connectionId);
       const digest = hashPayload({
@@ -534,7 +540,14 @@ export class ConnectionService {
             return { ...approval };
           }
           try { await executor(pending, account); }
-          catch { return { ...approval }; }
+          catch (error) {
+            // Record only the operation and a safe category. A lost response must never cause a second dispatch.
+            console.warn("Connected write unconfirmed", {
+              app: pending.app, capability: pending.capability, workflow: Boolean(pending.binding?.workflowId),
+              status: error instanceof ProviderError ? error.status : "unknown",
+            });
+            return { ...approval };
+          }
         } else if (this.broker && account.providerAccountId && pending.draft) {
           approval.status = "uncertain";
           await this.write(ownerId, record);
