@@ -80,14 +80,24 @@ export function resolveWriteRequest(node: WorkflowNode, summaryText: string): { 
   switch (cap) {
     case "slack.message.post": {
       const channel = validateDestination(app, String(node.config.channel ?? ""));
-      return { destination: channel, payload: { ...node.config, channel, text: String(node.config.text ?? summaryText) } };
+      const text = typeof node.config.text === "string" && node.config.text.trim() ? node.config.text : summaryText;
+      return { destination: channel, payload: { ...node.config, channel, text } };
     }
     case "notion.blocks.append": {
       const pageId = validateDestination(app, String(node.config.pageId ?? ""));
       return { destination: pageId, payload: { ...node.config, pageId, text: String(node.config.text ?? summaryText) } };
     }
-    case "gmail.draft.create":
-      return { destination: "drafts", payload: { subject: String(node.config.subject ?? node.label), body: String(node.config.body ?? summaryText) } };
+    case "gmail.draft.create": {
+      const to = typeof node.config.to === "string" && node.config.to.trim() ? node.config.to.trim() : undefined;
+      return {
+        destination: "drafts",
+        payload: {
+          subject: String(node.config.subject ?? node.label),
+          body: String(node.config.body ?? summaryText),
+          ...(to ? { to } : {}),
+        },
+      };
+    }
     case "github.issue.create": {
       const repo = validateDestination(app, String(node.config.repo ?? ""));
       return { destination: repo, payload: { ...node.config, repo, title: String(node.config.title ?? node.label), body: String(node.config.body ?? summaryText) } };

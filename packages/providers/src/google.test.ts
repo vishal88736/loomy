@@ -292,3 +292,60 @@ test("GoogleBroker refreshes once on 401, preserves grant on transient refresh o
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("GoogleBroker returns context-aware 403 error messages without wiping grants", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-google-403-"));
+  const store = new FixtureStore(join(dir, "store"));
+  const settings = { client: "testclient", secret: "testsecret", origin: "https://example.org", encryptionKey: Buffer.alloc(32, 11) };
+  const broker = new GoogleBroker("broker", store, settings, async (url, init) => {
+    const u = String(url);
+    if (u === "https://oauth2.googleapis.com/token") {
+      const body = new URLSearchParams(String(init?.body));
+      const scope = body.get("code") === "drive"
+        ? "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file"
+        : body.get("code") === "meet"
+          ? "https://www.googleapis.com/auth/meetings.space.created"
+          : body.get("code") === "chat"
+            ? "https://www.googleapis.com/auth/chat.spaces.readonly https://www.googleapis.com/auth/chat.messages.create https://www.googleapis.com/auth/chat.messages"
+            : "https://www.googleapis.com/auth/tasks.readonly https://www.googleapis.com/auth/tasks";
+      return Response.json({ access_token: "tok", refresh_token: "ref", expires_in: 3600, scope });
+    }
+    if (u.includes("drive/v3/files")) {
+      return Response.json({ error: { errors: [{ reason: "insufficientFilePermissions" }] } }, { status: 403 });
+    }
+    return Response.json({ error: { status: "PERMISSION_DENIED" } }, { status: 403 });
+  });
+  const service = new ConnectionService(store, broker);
+  try {
+    const connectApp = async (app: "google-drive" | "google-meet" | "google-chat" | "google-tasks", code: string) => {
+      const conn = await service.connect("owner", app);
+      const state = new URL(conn.connectLink!).searchParams.get("state")!;
+      await service.completeGoogle("owner", state, code);
+      return conn;
+    };
+    const drive = await connectApp("google-drive", "drive");
+    const meet = await connectApp("google-meet", "meet");
+    const chat = await connectApp("google-chat", "chat");
+    const tasks = await connectApp("google-tasks", "tasks");
+
+    await assert.rejects(
+      service.runWithConnection("owner", drive.id, (acc) => broker.proxy("owner", acc.providerAccountId!, "google-drive", "https://www.googleapis.com/drive/v3/files/f1", "PATCH", { name: "x" })),
+      /created by or explicitly authorized for Loomy/,
+    );
+    await assert.rejects(
+      service.runWithConnection("owner", meet.id, (acc) => broker.proxy("owner", acc.providerAccountId!, "google-meet", "https://meet.googleapis.com/v2/spaces/s1", "GET")),
+      /Google Workspace account with Meet REST API v2/,
+    );
+    await assert.rejects(
+      service.runWithConnection("owner", chat.id, (acc) => broker.proxy("owner", acc.providerAccountId!, "google-chat", "https://chat.googleapis.com/v1/spaces", "GET")),
+      /Google Workspace account with the Chat API enabled and space membership/,
+    );
+    await assert.rejects(
+      service.runWithConnection("owner", tasks.id, (acc) => broker.proxy("owner", acc.providerAccountId!, "google-tasks", "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks", "GET")),
+      /Check Google permissions and reconnect this app/,
+    );
+    assert.deepEqual((await service.catalog("owner")).map((c) => c.status), ["connected", "connected", "connected", "connected"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

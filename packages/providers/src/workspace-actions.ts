@@ -1,6 +1,6 @@
 /** Provider requests and receipt checks for workspace actions. */
 import { ProviderError } from "./store.js";
-import { type AdapterProxy, ID_RE, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
+import { type AdapterProxy, CALENDAR_ID_RE, ID_RE, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
 
 /** Run only after account and capability checks in invokeAdapter. */
 export async function workspaceActions(
@@ -11,11 +11,7 @@ export async function workspaceActions(
 ) {
   switch (capability) {
     case "calendar.update": {
-      const calendarId = assertMatch(
-        args.calendarId,
-        /^(?:primary|[A-Za-z0-9_-]{3,128}|[A-Za-z0-9._%+#-]{1,128}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63})$/,
-        "calendarId",
-      );
+      const calendarId = assertMatch(args.calendarId, CALENDAR_ID_RE, "calendarId");
       const eventId = assertMatch(args.eventId, ID_RE, "eventId");
       const summary = asText(args.summary, "summary", 1024);
       if (!isLive) {
@@ -89,7 +85,7 @@ export async function workspaceActions(
 
     case "meet.update": {
       const spaceId = assertMatch(args.spaceId, /^[A-Za-z0-9_-]{3,64}$/, "spaceId");
-      const accessType = assertMatch(args.accessType, /^(TRUSTED|RESTRICTED)$/, "accessType");
+      const accessType = assertMatch(args.accessType, /^(OPEN|TRUSTED|RESTRICTED)$/, "accessType");
       const spaceName = `spaces/${spaceId}`;
       if (!isLive) {
         return { demo: true, space: spaceName, spaceId, accessType };

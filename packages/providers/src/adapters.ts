@@ -7,7 +7,7 @@ import { workspaceActions } from "./workspace-actions.js";
 import { collaborationActions, listNewIssues } from "./collaboration-actions.js";
 import { ProviderError } from "./store.js";
 
-import { ID_RE, RANGE_RE, SLACK_CH_RE, requireRepository, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
+import { assertRfc3339, CALENDAR_ID_RE, ID_RE, isValidDateOnly, normalizeRecipientEmail, RANGE_RE, SLACK_CH_RE, requireRepository, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
 
 function optionalText(value: unknown, max = 2000): string {
   return typeof value === "string" ? value.slice(0, max) : "";
@@ -31,7 +31,41 @@ function extractDocText(doc: { title?: string; body?: { content?: { paragraph?: 
       if (run.textRun?.content) parts.push(run.textRun.content);
     }
   }
-  return { title: doc.title ?? "", text: parts.join("").slice(0, 5000) };
+  const fullText = parts.join("");
+  if (fullText.length > 5000) {
+    return { title: doc.title ?? "", text: fullText.slice(0, 5000), truncated: true, totalLength: fullText.length };
+  }
+  return { title: doc.title ?? "", text: fullText };
+}
+
+function slackErrorCode(raw: unknown): string | undefined {
+  return typeof raw === "string" && /^[a-z0-9_.-]{1,64}$/i.test(raw) ? raw : undefined;
+}
+
+function extractNotionTitle(properties: unknown): string {
+  if (!properties || typeof properties !== "object") return "";
+  for (const prop of Object.values(properties as Record<string, unknown>)) {
+    if (!prop || typeof prop !== "object") continue;
+    const record = prop as { type?: unknown; title?: unknown };
+    if (record.type !== "title" || !Array.isArray(record.title)) continue;
+    return record.title
+      .map((item) => {
+        if (!item || typeof item !== "object") return "";
+        const rich = item as { plain_text?: unknown; text?: { content?: unknown } };
+        if (typeof rich.plain_text === "string") return rich.plain_text;
+        return typeof rich.text?.content === "string" ? rich.text.content : "";
+      })
+      .join("")
+      .trim();
+  }
+  return "";
+}
+
+function assertValidTimeZone(value: unknown): string {
+  const tz = asText(value, "timeZone", 100);
+  try { new Intl.DateTimeFormat("en", { timeZone: tz }); }
+  catch { throw new ProviderError(400, "Invalid timeZone"); }
+  return tz;
 }
 
 function extractSlideTitles(pres: { title?: string; slides?: { objectId?: string; pageElements?: { shape?: { placeholder?: { type?: string }; text?: { textElements?: { textRun?: { content?: string } }[] } } }[] }[] }) {
@@ -98,11 +132,12 @@ export async function invokeAdapter(
     case "gmail.draft.create": {
       const subject = asText(args.subject, "subject", 512);
       const body = optionalText(args.body, 10_000);
+      const to = args.to !== undefined && args.to !== "" ? normalizeRecipientEmail(args.to) : undefined;
       if (isLive) {
-        await broker!.createDraft(ownerId, account.providerAccountId!, { subject, body });
-        return { created: true, subject };
+        await broker!.createDraft(ownerId, account.providerAccountId!, { subject, body, ...(to ? { to } : {}) });
+        return { created: true, subject, ...(to ? { to } : {}) };
       }
-      return { created: true, demo: true, subject };
+      return { created: true, demo: true, subject, ...(to ? { to } : {}) };
     }
 
     case "drive.search": {
@@ -182,8 +217,12 @@ export async function invokeAdapter(
     case "calendar.list": {
       const now = new Date().toISOString();
       const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-      const timeMin = typeof args.timeMin === "string" ? args.timeMin : now;
-      const timeMax = typeof args.timeMax === "string" ? args.timeMax : tomorrow;
+      const calendarId = typeof args.calendarId === "string" && args.calendarId.trim()
+        ? assertMatch(args.calendarId, CALENDAR_ID_RE, "calendarId")
+        : args.calendarId !== undefined ? assertMatch(args.calendarId, CALENDAR_ID_RE, "calendarId") : "primary";
+      const timeMin = args.timeMin !== undefined ? assertRfc3339(args.timeMin, "timeMin") : now;
+      const timeMax = args.timeMax !== undefined ? assertRfc3339(args.timeMax, "timeMax") : tomorrow;
+      const timeZone = args.timeZone !== undefined ? assertValidTimeZone(args.timeZone) : undefined;
       if (!isLive) {
         return {
           events: [
@@ -192,9 +231,16 @@ export async function invokeAdapter(
           ],
         };
       }
-      const params = new URLSearchParams({ timeMin, timeMax, singleEvents: "true", orderBy: "startTime", maxResults: "20" });
+      const params = new URLSearchParams({
+        timeMin,
+        timeMax,
+        singleEvents: "true",
+        orderBy: "startTime",
+        maxResults: "20",
+        ...(timeZone ? { timeZone } : {}),
+      });
       const res = await proxy<{ items?: { id?: string; summary?: string; start?: { dateTime?: string; date?: string }; end?: { dateTime?: string; date?: string }; htmlLink?: string }[] }>(
-        "google-calendar", `https://www.googleapis.com/calendar/v3/calendars/primary/events?${params}`, "GET",
+        "google-calendar", `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?${params}`, "GET",
       );
       return {
         events: (res.items ?? []).slice(0, 20).map((evt) => ({
@@ -211,15 +257,27 @@ export async function invokeAdapter(
       const summary = asText(args.summary, "event summary", 200);
       const start = asText(args.start, "event start", 64);
       const end = asText(args.end, "event end", 64);
+      const startIsDate = isValidDateOnly(start);
+      const endIsDate = isValidDateOnly(end);
+      if (startIsDate !== endIsDate) {
+        throw new ProviderError(400, "Event start and end must both be dates or both be RFC 3339 timestamps");
+      }
+      const timeZone = args.timeZone !== undefined ? assertValidTimeZone(args.timeZone) : undefined;
+      const startPayload = startIsDate
+        ? { date: start }
+        : { dateTime: assertRfc3339(start, "event start"), ...(timeZone ? { timeZone } : {}) };
+      const endPayload = endIsDate
+        ? { date: end }
+        : { dateTime: assertRfc3339(end, "event end"), ...(timeZone ? { timeZone } : {}) };
       const calendarId = typeof args.calendarId === "string" && args.calendarId.trim()
-        ? (args.calendarId.trim() === "primary" ? "primary" : assertMatch(args.calendarId, /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/, "calendarId"))
-        : "primary";
+        ? assertMatch(args.calendarId, CALENDAR_ID_RE, "calendarId")
+        : args.calendarId !== undefined ? assertMatch(args.calendarId, CALENDAR_ID_RE, "calendarId") : "primary";
       if (!isLive) return { id: "demo-evt-created", calendarId, summary, start, end, demo: true };
       const res = await proxy<{ id?: string; htmlLink?: string }>(
         "google-calendar",
         `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,
         "POST",
-        { summary, start: { dateTime: start }, end: { dateTime: end } },
+        { summary, start: startPayload, end: endPayload },
       );
       if (!res.id) throw new ProviderError(503, "Google Calendar did not confirm event creation");
       return { id: res.id, calendarId, summary, htmlLink: res.htmlLink ?? "" };
@@ -401,10 +459,13 @@ export async function invokeAdapter(
       const threadTs = asText(args.threadTs, "threadTs", 40);
       if (!isLive) return { channel, threadTs, messages: [{ user: "demo", text: "Sample Slack thread message." }] };
       const params = new URLSearchParams({ channel, ts: threadTs, limit: "20" });
-      const res = await proxy<{ ok?: boolean; messages?: { user?: string; text?: string; ts?: string }[] }>(
+      const res = await proxy<{ ok?: boolean; error?: unknown; messages?: { user?: string; text?: string; ts?: string }[] }>(
         "slack", `https://slack.com/api/conversations.replies?${params}`, "GET",
       );
-      if (res.ok === false) throw new ProviderError(503, "Slack could not read the thread");
+      if (res.ok === false) {
+        const code = slackErrorCode(res.error);
+        throw new ProviderError(503, code ? `Slack could not read the thread (${code})` : "Slack could not read the thread");
+      }
       return { channel, threadTs, messages: (res.messages ?? []).slice(0, 20) };
     }
 
@@ -412,10 +473,13 @@ export async function invokeAdapter(
       const channel = assertMatch(args.channel, SLACK_CH_RE, "Slack channel");
       const text = asText(args.text, "Slack message", 3000);
       if (!isLive) return { channel, ts: "1797690000.000100", text, demo: true };
-      const res = await proxy<{ ok?: boolean; ts?: string; channel?: string }>(
+      const res = await proxy<{ ok?: boolean; error?: unknown; ts?: string; channel?: string }>(
         "slack", "https://slack.com/api/chat.postMessage", "POST", { channel, text },
       );
-      if (!res.ok || !res.ts) throw new ProviderError(503, "Slack did not confirm the message");
+      if (!res.ok || !res.ts) {
+        const code = slackErrorCode(res.error);
+        throw new ProviderError(503, code ? `Slack did not confirm the message (${code})` : "Slack did not confirm the message");
+      }
       return { channel: res.channel ?? channel, ts: res.ts };
     }
 
@@ -425,10 +489,10 @@ export async function invokeAdapter(
         return { repo, issues: isLive ? await listNewIssues(proxy, repo, args.after, args.through) : [] };
       }
       if (!isLive) return { repo, issues: [{ number: 1, title: "Demo issue", html_url: `https://github.com/${repo}/issues/1` }] };
-      const res = await proxy<{ number?: number; title?: string; state?: string; html_url?: string }[]>(
+      const res = await proxy<{ number?: number; title?: string; state?: string; html_url?: string; pull_request?: unknown }[]>(
         "github", `https://api.github.com/repos/${repo}/issues?state=open&per_page=15`, "GET",
       );
-      return { repo, issues: (Array.isArray(res) ? res : []).slice(0, 15) };
+      return { repo, issues: (Array.isArray(res) ? res : []).filter((item) => !item?.pull_request).slice(0, 15) };
     }
 
     case "github.issue.create": {
@@ -446,14 +510,20 @@ export async function invokeAdapter(
     case "notion.pages.search": {
       const query = asText(args.query, "Notion query", 200);
       if (!isLive) return { pages: [{ id: "demo-page-1", title: `Meeting notes (${query})`, url: "https://notion.so/demo-page-1" }] };
-      const res = await proxy<{ results?: { id?: string; url?: string }[] }>(
+      const res = await proxy<{ results?: { id?: string; url?: string; properties?: unknown }[] }>(
         "notion",
         "https://api.notion.com/v1/search",
         "POST",
         { query, filter: { value: "page", property: "object" }, page_size: 10 },
         { "Notion-Version": "2022-06-28" },
       );
-      return { pages: (res.results ?? []).slice(0, 10) };
+      return {
+        pages: (res.results ?? []).slice(0, 10).map((page) => ({
+          id: page.id ?? "",
+          url: page.url ?? "",
+          title: extractNotionTitle(page.properties),
+        })),
+      };
     }
 
     case "notion.blocks.append": {

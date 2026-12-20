@@ -1422,3 +1422,21 @@ test("read-only workflow steps retry 429/503 with bounded exponential backoff an
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("resolveWriteRequest preserves Gmail draft recipient and falls back on empty Slack text", async () => {
+  const { resolveWriteRequest } = await import("./workflow-ports.js");
+  expect(resolveWriteRequest({
+    id: "g1", kind: "action", label: "Draft", app: "gmail", capability: "gmail.draft.create",
+    config: { to: "Jane Doe <jane@example.com>", subject: "Reply", body: "Hello" },
+  }, "fallback")).toEqual({
+    destination: "drafts",
+    payload: { to: "Jane Doe <jane@example.com>", subject: "Reply", body: "Hello" },
+  });
+  expect(resolveWriteRequest({
+    id: "s1", kind: "action", label: "Slack", app: "slack", capability: "slack.message.post",
+    config: { channel: "C12345", text: "   " },
+  }, "Summary fallback")).toEqual({
+    destination: "C12345",
+    payload: { channel: "C12345", text: "Summary fallback" },
+  });
+});

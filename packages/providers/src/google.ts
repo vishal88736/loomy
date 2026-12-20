@@ -161,7 +161,28 @@ export class GoogleBroker extends ComposioClient {
       await this.save(owner, id, null);
       throw new ProviderError(409, "Check Google permissions and reconnect this app.", { revoked: true });
     }
-    if (response.status === 403) throw new ProviderError(409, "Check Google permissions and reconnect this app.");
+    if (response.status === 403) {
+      const payload = await response.json().catch(() => undefined) as {
+        error?: { status?: unknown; errors?: { reason?: unknown }[]; message?: unknown };
+      } | undefined;
+      const reasons = new Set((payload?.error?.errors ?? []).map((item) => typeof item.reason === "string" ? item.reason : ""));
+      if (app === "google-drive" && (
+        reasons.has("insufficientFilePermissions") ||
+        reasons.has("appNotAuthorizedToFile") ||
+        reasons.has("fileNotFound") ||
+        reasons.has("insufficientPermissions") ||
+        payload?.error?.status === "PERMISSION_DENIED"
+      )) {
+        throw new ProviderError(409, "Google Drive denied access. Loomy can only modify files created by or explicitly authorized for Loomy.");
+      }
+      if (app === "google-meet") {
+        throw new ProviderError(409, "Google Meet access denied. A Google Workspace account with Meet REST API v2 access is required.");
+      }
+      if (app === "google-chat") {
+        throw new ProviderError(409, "Google Chat access denied. A Google Workspace account with the Chat API enabled and space membership is required.");
+      }
+      throw new ProviderError(409, "Check Google permissions and reconnect this app.");
+    }
     if (!response.ok) {
       const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
       throw new ProviderError(response.status === 429 ? 429 : 503, "Google API request failed", { retryAfterMs });

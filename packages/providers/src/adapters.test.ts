@@ -422,3 +422,138 @@ test("write capabilities fail closed across executeCapability, runWithConnection
     assert.ok(status(403)(caught));
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("Batch 2 adapter regressions: GitHub PR/number, Slides 0-match, Meet OPEN, Calendar, Docs, Sheets Unicode, Gmail, Notion, Slack", async () => {
+  const { RANGE_RE } = await import("./adapter-input.js");
+  assert.equal(RANGE_RE.test("売上!A1"), true);
+  assert.equal(RANGE_RE.test("'Q4 売上'!A1:C10"), true);
+  assert.equal(RANGE_RE.test("Sheet1!A:B"), true);
+  assert.equal(RANGE_RE.test("../etc/passwd!A1"), false);
+  assert.equal(RANGE_RE.test("Sheet1!A1;DROP"), false);
+
+  const dir = await mkdtemp(join(tmpdir(), "loomy-b2-adapters-"));
+  const calls: { app: AppId; url: string; method: string; body?: unknown }[] = [];
+  const drafts: { subject: string; body: string; to?: string }[] = [];
+  let failDocsBatch = false;
+  try {
+    const broker = {
+      startConnection: async (_o: string, app: AppId = "gmail") => ({ providerAccountId: `p-${app}`, connectLink: `https://connect.composio.dev/${app}` }),
+      status: async () => "connected" as const,
+      revoke: async () => {},
+      read: async () => [],
+      createDraft: async (_o: string, _a: string, draft: { subject: string; body: string; to?: string }) => { drafts.push(draft); },
+      proxy: async <T>(_o: string, _a: string, app: AppId, url: string, method: string, body?: unknown): Promise<T> => {
+        calls.push({ app, url, method, body });
+        if (app === "github" && method === "GET") {
+          return [{ number: 1, title: "Issue 1" }, { number: 2, title: "PR 2", pull_request: {} }] as T;
+        }
+        if (app === "github" && method === "PATCH") {
+          return { number: 42, title: "Updated", state: "open", html_url: "https://github.com/acme/app/issues/42" } as T;
+        }
+        if (app === "google-slides") return { presentationId: "pres_1", replies: [{ replaceAllText: {} }] } as T;
+        if (app === "google-meet") return { name: "spaces/meet123", config: { accessType: "OPEN" } } as T;
+        if (app === "google-calendar" && method === "GET") return { items: [] } as T;
+        if (app === "google-calendar" && method === "POST") return { id: "evt_all", htmlLink: "https://cal" } as T;
+        if (app === "google-docs" && method === "GET" && url.includes("bigdoc")) {
+          return { title: "Big", body: { content: [{ paragraph: { elements: [{ textRun: { content: "x".repeat(6000) } }] } }] } } as T;
+        }
+        if (app === "google-docs" && method === "GET" && url.includes("doc_append")) {
+          return { documentId: "doc_append", body: { content: [{ paragraph: { elements: [{ textRun: { content: "Existing line" } }] } }] } } as T;
+        }
+        if (app === "google-docs" && method === "POST" && !url.includes(":batchUpdate")) {
+          return { documentId: failDocsBatch ? "doc_orphan" : "doc_empty", title: "Empty" } as T;
+        }
+        if (app === "google-docs" && url.includes("doc_orphan:batchUpdate")) throw new Error("boom");
+        if (app === "google-docs" && url.includes("doc_append:batchUpdate")) return { documentId: "doc_append", replies: [{}] } as T;
+        if (app === "gmail" && method === "PUT") {
+          return { id: "draft_1", message: { id: "msg_1", labelIds: ["DRAFT"] } } as T;
+        }
+        if (app === "notion") {
+          return { results: [{ id: "12345678-1234-1234-1234-123456789012", url: "https://notion.so/p", properties: { Name: { type: "title", title: [{ plain_text: "Roadmap " }, { plain_text: "2026" }] } } }] } as T;
+        }
+        if (app === "slack" && method === "GET") return { ok: false, error: "not_in_channel" } as T;
+        if (app === "slack" && method === "POST") return { ok: false, error: "channel_not_found" } as T;
+        return {} as T;
+      },
+    };
+    const svc = new ConnectionService(new FixtureStore(dir), broker);
+    const conns = new Map<AppId, string>();
+    for (const app of ["github", "google-slides", "google-meet", "google-calendar", "google-docs", "gmail", "notion", "slack"] as const) {
+      conns.set(app, (await svc.connect("alice", app)).id);
+    }
+    const runApproved = async (app: AppId, capability: CapabilityId, destination: string, payload: Record<string, unknown>) => {
+      const approval = await svc.requestAction("alice", conns.get(app)!, {
+        operationId: `${app}-${capability}-${Math.random()}`, capability, destination, payload, summary: "Test",
+      }, "run-b2");
+      let caught: unknown;
+      let out: unknown;
+      await svc.respondApproval("alice", approval.id, "approve", "run-b2", async (pending, account) => {
+        try { out = await invokeAdapter(svc, "alice", account, pending.capability, payload); }
+        catch (err) { caught = err; throw err; }
+      });
+      if (caught) throw caught;
+      return out;
+    };
+
+    // 1. GitHub PR filter + numeric issueNumber
+    const ghList = await executeCapability(svc, "alice", "github", "github.issues.list", { repo: "acme/app" }) as { issues: { number: number }[] };
+    assert.deepEqual(ghList.issues.map((i) => i.number), [1]);
+    assert.equal((await runApproved("github", "github.issue.update", "acme/app", { repo: "acme/app", issueNumber: 42, title: "Updated" }) as { number: number }).number, 42);
+    for (const bad of [0, -1, "abc", 42.5]) {
+      await assert.rejects(runApproved("github", "github.issue.update", "acme/app", { repo: "acme/app", issueNumber: bad, title: "Updated" }), status(400));
+    }
+
+    // 2. Slides omitted occurrencesChanged -> 0
+    assert.deepEqual(await runApproved("google-slides", "slides.update", "pres_1", { presentationId: "pres_1", find: "missing", replacement: "new" }), {
+      presentationId: "pres_1", find: "missing", replacement: "new", occurrencesChanged: 0, updated: false,
+    });
+
+    // 3. Meet OPEN
+    assert.equal((await runApproved("google-meet", "meet.update", "meet123", { spaceId: "meet123", accessType: "OPEN" }) as { accessType: string }).accessType, "OPEN");
+    await assert.rejects(runApproved("google-meet", "meet.update", "meet123", { spaceId: "meet123", accessType: "PUBLIC" }), status(400));
+
+    // 4. Calendar calendarId/timeZone/RFC3339 + all-day date
+    await assert.rejects(executeCapability(svc, "alice", "google-calendar", "calendar.list", { timeMin: "not-a-date" }), status(400));
+    await executeCapability(svc, "alice", "google-calendar", "calendar.list", {
+      calendarId: "team@example.com", timeMin: "2026-12-20T00:00:00Z", timeMax: "2026-12-21T00:00:00Z", timeZone: "Asia/Kolkata",
+    });
+    const calGetUrl = calls.find((c) => c.app === "google-calendar" && c.method === "GET")!.url;
+    assert.ok(calGetUrl.includes("/calendars/team%40example.com/events"));
+    assert.ok(calGetUrl.includes("timeZone=Asia%2FKolkata"));
+    await runApproved("google-calendar", "calendar.create", "primary", { summary: "Holiday", start: "2026-12-25", end: "2026-12-26" });
+    assert.deepEqual(calls.find((c) => c.app === "google-calendar" && c.method === "POST")!.body, {
+      summary: "Holiday", start: { date: "2026-12-25" }, end: { date: "2026-12-26" },
+    });
+    await assert.rejects(runApproved("google-calendar", "calendar.create", "primary", { summary: "Bad", start: "2026-12-25", end: "2026-12-26T10:00:00Z" }), status(400));
+
+    // 5. Docs truncation, empty create, orphan error context, append newline
+    const big = await executeCapability(svc, "alice", "google-docs", "docs.read", { documentId: "bigdoc" }) as { text: string; truncated?: boolean; totalLength?: number };
+    assert.equal(big.text.length, 5000);
+    assert.equal(big.truncated, true);
+    assert.equal(big.totalLength, 6000);
+    const emptyCreated = await runApproved("google-docs", "docs.create", "new", { title: "Empty", text: "" }) as { documentId: string };
+    assert.equal(emptyCreated.documentId, "doc_empty");
+    assert.equal(calls.some((c) => c.url.includes("doc_empty:batchUpdate")), false);
+    failDocsBatch = true;
+    await assert.rejects(runApproved("google-docs", "docs.create", "new", { title: "Orphan", text: "Hello" }), /doc_orphan/);
+    failDocsBatch = false;
+    await runApproved("google-docs", "docs.update", "doc_append", { documentId: "doc_append", text: "New line" });
+    assert.equal((calls.find((c) => c.url.includes("doc_append:batchUpdate"))!.body as { requests: { insertText: { text: string } }[] }).requests[0].insertText.text, "\nNew line");
+
+    // 7. Gmail draft create with to & update with display-name mailbox
+    await runApproved("gmail", "gmail.draft.create", "drafts", { to: "Jane Doe <jane@example.com>", subject: "Hi", body: "Hello" });
+    assert.equal(drafts[0].to, "Jane Doe <jane@example.com>");
+    await runApproved("gmail", "gmail.draft.update", "drafts", { draftId: "draft_1", to: "Jane Doe <jane@example.com>", subject: "Updated", body: "Body" });
+    await assert.rejects(runApproved("gmail", "gmail.draft.update", "drafts", { draftId: "draft_1", to: "bad@a.com <evil@b.com>", subject: "S", body: "B" }), status(400));
+
+    // 8. Notion title extraction
+    const pages = await executeCapability(svc, "alice", "notion", "notion.pages.search", { query: "Roadmap" }) as { pages: { title: string }[] };
+    assert.equal(pages.pages[0].title, "Roadmap 2026");
+
+    // 9. Slack error code propagation
+    await assert.rejects(executeCapability(svc, "alice", "slack", "slack.thread.read", { channel: "C12345", threadTs: "1.1" }), /not_in_channel/);
+    await assert.rejects(runApproved("slack", "slack.message.post", "C12345", { channel: "C12345", text: "Hi" }), /channel_not_found/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

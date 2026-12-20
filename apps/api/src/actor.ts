@@ -1,4 +1,4 @@
-import { checkIssueTrigger } from "./workflow-issues.js";
+import { checkIssueTrigger, clearRecoveredPollFailure } from "./workflow-issues.js";
 import { deleteTarget, finishDeletion } from "./deletion.js";
 import { isIssueTrigger } from "@loomy/contracts/workflow";
 import { buildWorkflowDraft } from "./workflow-builder.js";
@@ -692,6 +692,8 @@ export const owner = actor({
             }
             return null;
           }
+          // Reset failure-alert dedupe after a clean recovery poll so future outages notify again.
+          clearRecoveredPollFailure(c.state, id, workflowVersion);
           await c.saveState({ immediate: true });
           if (admitted.length) await c.schedule.after(10, "pump");
           return null;
@@ -707,9 +709,15 @@ export const owner = actor({
     },
     pump: async (c) => {
       await expireWorkflowApprovals(c.state, configuredConnections(), c.key[0], c.vars.decidingRuns);
+      // Background workflow approvals (issue triggers and scheduled occurrences) must not lock chat,
+      // while manual workflow runs still keep queued chat follow-ups serialized (preserving F01).
+      const isBackgroundWorkflowTrigger = (runId: string) => {
+        const trigger = c.state.workflowTriggers?.[runId];
+        return Boolean(trigger && (trigger.issue || !trigger.occurrenceId.startsWith("manual-")));
+      };
       const run = c.state.runs.find((candidate) => candidate.status === "queued" && !c.vars.activeBots[candidate.botId] &&
         !c.state.runs.some((other) => other.botId === candidate.botId && (other.status === "running" ||
-          (other.status === "waiting" && (!c.state.workflowTriggers?.[other.id]?.issue || c.vars.decidingRuns[other.id])))));
+          (other.status === "waiting" && (!isBackgroundWorkflowTrigger(other.id) || c.vars.decidingRuns[other.id])))));
       if (!run) return;
       let meter: ReturnType<typeof usageMeter> | undefined;
       const startedAt = Date.now();

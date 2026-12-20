@@ -184,7 +184,10 @@ export async function collaborationActions(
       if (!owner || !repoName || owner === "." || owner === ".." || repoName === "." || repoName === "..") {
         throw new ProviderError(400, "Invalid repo");
       }
-      const issueNumberStr = assertMatch(args.issueNumber, /^[1-9][0-9]{0,9}$/, "issueNumber");
+      const rawIssueNumber = typeof args.issueNumber === "number" && Number.isSafeInteger(args.issueNumber) && args.issueNumber > 0
+        ? String(args.issueNumber)
+        : args.issueNumber;
+      const issueNumberStr = assertMatch(rawIssueNumber, /^[1-9][0-9]{0,9}$/, "issueNumber");
       const issueNumber = Number(issueNumberStr);
       if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
         throw new ProviderError(400, "Invalid issueNumber");

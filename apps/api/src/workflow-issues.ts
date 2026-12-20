@@ -60,3 +60,11 @@ export async function checkIssueTrigger(params: {
   current.checkedAt = Math.max(current.checkedAt, now);
   return admitted;
 }
+
+/** Clear a schedule's failed-poll alert marker after a clean recovery poll so future outages notify again. */
+export function clearRecoveredPollFailure(state: OwnerState, scheduleId: string, workflowVersion: number) {
+  const recovered = state.schedules.find((item) => item.id === scheduleId && item.enabled && item.workflowVersion === workflowVersion);
+  if (recovered && state.runs.some((item) => item.id === recovered.lastRunId && item.status === "failed")) {
+    delete recovered.lastRunId;
+  }
+}

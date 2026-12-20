@@ -138,3 +138,18 @@ test("rejects numeric ratios and common slash phrases as GitHub repositories", a
   expect(requestedIssueRepository("Create a workflow for every new GitHub issue in repo acme/notes to Google Docs.")).toBe("acme/notes");
   expect(requestedIssueRepository("Create a workflow for every new GitHub issue in https://github.com/vishal88736/loomy to Google Docs.")).toBe("vishal88736/loomy");
 });
+
+test("recovery poll clears stale failure-alert lastRunId so later outages alert again", async () => {
+  const { clearRecoveredPollFailure } = await import("./workflow-issues.js");
+  const state = newOwnerState();
+  state.runs.push({ id: "fail-1", botId: "b1", prompt: "Check", createdAt: "", status: "failed" });
+  state.runs.push({ id: "ok-1", botId: "b1", prompt: "Check", createdAt: "", status: "completed" });
+  state.schedules.push({ id: "sched-1", botId: "b1", enabled: true, cron: "*/15 * * * *", timezone: "UTC", prompt: "Watch", workflowId: "wf-1", workflowVersion: 1, lastRunId: "fail-1" });
+  clearRecoveredPollFailure(state, "sched-1", 1);
+  expect(state.schedules[0].lastRunId).toBeUndefined();
+
+  // Keep non-failed lastRunId intact (e.g. a genuine admitted issue run).
+  state.schedules[0].lastRunId = "ok-1";
+  clearRecoveredPollFailure(state, "sched-1", 1);
+  expect(state.schedules[0].lastRunId).toBe("ok-1");
+});

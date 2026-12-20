@@ -47,7 +47,7 @@ async function spawnChild(opts: {
   const apiUrl = await new Promise<string>((resolveUrl, reject) => {
     let buffer = "";
     let stderr = "";
-    const timer = setTimeout(() => reject(new Error(`Child did not start in time. stderr=${stderr}`)), 20_000);
+    const timer = setTimeout(() => reject(new Error(`Child did not start in time. stdout=${buffer.slice(-2000)} stderr=${stderr.slice(-2000)}`)), 20_000);
     proc.stdout?.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       buffer += text;

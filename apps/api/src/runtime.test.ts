@@ -1196,3 +1196,33 @@ test("the durable agent uses only planning tools, saves a draft, then returns to
     provider.mockRestore();
   }
 }, 25_000);
+
+test("chat remains usable while a scheduled workflow approval is pending", async () => {
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "Scheduled unblocked" }));
+  const path = "bots/" + bot.id;
+  await parsed(await request("connections/connect", "POST", { app: "google-docs" }));
+  const wf = await parsed<{ workflow: { id: string } }>(await request(path + "/workflows", "POST", {
+    name: "Scheduled doc",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    nodes: [
+      { id: "trigger", kind: "trigger", label: "Daily 9 AM", config: { cron: "0 9 * * *", timezone: "UTC" } },
+      { id: "gate", kind: "approval", label: "Approve doc", config: {} },
+      { id: "doc", kind: "action", label: "Create doc", app: "google-docs", capability: "docs.create", config: { title: "Draft" } },
+    ],
+    edges: [
+      { id: "e1", from: "trigger", fromOutput: "tick", to: "gate", toInput: "trigger" },
+      { id: "e2", from: "gate", fromOutput: "approved", to: "doc", toInput: "approved" },
+    ],
+  }));
+  const alice = client.owner.getOrCreate(["fixture-alice"]);
+  // Dispatch with a numeric scheduled occurrenceId (matching dispatchOccurrence) rather than a manual run.
+  const wfRun = await alice.runWorkflow(bot.id, wf.workflow.id, 1, "1797690000");
+  if (!wfRun || "conflict" in wfRun) throw new Error("Expected scheduled workflow run");
+  const statusOf = async (runId: string) => (await alice.events(bot.id, runId, 0))?.run.status;
+  await expect.poll(() => statusOf(wfRun.id), { timeout: 5000 }).toBe("waiting");
+  const chat = await parsed<Run>(await request(path + "/runs", "POST", { prompt: "Hello while waiting" }));
+  await expect.poll(() => statusOf(chat.id), { timeout: 5000 }).toBe("completed");
+  expect(await statusOf(wfRun.id)).toBe("waiting");
+  await parsed(await request(path + "/runs/" + wfRun.id + "/cancel", "POST"));
+}, 15_000);

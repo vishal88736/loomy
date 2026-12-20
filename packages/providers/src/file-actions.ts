@@ -1,6 +1,6 @@
 /** Provider requests and receipt checks for file actions. */
 import { ProviderError } from "./store.js";
-import { type AdapterProxy, encodeDraft, ID_RE, RANGE_RE, assertMatch, asText } from "./adapter-input.js";
+import { type AdapterProxy, encodeDraft, ID_RE, normalizeRecipientEmail, RANGE_RE, assertMatch, asText } from "./adapter-input.js";
 
 /** Run only after account and capability checks in invokeAdapter. */
 export async function fileActions(
@@ -12,13 +12,7 @@ export async function fileActions(
   switch (capability) {
     case "gmail.draft.update": {
       const draftId = assertMatch(args.draftId, ID_RE, "draft ID");
-      if (typeof args.to === "string" && /[\x00-\x1F\x7F]/.test(args.to)) {
-        throw new ProviderError(400, "Invalid recipient email");
-      }
-      const to = asText(args.to, "recipient email", 320);
-      if (!/^[A-Za-z0-9.!#$%&'*+\/=?^_`{|}~-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/.test(to)) {
-        throw new ProviderError(400, "Invalid recipient email");
-      }
+      const to = normalizeRecipientEmail(args.to);
       if (typeof args.subject === "string" && /[\x00-\x1F\x7F]/.test(args.subject)) {
         throw new ProviderError(400, "Invalid subject");
       }
@@ -176,6 +170,20 @@ export async function fileActions(
           updated: true,
         };
       }
+      // Check whether the document already has non-empty content so appended text starts on a new line.
+      type DocParagraph = { elements?: { textRun?: { content?: string } }[] };
+      const existing = await proxy<{ body?: { content?: { paragraph?: DocParagraph }[] } } | null>(
+        "google-docs",
+        `https://docs.googleapis.com/v1/documents/${encodeURIComponent(documentId)}`,
+        "GET",
+      );
+      const existingText = (existing?.body?.content ?? [])
+        .flatMap((el) => el.paragraph?.elements?.map((run) => run.textRun?.content ?? "") ?? [])
+        .join("")
+        .replace(/\n$/, "");
+      const insertText = existingText.trim().length > 0 && !existingText.endsWith("\n") && !text.startsWith("\n")
+        ? "\n" + text
+        : text;
       const res = await proxy<{
         documentId?: unknown;
         replies?: unknown;
@@ -189,7 +197,7 @@ export async function fileActions(
             {
               insertText: {
                 endOfSegmentLocation: {},
-                text,
+                text: insertText,
               },
             },
           ],
@@ -379,13 +387,13 @@ export async function fileActions(
         !replaceReceipt ||
         typeof replaceReceipt !== "object" ||
         Array.isArray(replaceReceipt) ||
-        typeof rawOccurrences !== "number" ||
-        !Number.isInteger(rawOccurrences) ||
-        rawOccurrences < 1
+        (rawOccurrences !== undefined &&
+          (typeof rawOccurrences !== "number" || !Number.isInteger(rawOccurrences) || rawOccurrences < 0))
       ) {
         throw new ProviderError(502, "Google Slides did not confirm the text replacement");
       }
-      const occurrencesChanged = rawOccurrences;
+      // Google Slides omits occurrencesChanged when replaceAllText matches 0 occurrences.
+      const occurrencesChanged = rawOccurrences ?? 0;
       return {
         presentationId: res.presentationId,
         find,
@@ -403,17 +411,19 @@ export async function fileActions(
 /** Google creates a blank document first. Fill and verify only that newly issued ID, under the same approval. */
 export async function createDocument(args: Record<string, unknown>, isLive: boolean, proxy: AdapterProxy) {
   const title = asText(args.title, "document title", 200);
-  const source = args.text === undefined ? "" : asText(args.text, "document body", 4000).replace(/\r\n?/g, "\n");
+  if (args.text !== undefined && typeof args.text !== "string") throw new ProviderError(400, "Invalid document body");
+  const trimmedSource = typeof args.text === "string" ? args.text.trim() : "";
+  const source = trimmedSource ? asText(args.text, "document body", 4000).replace(/\r\n?/g, "\n") : "";
   const headings: { startIndex: number; endIndex: number; style: string; line: number }[] = [];
   // Docs ranges count UTF-16 code units, starting immediately after the initial section break.
   let offset = 1;
-  const text = source.split("\n").map((line, index) => {
+  const text = source ? source.split("\n").map((line, index) => {
     const match = /^(#{1,6})[ \t]+(.+)$/.exec(line);
     const content = match?.[2] ?? line;
     if (match) headings.push({ startIndex: offset, endIndex: offset + content.length, style: "HEADING_" + match[1].length, line: index });
     offset += content.length + 1;
     return content;
-  }).join("\n");
+  }).join("\n") : "";
   if (!isLive) return { documentId: "demo-doc-created", title, ...(text ? { text } : {}), demo: true };
   const base = "https://docs.googleapis.com/v1/documents";
   const created = await proxy<{ documentId?: string; title?: string }>("google-docs", base, "POST", { title });
@@ -429,9 +439,14 @@ export async function createDocument(args: Record<string, unknown>, isLive: bool
       updateParagraphStyle: { range: { startIndex, endIndex }, paragraphStyle: { namedStyleType: style }, fields: "namedStyleType" },
     })),
   ];
-  const result = await proxy<{ documentId?: string; replies?: unknown[] }>("google-docs", url + ":batchUpdate", "POST", { requests });
+  let result: { documentId?: string; replies?: unknown[] };
+  try {
+    result = await proxy<{ documentId?: string; replies?: unknown[] }>("google-docs", url + ":batchUpdate", "POST", { requests });
+  } catch {
+    throw new ProviderError(503, `Google Docs created blank document ${documentId} (${receipt.url}), but writing content failed.`);
+  }
   if (result?.documentId !== documentId || result.replies?.length !== requests.length) {
-    throw new ProviderError(503, "Google Docs did not confirm the document content.");
+    throw new ProviderError(503, `Google Docs created document ${documentId} (${receipt.url}), but did not confirm the document content.`);
   }
   type Paragraph = { elements?: { textRun?: { content?: string } }[]; paragraphStyle?: { namedStyleType?: string } };
   const saved = await proxy<{ documentId?: string; body?: { content?: { paragraph?: Paragraph }[] } }>("google-docs", url, "GET");
