@@ -53,6 +53,7 @@ export type CapabilityId =
   | "meet.create"
   | "photos.pick"
   | "photos.get_selection"
+  | "photos.albums.list"
   | "tasks.list"
   | "tasks.create"
   | "contacts.search"
@@ -160,6 +161,8 @@ export type CapabilityDefinition = {
   label: string;
   description: string;
   requiresApproval: boolean;
+  /** Opening an interactive picker needs a person present, even for a read. */
+  interactive?: boolean;
   /** Required string inputs shared by the editor, workflow runner and chat tool. */
   fields?: readonly string[];
   targetField?: string;
@@ -187,6 +190,12 @@ export type Connection = {
   attemptExpiresAt?: string;
   lastError?: string;
 };
+
+/** A revoked or pending grant never hides another connected account for the same app. */
+export function appConnectionStatus(accounts: readonly Pick<Connection, "status">[]) {
+  if (accounts.some(account => account.status === "connected")) return "connected";
+  return accounts.some(account => account.status === "revoked") ? "revoked" : "disconnected";
+}
 
 export type DraftApproval = {
   id: string;
@@ -339,16 +348,17 @@ export const REAL_APPS: readonly AppDefinition[] = [
     id: "google-photos",
     displayName: "Google Photos",
     toolkitSlug: "googlephotos",
-    description: "Read selected photos with Picker. Create albums and rename albums created by Loomy.",
+    description: "Read selected photos with Picker. List, create and rename albums created by Loomy.",
     icon: "googlephotos",
-    requiredScopes: ["https://www.googleapis.com/auth/photospicker.mediaitems.readonly", "https://www.googleapis.com/auth/photoslibrary.appendonly", "https://www.googleapis.com/auth/photoslibrary.edit.appcreateddata"],
+    requiredScopes: ["https://www.googleapis.com/auth/photospicker.mediaitems.readonly", "https://www.googleapis.com/auth/photoslibrary.appendonly", "https://www.googleapis.com/auth/photoslibrary.edit.appcreateddata", "https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata"],
     capabilities: [
       { id: "photos.album.update", app: "google-photos", kind: "write", label: "Rename app-created album", description: "Rename app-created album.", requiresApproval: true, fields: ["albumId", "title"], targetField: "albumId" },
       { id: "photos.album.create", app: "google-photos", kind: "write", label: "Create photo album", description: "Create photo album.", requiresApproval: true, fields: ["title"] },
-      { id: "photos.pick", app: "google-photos", kind: "read", label: "Open photo picker", description: "Create a Google Photos Picker session for user selection.", requiresApproval: false },
+      { id: "photos.pick", app: "google-photos", kind: "read", interactive: true, label: "Open photo picker", description: "Create a Google Photos Picker session for user selection.", requiresApproval: false },
       { id: "photos.get_selection", app: "google-photos", kind: "read", label: "Get selected photos", description: "Retrieve media items selected by the user in the Picker session.", requiresApproval: false },
+      { id: "photos.albums.list", app: "google-photos", kind: "read", label: "List Loomy albums", description: "List up to ten albums created by Loomy. Suitable for recurring checks without a Picker session.", requiresApproval: false },
     ],
-    limitations: "Picker reads selected items. Album edits are limited to albums created by this app. Broad Library listing scopes were retired on March 31, 2025. Web Picker handoff, polling, cancellation, expiry, and selection UI are implemented locally; live Picker API verification is pending R2.",
+    limitations: "Picker sessions are temporary. Scheduled album checks only see albums created by Loomy. Reconnect Google Photos if your connection predates album read access.",
   },
   {
     id: "google-tasks",

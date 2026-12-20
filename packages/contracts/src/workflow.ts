@@ -21,6 +21,59 @@ export function operationFields(id: CapabilityId): readonly string[] {
   return CAPABILITY_BY_ID.get(id)?.fields ?? baseFields[id] ?? [];
 }
 
+const requiredFields: Partial<Record<CapabilityId, readonly string[]>> = {
+  "docs.read": ["documentId"], "sheets.read": ["spreadsheetId", "range"],
+  "slides.read": ["presentationId"], "contacts.search": ["query"],
+  "forms.read": ["formId"], "forms.summarize": ["formId"], "notion.pages.search": ["query"],
+  "slack.thread.read": ["channel", "threadTs"],
+};
+
+// The graph validator also accepts an upstream value for some of these inputs.
+const contextualFields: Partial<Record<CapabilityId, readonly string[]>> = {
+  "drive.search": ["query"], "slack.message.post": ["channel"], "notion.blocks.append": ["pageId"],
+  "github.issues.list": ["repo"], "github.pulls.list": ["repo"], "github.issue.create": ["repo"],
+  "sheets.append": ["spreadsheetId", "range", "values"], "calendar.create": ["start", "end"],
+  "chat.message.create": ["spaceName"], "photos.get_selection": ["sessionId"],
+};
+
+/** The parameters an isolated step needs before it can run. */
+export function requiredOperationFields(id: CapabilityId): readonly string[] {
+  return CAPABILITY_BY_ID.get(id)?.fields ?? requiredFields[id] ?? contextualFields[id] ?? [];
+}
+
+/** Examples of scalar result paths the adapters expose. Indices are zero-based. */
+export const operationOutputs: Record<CapabilityId, readonly string[]> = {
+  "gmail.read": ["messages.0.subject", "messages.0.body"],
+  "gmail.draft.create": ["draftId", "subject"], "gmail.draft.update": ["draftId", "subject"],
+  "drive.search": ["files.0.id", "files.0.name", "files.0.webViewLink"],
+  "drive.create": ["id", "name"], "drive.update": ["id", "name"],
+  "docs.read": ["documentId", "title", "text"], "docs.create": ["documentId", "title", "url"],
+  "docs.update": ["documentId", "text"],
+  "sheets.read": ["spreadsheetId", "range", "values.0.0"], "sheets.append": ["spreadsheetId", "updatedRows"],
+  "sheets.update": ["spreadsheetId", "value"],
+  "slides.read": ["presentationId", "slides.0.title"], "slides.create": ["presentationId", "title"],
+  "slides.update": ["presentationId", "occurrencesChanged"],
+  "calendar.list": ["events.0.id", "events.0.summary", "events.0.start", "events.0.end"],
+  "calendar.create": ["id", "summary"], "calendar.update": ["eventId", "summary"],
+  "meet.read": ["spaceId", "meetingUri"], "meet.create": ["name", "meetingUri"], "meet.update": ["spaceId", "accessType"],
+  "photos.pick": ["sessionId", "pickerUri"], "photos.get_selection": ["items.0.id", "items.0.filename"],
+  "photos.albums.list": ["albums.0.id", "albums.0.title"],
+  "photos.album.create": ["albumId", "title"], "photos.album.update": ["albumId", "title"],
+  "tasks.list": ["tasks.0.id", "tasks.0.title"], "tasks.create": ["id", "title"], "tasks.update": ["taskId", "title"],
+  "contacts.search": ["contacts.0.name", "contacts.0.email", "contacts.0.personId"],
+  "contacts.create": ["personId", "givenName"], "contacts.update": ["personId", "givenName"],
+  "forms.read": ["formId", "questions.0.title"], "forms.summarize": ["summary", "responseCount"],
+  "forms.create": ["formId", "title"], "forms.update": ["formId", "title"],
+  "chat.spaces.list": ["spaces.0.name", "spaces.0.displayName"],
+  "chat.message.create": ["name", "spaceName"], "chat.message.update": ["name", "messageId"],
+  "slack.thread.read": ["messages.0.text"], "slack.message.post": ["channel", "ts"], "slack.message.update": ["channel", "ts"],
+  "github.repos.list": ["repos.0.full_name"], "github.pulls.list": ["pulls.0.number", "pulls.0.title", "pulls.0.html_url"],
+  "github.issues.list": ["issues.0.number", "issues.0.title", "issues.0.html_url"],
+  "github.issue.create": ["number", "html_url"], "github.issue.update": ["number", "title"],
+  "notion.pages.search": ["pages.0.id", "pages.0.title", "pages.0.url"],
+  "notion.blocks.append": ["pageId", "appended"], "notion.block.update": ["blockId", "text"],
+};
+
 /** Parse Google Sheets row values from a JSON array or a single RFC-4180 CSV row. */
 export function parseSheetRowValues(raw: string, options: { preserveEmpty?: boolean } = {}): string[] {
   const trimmed = raw.trim();
@@ -209,6 +262,8 @@ export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): N
       return { inputs: { trigger: "schedule", input: "any" }, outputs: { sessionId: "text", pickerUri: "text", result: "any" } };
     case "photos.get_selection":
       return { inputs: { trigger: "schedule", sessionId: "text", input: "any" }, outputs: { items: "items", photos: "items", result: "any" } };
+    case "photos.albums.list":
+      return { inputs: { trigger: "schedule", input: "any" }, outputs: { albums: "items", result: "any" } };
     case "tasks.list":
       return { inputs: { trigger: "schedule", input: "any" }, outputs: { tasks: "items", items: "items", result: "any" } };
     case "contacts.search":
@@ -301,20 +356,25 @@ export type WorkflowRun = {
   finishedAt?: string;
 };
 
+export type AppConnectionStatuses = Partial<Record<AppId, "connected" | "revoked" | "disconnected">>;
+
 export type WorkflowSnapshot = {
   workflow: Workflow;
   version: WorkflowVersion;
   latestRun?: WorkflowRun;
   missingConnections?: AppId[];
-  connectionStatuses?: Partial<Record<AppId, "connected" | "revoked" | "disconnected">>;
+  connectionStatuses?: AppConnectionStatuses;
   missingInputs?: string[];
 };
 
 // Leave room for a trigger, a summary and a dedicated approval for every app's write.
 export const WORKFLOW_LIMITS = { maxNodes: 32, maxEdges: 40 } as const;
 
+/** Stable identifiers let the editor target inputs even when two steps share a label. */
+export type MissingWorkflowInput = { nodeId: string; fields: string[]; message: string };
+
 export type GraphValidation =
-  | { ok: true; order: string[]; missingInputs: string[] }
+  | { ok: true; order: string[]; missingInputs: string[]; missingFields: MissingWorkflowInput[] }
   | { ok: false; errors: string[] };
 
 /** Validate DAG structure, trigger uniqueness, reachability, limits, capabilities, and required inputs. */
@@ -323,7 +383,7 @@ export function validateWorkflowGraph(
   options: { requireInputs?: boolean } = {},
 ): GraphValidation {
   const errors: string[] = [];
-  const missingInputs: string[] = [];
+  const missingFields: MissingWorkflowInput[] = [];
   const { nodes, edges } = graph;
 
   if (!nodes.length) errors.push("Workflow must have at least one node.");
@@ -335,14 +395,16 @@ export function validateWorkflowGraph(
     if (!node.id || typeof node.id !== "string") errors.push("Every node must have a valid id.");
     else if (nodeById.has(node.id)) errors.push(`Duplicate node id: ${node.id}`);
     else nodeById.set(node.id, node);
-
+  }
+  for (const node of nodes) {
+    const need = (fields: string[], message: string) => missingFields.push({ nodeId: node.id, fields, message });
     if (!node.label?.trim()) errors.push(`Node ${node.id} must have a label.`);
     if (node.kind === "trigger" && node.config.event !== undefined) {
       if (!isIssueTrigger(node) || node.app !== "github" || node.capability !== "github.issues.list") {
         errors.push("Unknown event trigger or mismatched app.");
       }
       if (!graph.cron || !graph.timezone) errors.push("An issue trigger needs a polling schedule.");
-      if (!isGitHubRepository(node.config.repo)) missingInputs.push("GitHub repository for new issues");
+      if (!isGitHubRepository(node.config.repo)) need(["repo"], "GitHub repository for new issues");
     }
     if (node.kind === "action") {
       if (!node.capability || !CAPABILITY_BY_ID.has(node.capability)) {
@@ -354,56 +416,50 @@ export function validateWorkflowGraph(
         } else if (node.app !== cap.app) {
           errors.push(`Node ${node.id} capability ${node.capability} does not match app ${node.app}.`);
         }
-        const required: Partial<Record<CapabilityId, string[]>> = {
-          "docs.read": ["documentId"], "sheets.read": ["spreadsheetId", "range"],
-          "slides.read": ["presentationId"], "contacts.search": ["query"],
-          "forms.read": ["formId"], "forms.summarize": ["formId"], "notion.pages.search": ["query"],
-          "slack.thread.read": ["channel", "threadTs"],
-        };
-        for (const field of cap.fields ?? required[node.capability] ?? []) {
+        for (const field of cap.fields ?? requiredFields[node.capability] ?? []) {
           if (field === "repo" && node.app === "github") continue;
           const value = node.config[field];
-          if (typeof value !== "string" || !value.trim()) missingInputs.push(`${field} for "${node.label}"`);
+          if (typeof value !== "string" || !value.trim()) need([field], `${field} for "${node.label}"`);
         }
         // Check explicit parameters before activating scheduled/live runs.
         const hasDynamicDriveInput = node.capability === "drive.search" && edges.some(
           (edge) => edge.to === node.id && (edge.toInput === "events" || edge.toInput === "query"),
         );
         if (node.capability === "drive.search" && !hasDynamicDriveInput && !String(node.config.query ?? "").trim()) {
-          missingInputs.push(`Drive search query for "${node.label}"`);
+          need(["query"], `Drive search query for "${node.label}"`);
         }
         if (node.capability === "slack.message.post" && !String(node.config.channel ?? "").trim()) {
-          missingInputs.push(`Slack channel ID for "${node.label}"`);
+          need(["channel"], `Slack channel ID for "${node.label}"`);
         }
         if (node.capability === "notion.blocks.append" && !String(node.config.pageId ?? "").trim()) {
-          missingInputs.push(`Notion page ID for "${node.label}"`);
+          need(["pageId"], `Notion page ID for "${node.label}"`);
         }
         const hasDynamicRepoInput = (node.capability === "github.issues.list" || node.capability === "github.pulls.list") &&
           edges.some((edge) => edge.to === node.id && nodeById.get(edge.from)?.capability === "github.repos.list");
         if (node.app === "github" && node.capability !== "github.repos.list" && !hasDynamicRepoInput && !isGitHubRepository(node.config.repo)) {
-          missingInputs.push('GitHub repository for "' + node.label + '" (enter the actual owner and repository)');
+          need(["repo"], 'GitHub repository for "' + node.label + '" (enter the actual owner and repository)');
         }
         if (node.capability === "sheets.append") {
-          if (!String(node.config.spreadsheetId ?? "").trim()) missingInputs.push(`Sheets spreadsheet ID for "${node.label}"`);
-          if (!String(node.config.range ?? "").trim()) missingInputs.push(`Sheets range for "${node.label}"`);
+          if (!String(node.config.spreadsheetId ?? "").trim()) need(["spreadsheetId"], `Sheets spreadsheet ID for "${node.label}"`);
+          if (!String(node.config.range ?? "").trim()) need(["range"], `Sheets range for "${node.label}"`);
           const approvalUpstream = edges.filter((edge) => edge.to === node.id).map((edge) => edge.from);
           const hasUpstreamData = approvalUpstream.some((gateId) =>
             edges.some((edge) => edge.to === gateId && nodeById.get(edge.from)?.kind !== "trigger"),
           );
           if (!hasUpstreamData && (!Array.isArray(node.config.values) || node.config.values.length === 0)) {
-            missingInputs.push(`Sheets row values for "${node.label}"`);
+            need(["values"], `Sheets row values for "${node.label}"`);
           }
         }
         if (node.capability === "calendar.create" && (!String(node.config.start ?? "").trim() || !String(node.config.end ?? "").trim())) {
-          missingInputs.push(`Calendar start/end times for "${node.label}"`);
+          need(["start", "end"].filter(field => !String(node.config[field] ?? "").trim()), `Calendar start/end times for "${node.label}"`);
         }
         if (node.capability === "chat.message.create" && !String(node.config.spaceName ?? node.config.space ?? node.config.spaceId ?? "").trim()) {
-          missingInputs.push(`Google Chat space ID for "${node.label}"`);
+          need(["spaceName"], `Google Chat space ID for "${node.label}"`);
         }
         if (node.capability === "photos.get_selection") {
           const hasPickerUpstream = edges.some((edge) => edge.to === node.id && nodeById.get(edge.from)?.capability === "photos.pick");
           if (!hasPickerUpstream && !String(node.config.sessionId ?? "").trim()) {
-            missingInputs.push(`Photos Picker session ID for "${node.label}" (select photos with Google Photos Picker first)`);
+            need(["sessionId"], `Photos Picker session ID for "${node.label}" (select photos with Google Photos Picker first)`);
           }
         }
       }
@@ -486,6 +542,7 @@ export function validateWorkflowGraph(
     }
   }
 
+  const missingInputs = missingFields.map(item => item.message);
   if (options.requireInputs && missingInputs.length) {
     for (const item of missingInputs) errors.push(`Missing required input: ${item}`);
   }
@@ -527,7 +584,7 @@ export function validateWorkflowGraph(
 
   const references = validateReferences(nodes, order, incoming);
   if (references.length) return { ok: false, errors: references };
-  return { ok: true, order, missingInputs };
+  return { ok: true, order, missingInputs, missingFields };
 }
 
 export const WORKFLOW_INPUT_LIMITS = {

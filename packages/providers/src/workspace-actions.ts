@@ -1,10 +1,10 @@
 /** Provider requests and receipt checks for workspace actions. */
 import { ProviderError } from "./store.js";
-import { type AdapterProxy, CALENDAR_ID_RE, ID_RE, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
+import { type AdapterProxy, CALENDAR_ID_RE, ID_RE, LOOMY_ALBUMS_URL, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
 
 /** Run only after account and capability checks in invokeAdapter. */
 export async function workspaceActions(
-  capability: "calendar.update" | "meet.read" | "meet.update" | "photos.album.create" | "photos.album.update" | "tasks.update" | "contacts.create" | "contacts.update",
+  capability: "calendar.update" | "meet.read" | "meet.update" | "photos.albums.list" | "photos.album.create" | "photos.album.update" | "tasks.update" | "contacts.create" | "contacts.update",
   args: Record<string, unknown>,
   isLive: boolean,
   proxy: AdapterProxy,
@@ -112,6 +112,19 @@ export async function workspaceActions(
         ...(typeof result.meetingCode === "string" ? { meetingCode: result.meetingCode } : {}),
         ...(typeof result.meetingUri === "string" ? { meetingUri: result.meetingUri } : {}),
       };
+    }
+
+    case "photos.albums.list": {
+      if (!isLive) return { demo: true, albums: [{ id: "demo_album", title: "Demo project album" }] };
+      const response = await proxy<{ albums?: { id?: string; title?: string }[] }>("google-photos", LOOMY_ALBUMS_URL, "GET");
+      if (!response || (response.albums !== undefined && !Array.isArray(response.albums))) {
+        throw new ProviderError(502, "Google Photos returned an invalid album list.");
+      }
+      // Keep provider URLs and cover images out of the model context and the run journal.
+      return { albums: (response.albums ?? []).slice(0, 10).map(album => {
+        if (typeof album?.id !== "string" || !album.id) throw new ProviderError(502, "Google Photos returned an invalid album.");
+        return { id: album.id, title: typeof album.title === "string" ? album.title.slice(0, 500) : "" };
+      }) };
     }
 
     case "photos.album.create": {

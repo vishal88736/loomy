@@ -405,10 +405,16 @@ test("F06: verifyCallback rechecks expiry after async status lookup without brea
   }
 });
 
-test("Photos Library access is limited to album creation and title changes", () => {
+test("Photos Library access is limited to the bounded app album list, album creation and title changes", () => {
   const target = new URL("https://photoslibrary.googleapis.com/v1/albums");
   assert.equal(allowedAlbumRequest("google-photos", target, "POST"), true);
   assert.equal(allowedAlbumRequest("google-photos", target, "GET"), false);
+  const list = new URL(target.href + "?pageSize=10&excludeNonAppCreatedData=true");
+  assert.equal(allowedAlbumRequest("google-photos", list, "GET"), true);
+  assert.equal(allowedAlbumRequest("google-drive", list, "GET"), false);
+  assert.equal(allowedAlbumRequest("google-photos", list, "POST"), false);
+  list.searchParams.set("excludeNonAppCreatedData", "false");
+  assert.equal(allowedAlbumRequest("google-photos", list, "GET"), false);
   const title = new URL(target.href + "/album_1?updateMask=title");
   assert.equal(allowedAlbumRequest("google-photos", title, "PATCH"), true);
   assert.equal(allowedAlbumRequest("google-drive", title, "PATCH"), false);

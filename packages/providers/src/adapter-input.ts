@@ -6,6 +6,8 @@ import { isGitHubRepository } from "@loomy/contracts/apps";
 export type AdapterProxy = <T>(app: AppId, url: string, method: "GET" | "POST" | "PATCH" | "PUT", body?: unknown, headers?: Record<string, string>) => Promise<T>;
 
 export const ID_RE = /^[A-Za-z0-9_-]{3,128}$/;
+/** Fixed first page of app-created albums. Neither the model nor the owner supplies a URL. */
+export const LOOMY_ALBUMS_URL = "https://photoslibrary.googleapis.com/v1/albums?pageSize=10&excludeNonAppCreatedData=true";
 export const CALENDAR_ID_RE = /^(?:primary|[A-Za-z0-9_-]{3,128}|[A-Za-z0-9._%+#-]{1,128}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63})$/;
 export const RANGE_RE = /^(?:'(?:[^'\x00-\x1f/\\]|''){1,100}'|[\p{L}\p{M}\p{N} _-]{1,64})!(?:[A-Za-z]{1,3}[1-9][0-9]{0,6}(?::[A-Za-z]{1,3}[1-9][0-9]{0,6})?|[A-Za-z]{1,3}:[A-Za-z]{1,3})$/u;
 export const SLACK_CH_RE = /^[CGD][A-Z0-9]{4,32}$/;

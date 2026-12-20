@@ -349,3 +349,41 @@ test("GoogleBroker returns context-aware 403 error messages without wiping grant
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("unattended Photos reads use only app-created albums and stay separate from temporary Picker sessions", async () => {
+  const { executeCapability } = await import("./adapters.js");
+  const dir = await mkdtemp(join(tmpdir(), "loomy-google-albums-"));
+  const store = new FixtureStore(dir);
+  const settings = { client: "test", secret: "test", origin: "https://example.org", encryptionKey: Buffer.alloc(32, 23) };
+  const app = REAL_APPS.find(a => a.id === "google-photos")!;
+  let denied = false;
+  const calls: string[] = [];
+  const broker = new GoogleBroker("broker", store, settings, async (url, options) => {
+    if (String(url) === "https://oauth2.googleapis.com/token") {
+      return Response.json({ access_token: "test", refresh_token: "test", expires_in: 3600, scope: app.requiredScopes.join(" ") });
+    }
+    calls.push(options?.method + " " + String(url));
+    if (denied) return Response.json({}, { status: 403 });
+    return Response.json({ albums: Array.from({ length: 12 }, (_, i) => ({
+      id: "album_" + i, title: "Sample " + i, coverPhotoBaseUrl: "sensitive", productUrl: "sensitive",
+    })) });
+  });
+  const service = new ConnectionService(store, broker);
+  try {
+    const link = await service.connect("owner", "google-photos");
+    const consent = new URL(link.connectLink!);
+    assert.ok(consent.searchParams.get("scope")!.split(" ").includes("https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata"));
+    await service.completeGoogle("owner", consent.searchParams.get("state")!, "test");
+    const read = (owner: string) => executeCapability(service, owner, "google-photos", "photos.albums.list", {});
+    await assert.rejects(read("someone-else"), /Connect/);
+    const result = await read("owner") as { albums: { id: string; title: string }[] };
+    assert.deepEqual(calls, ["GET https://photoslibrary.googleapis.com/v1/albums?pageSize=10&excludeNonAppCreatedData=true"]);
+    assert.equal(result.albums.length, 10);
+    assert.deepEqual(result.albums[0], { id: "album_0", title: "Sample 0" });
+    denied = true;
+    await assert.rejects(read("owner"), /Reconnect Google Photos/);
+    assert.equal((await service.get("owner", link.id)).status, "connected");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

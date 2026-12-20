@@ -107,7 +107,7 @@ test("F09: installCapabilityTools registers typed tools for all 15 apps (reads f
     "sheets_read_range", "sheets_request_append",
     "slides_read_presentation", "slides_request_create",
     "meet_request_space",
-    "photos_open_picker", "photos_get_selection",
+    "photos_open_picker", "photos_get_selection", "photos_list_albums",
     "tasks_list", "tasks_request_create",
     "contacts_search",
     "forms_read", "forms_summarize",
@@ -158,6 +158,11 @@ test("F09: registered Photos tools open and retrieve the exact same session sele
     });
     const openTool = tools.find((t) => t.name === "photos_open_picker")!;
     const selectTool = tools.find((t) => t.name === "photos_get_selection")!;
+    const albumsTool = tools.find(t => t.name === "photos_list_albums")!;
+    const reply = await albumsTool.execute({} as never, {} as never, {} as never) as { output: { text: string }[] };
+    expect(JSON.parse(reply.output[0].text)).toMatchObject({
+      untrustedExternalData: true, source: "google-photos", data: { albums: [{ title: "Demo project album" }] },
+    });
 
     const opened = await openTool.execute({} as never, {} as never, {} as never) as { output: { text: string }[] };
     const openedPayload = JSON.parse(opened.output[0].text) as {

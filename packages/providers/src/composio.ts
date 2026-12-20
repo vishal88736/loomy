@@ -1,13 +1,14 @@
 import type { AppId, ConnectionState } from "@loomy/contracts";
 import { APP_BY_ID } from "@loomy/contracts/apps";
 import type { AccountBroker } from "./connections.js";
-import { encodeDraft } from "./adapter-input.js";
+import { encodeDraft, LOOMY_ALBUMS_URL } from "./adapter-input.js";
 import { parseRetryAfterMs, ProviderError } from "./store.js";
 
-/** Permit only the two app-owned album operations outside the Picker origin. */
+/** Permit only the bounded list, create and rename requests for app-created albums. */
 export function allowedAlbumRequest(app: AppId, url: URL, method: string) {
   if (app !== "google-photos" || url.origin !== "https://photoslibrary.googleapis.com" || url.hash) return false;
-  return (method === "POST" && url.pathname === "/v1/albums" && !url.search) ||
+  return (method === "GET" && url.href === LOOMY_ALBUMS_URL) ||
+    (method === "POST" && url.pathname === "/v1/albums" && !url.search) ||
     (method === "PATCH" && /^\/v1\/albums\/[A-Za-z0-9_-]{3,128}$/.test(url.pathname) && url.search === "?updateMask=title");
 }
 

@@ -424,7 +424,7 @@ export async function createDocument(args: Record<string, unknown>, isLive: bool
     offset += content.length + 1;
     return content;
   }).join("\n") : "";
-  if (!isLive) return { documentId: "demo-doc-created", title, ...(text ? { text } : {}), demo: true };
+  if (!isLive) return { documentId: "demo-doc-created", url: "https://example.invalid/document/d/demo-doc-created/edit", title, ...(text ? { text } : {}), demo: true };
   const base = "https://docs.googleapis.com/v1/documents";
   const created = await proxy<{ documentId?: string; title?: string }>("google-docs", base, "POST", { title });
   if (!created?.documentId || !ID_RE.test(created.documentId)) throw new ProviderError(503, "Google Docs did not confirm creation");

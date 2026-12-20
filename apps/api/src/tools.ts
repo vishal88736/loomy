@@ -268,6 +268,13 @@ export function installCapabilityTools(registry: ReturnType<typeof createRegistr
   if (enabled.has("google-photos")) {
     tools.push(
       defineTool({
+        name: "photos_list_albums",
+        description: "List up to ten albums created by Loomy. No personal library access.",
+        parameters: obj({}),
+        replay: "safe",
+        execute: () => readTool("google-photos", "photos.albums.list")({}),
+      }),
+      defineTool({
         name: "photos_open_picker",
         description: "Create a Google Photos Picker session so the user can explicitly select photos.",
         parameters: obj({}),

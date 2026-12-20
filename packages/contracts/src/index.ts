@@ -33,6 +33,7 @@ export type {
   Workflow,
   StepRun,
   WorkflowRun,
+  AppConnectionStatuses,
   WorkflowSnapshot,
   WorkflowDraftBody,
   WorkflowDraftInput,

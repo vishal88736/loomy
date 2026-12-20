@@ -117,6 +117,7 @@ export async function invokeAdapter(
     case "calendar.update":
     case "meet.read":
     case "meet.update":
+    case "photos.albums.list":
     case "photos.album.create":
     case "photos.album.update":
     case "tasks.update":
@@ -144,7 +145,7 @@ export async function invokeAdapter(
         const draftId = created && typeof created.id === "string" && created.id.trim() ? created.id.trim() : undefined;
         return { created: true, ...(draftId ? { draftId } : {}), subject, ...(to ? { to } : {}) };
       }
-      return { created: true, demo: true, subject, ...(to ? { to } : {}) };
+      return { created: true, demo: true, draftId: "demo_draft_1", subject, ...(to ? { to } : {}) };
     }
 
     case "drive.search": {
@@ -384,7 +385,7 @@ export async function invokeAdapter(
 
     case "contacts.search": {
       const query = asText(args.query, "contact query", 120);
-      if (!isLive) return { contacts: [{ name: "Demo Contact", email: "demo@example.com" }] };
+      if (!isLive) return { contacts: [{ personId: "demo_contact_1", name: "Demo Contact", email: "demo@example.com" }] };
       const params = new URLSearchParams({ query, readMask: "names,emailAddresses", pageSize: "10" });
       const res = await proxy<{ results?: { person?: { resourceName?: string; names?: { displayName?: string }[]; emailAddresses?: { value?: string }[] } }[] }>(
         "google-contacts", `https://people.googleapis.com/v1/people:searchContacts?${params}`, "GET",

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import type { AppId, CapabilityId, WorkflowDraftBody } from "@loomy/contracts";
 import { REAL_APPS } from "@loomy/contracts/apps";
+import { operationOutputs } from "@loomy/contracts/workflow";
 import { ConnectionService, FixtureStore, invokeAdapter } from "@loomy/providers";
 import { newOwnerState } from "./state.js";
 import { createWorkflow, decideWorkflowGate, executeWorkflowRun } from "./workflows.js";
@@ -474,7 +475,7 @@ test("all catalog operations compile into runnable drafts with one explicit appr
       "gmail.read": {}, "docs.read": { documentId: "doc_123" },
       "sheets.read": { spreadsheetId: "sheet_123", range: "Sheet1!A1" },
       "slides.read": { presentationId: "slides_123" }, "calendar.list": {},
-      "meet.read": { spaceId: "abc" }, "photos.get_selection": { sessionId: picker.sessionId },
+      "meet.read": { spaceId: "abc" }, "photos.get_selection": { sessionId: picker.sessionId }, "photos.albums.list": {},
       "tasks.list": { taskListId: "@default" }, "forms.read": { formId: "form_123" },
       "chat.spaces.list": {}, "slack.thread.read": { channel: "C01234ABC", threadTs: "12345.123456" },
       "github.repos.list": {}, "github.pulls.list": { repo: "acme/project" },
@@ -501,7 +502,13 @@ test("all catalog operations compile into runnable drafts with one explicit appr
         }
         expect(run.status, cap.id + " " + (run.steps.find(s => s.error)?.error ?? "")).toBe("completed");
         expect(run.steps.at(-1), cap.id).toMatchObject({ status: "completed", attempt: 1 });
-        expect(run.steps.at(-1)?.output, cap.id).toBeDefined();
+        const result = run.steps.at(-1)?.output;
+        expect(result, cap.id).toBeDefined();
+        for (const path of operationOutputs[cap.id]) {
+          const value = path.split(".").reduce<unknown>((object, key) =>
+            object && typeof object === "object" ? (object as Record<string, unknown>)[key] : undefined, result);
+          expect.soft(["string", "number", "boolean"], cap.id + " output " + path).toContain(typeof value);
+        }
       }
     }
   } finally { await rm(dir, { recursive: true, force: true }); }

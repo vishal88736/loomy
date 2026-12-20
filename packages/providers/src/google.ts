@@ -178,6 +178,9 @@ export class GoogleBroker extends ComposioClient {
       if (app === "google-meet") {
         throw new ProviderError(409, "Google Meet access denied. A Google Workspace account with Meet REST API v2 access is required.");
       }
+      if (app === "google-photos" && method === "GET" && allowedAlbumRequest(app, target, method)) {
+        throw new ProviderError(409, "Reconnect Google Photos and grant read access to albums created by Loomy.");
+      }
       if (app === "google-chat") {
         throw new ProviderError(409, "Google Chat access denied. A Google Workspace account with the Chat API enabled and space membership is required.");
       }
