@@ -17,39 +17,15 @@ Loomy is an open source Grok Bot / Muse alternative built on [Rivet](https://riv
 
 ## Data flow
 
-The pilot follows [deploy/compose.production.yaml](deploy/compose.production.yaml), [infra/pilot.yaml](infra/pilot.yaml), and [apps/api/src/server.ts](apps/api/src/server.ts).
+![Loomy data flow from CloudFront through Caddy, the API and Rivet to Bedrock, connected apps and storage](docs/chat-data-flow.svg)
 
-```mermaid
-flowchart LR
-  User["Browser / PWA"] -->|HTTPS| CF["CloudFront"]
-  subgraph EC2["EC2 host (EBS /srv/loomy/state)"]
-    Caddy["Caddy"] --> Web["Web (Next.js)"]
-    Caddy --> API["API (:3001)"]
-    API --> Rivet["Rivet engine (:6420)"]
-    Rivet --> Actor["Owner actor and scheduled runs"]
-    Actor --> State["Actor SQLite on EBS"]
-  end
-  CF -->|"HTTP :80"| Caddy
-  Web --> Cognito["Cognito / Google sign-in"]
-  API --> Cognito
-  API --> DDB["DynamoDB (users)"]
-  Actor --> Bedrock["Amazon Bedrock (chat)"]
-  API -.->|"optional"| Sarvam["Sarvam (dictation)"]
-  Actor -.->|"optional"| Tavily["Tavily (search)"]
-  API -.->|"consent pending"| Google["Direct Google OAuth"]
-  API -.->|"brokered accounts"| Composio["Composio (Slack, GitHub, Notion, legacy)"]
-  API --> Browser["AgentCore Browser"]
-  Rivet --> S3R["S3 (rivet/*)"]
-  API --> S3A["S3 (loomy/artifacts/*)"]
-  Browser --> S3Rec["S3 (loomy/recordings/*)"]
-  EC2 --> Ops["Secrets Manager, SSM, CloudWatch Logs"]
-```
+[Open full size](docs/chat-data-flow.svg) · [Edit in Excalidraw](docs/chat-data-flow.excalidraw)
 
 CloudFront terminates HTTPS and forwards requests to Caddy over HTTP on port 80. Cognito handles sign-in and DynamoDB stores user records. The API streams run events back to the browser. Rivet manages durable actor state and wakes scheduled work. Bedrock handles chat. Setting `SARVAM_DICTATION_API_KEY` enables voice input independently of the chat model, and `TAVILY_API_KEY` enables web search.
 
 Signing in with Google does not grant access to Google apps. New connections need [direct OAuth setup](deploy/README.md#direct-google-app-connections) and separate consent. Live verification still requires registering the callback and connecting a test account. Composio continues to serve Slack, GitHub, Notion and existing brokered accounts.
 
-The earlier Supabase and Sarvam chat design is archived as an [SVG](docs/chat-data-flow.svg) and an [editable Excalidraw file](docs/chat-data-flow.excalidraw).
+See the [production services](deploy/compose.production.yaml), [pilot infrastructure](infra/pilot.yaml) and [API configuration](apps/api/src/server.ts).
 
 ## Run locally
 
