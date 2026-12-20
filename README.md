@@ -36,6 +36,15 @@ Most AI chatbots lose momentum the moment you refresh or close the tab. Loomy ru
 - Gate every write or edit behind its own approval card displaying upstream outputs and target destination before execution.
 - Switch seamlessly to a keyboard-accessible ordered step list on mobile screens.
 
+#### Create a Google Doc for each new GitHub issue
+
+1. Connect **GitHub** and **Google Docs** in Apps. In chat, ask *“Create a workflow to make a Google Doc with headings for each new GitHub issue.”*
+2. Paste the repository URL when prompted. Check the repository and the **Create document** step on the latest card. Edit the title and body if needed, then save. Lines starting with `# ` or `## ` become headings. Use `{{trigger.title}}`, `{{trigger.body}}`, `{{trigger.number}}` and `{{trigger.url}}` for issue details.
+3. Select **Activate**. Loomy checks every 15 minutes by default. **Check now** runs the same check immediately. Only issues created after activation qualify. Editing an older issue or opening a pull request does not trigger a document.
+4. Review each proposed document in chat. Approve to create it or deny to skip it. A successful write includes a link after Loomy verifies the content. If the outcome is uncertain, check the destination before retrying.
+
+**Delete workflow** removes all versions of one workflow and stops its schedules. **Delete bot** in the sidebar removes that bot's chat, uploaded images, workflows and schedules. Each action has a separate confirmation. Items in connected apps stay intact.
+
 ### Scheduling & Background Runs
 - Create, pause, resume, update, and inspect recurring timezone-aware schedules through chat and the schedule panel.
 - Execute schedules via native Rivet Actor cron with durable occurrence deduplication so duplicate wake-ups never trigger duplicate runs or writes.
