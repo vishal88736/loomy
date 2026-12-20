@@ -317,6 +317,36 @@ export async function collaborationActions(
   }
 }
 
+/** GitHub mixes pull requests into issue pages. Apply the result limit to actual issues. */
+export async function listOpenIssues(proxy: AdapterProxy, repo: string) {
+  type Row = { number: number; title: string; state?: string; html_url?: string; body?: string | null; pull_request?: unknown };
+  const issues = new Map<number, Row>();
+  const pageSize = 100;
+  for (let page = 1; page <= 5; page++) {
+    const url = `https://api.github.com/repos/${repo}/issues?state=open&per_page=${pageSize}&page=${page}`;
+    const rows = await proxy<Row[]>("github", url, "GET");
+    if (!Array.isArray(rows)) throw new ProviderError(503, "GitHub returned an invalid issue list.");
+    for (const item of rows) {
+      if (item?.pull_request) continue;
+      if (!Number.isSafeInteger(item?.number) || item.number <= 0 || typeof item.title !== "string") {
+        throw new ProviderError(503, "GitHub returned incomplete issue details.");
+      }
+      issues.set(item.number, {
+        number: item.number,
+        title: item.title,
+        state: item.state ?? "open",
+        html_url: item.html_url ?? "",
+        ...(typeof item.body === "string" && item.body.trim() ? { body: item.body.trim().slice(0, 1000) } : {}),
+      });
+      if (issues.size === 15) return [...issues.values()];
+    }
+    if (rows.length < pageSize) return [...issues.values()];
+  }
+  // A bounded scan containing only pull requests cannot establish that there are no issues.
+  if (!issues.size) throw new ProviderError(409, "Only pull requests appeared in the first 500 results. Check GitHub for older issues.");
+  return [...issues.values()];
+}
+
 /** GitHub's since filter includes edited issues and pull requests. Enforce the creation window locally. */
 export async function listNewIssues(proxy: AdapterProxy, repo: string, after: number, through: number) {
   if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(through) || through < after) {

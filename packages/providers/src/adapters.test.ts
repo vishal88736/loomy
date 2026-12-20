@@ -11,6 +11,51 @@ import { FixtureStore, ProviderError } from "./store.js";
 
 const status = (code: number) => (error: unknown) => error instanceof ProviderError && error.status === code;
 
+test("GitHub open issues remain visible when pull requests fill the first page", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-issue-pages-"));
+  try {
+    const pulls = Array.from({ length: 100 }, (_, i) => ({ number: 200 - i, title: "PR", pull_request: {} }));
+    const issues = Array.from({ length: 16 }, (_, i) => ({ number: 100 - i, title: "Bug " + i }));
+    let source: unknown[] | null = [...pulls, ...issues];
+    const pages: number[] = [];
+    const broker = new ComposioClient("test", async (_request, init) => {
+      const { endpoint, method } = JSON.parse(String(init?.body));
+      const url = new URL(endpoint);
+      assert.equal(method, "GET");
+      assert.equal(url.pathname, "/repos/acme/app/issues");
+      assert.equal(url.searchParams.get("state"), "open");
+      const page = Number(url.searchParams.get("page") ?? 1);
+      const size = Number(url.searchParams.get("per_page"));
+      pages.push(page);
+      const rows = source?.slice((page - 1) * size, page * size) ?? { error: "bad listing" };
+      return Response.json({ status: 200, data: rows });
+    });
+    broker.startConnection = async () => ({ providerAccountId: "id", connectLink: "https://connect.composio.dev/github" });
+    broker.status = async () => "connected";
+    const service = new ConnectionService(new FixtureStore(dir), broker);
+    await service.connect("alice", "github");
+    const list = () => executeCapability(service, "alice", "github", "github.issues.list", { repo: "acme/app" }) as Promise<{ issues: { number: number }[] }>;
+    const result = await list();
+    assert.deepEqual(result.issues.map(issue => issue.number), issues.slice(0, 15).map(issue => issue.number));
+    assert.deepEqual(pages.splice(0), [1, 2]);
+    source = [...issues, ...pulls];
+    assert.equal((await list()).issues.length, 15);
+    assert.deepEqual(pages.splice(0), [1]);
+    source = pulls.slice(0, 12);
+    assert.deepEqual((await list()).issues, []);
+    assert.deepEqual(pages.splice(0), [1]);
+    source = Array(5).fill(pulls).flat();
+    await assert.rejects(list(), status(409));
+    assert.deepEqual(pages.splice(0), [1, 2, 3, 4, 5]);
+    source = null;
+    await assert.rejects(list(), status(503));
+    source = [{ number: 1 }];
+    await assert.rejects(list(), status(503));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("GitHub example repositories never reach an adapter or an approval", async () => {
   const dir = await mkdtemp(join(tmpdir(), "loomy-github-target-"));
   try {

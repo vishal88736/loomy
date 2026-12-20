@@ -4,7 +4,7 @@ import { CAPABILITY_BY_ID, validatePhotoPickerUri } from "@loomy/contracts/apps"
 import { assertApprovedExecution, type ConnectionService, type StoredAccount } from "./connections.js";
 import { createDocument, fileActions } from "./file-actions.js";
 import { workspaceActions } from "./workspace-actions.js";
-import { collaborationActions, listNewIssues } from "./collaboration-actions.js";
+import { collaborationActions, listNewIssues, listOpenIssues } from "./collaboration-actions.js";
 import { ProviderError } from "./store.js";
 
 import { assertRfc3339, CALENDAR_ID_RE, ID_RE, isValidDateOnly, normalizeRecipientEmail, RANGE_RE, SLACK_CH_RE, requireRepository, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
@@ -575,22 +575,7 @@ export async function invokeAdapter(
         return { repo, issues: isLive ? await listNewIssues(proxy, repo, args.after, args.through) : [] };
       }
       if (!isLive) return { repo, issues: [{ number: 1, title: "Demo issue", state: "open", html_url: `https://github.com/${repo}/issues/1` }] };
-      const res = await proxy<{ number?: number; title?: string; state?: string; html_url?: string; body?: string | null; pull_request?: unknown }[]>(
-        "github", `https://api.github.com/repos/${repo}/issues?state=open&per_page=15`, "GET",
-      );
-      return {
-        repo,
-        issues: (Array.isArray(res) ? res : [])
-          .filter((item) => !item?.pull_request)
-          .slice(0, 15)
-          .map((item) => ({
-            number: item.number ?? 0,
-            title: item.title ?? "",
-            state: item.state ?? "open",
-            html_url: item.html_url ?? "",
-            ...(typeof item.body === "string" && item.body.trim() ? { body: item.body.trim().slice(0, 1000) } : {}),
-          })),
-      };
+      return { repo, issues: await listOpenIssues(proxy, repo) };
     }
 
     case "github.issue.create": {
