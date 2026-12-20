@@ -5,7 +5,7 @@ import Image from "next/image";
 import { AlertTriangle, CheckCircle2, Clock, Link2, List, Network, Pause, Play, Plus, Save, Trash2, ZoomIn, ZoomOut } from "lucide-react";
 import type { AppId, Run, StepStatus, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
 import { CAPABILITY_BY_ID, REAL_APPS, isCapabilityId } from "@loomy/contracts/apps";
-import { validateWorkflowGraph, portsForNode, operationFields, isIssueTrigger } from "@loomy/contracts/workflow";
+import { formatSheetRowValues, validateWorkflowGraph, portsForNode, operationFields, isIssueTrigger, parseSheetRowValues } from "@loomy/contracts/workflow";
 import { type ApiClient, botPath, message, patch, post } from "@/lib/api";
 import { useWorkflowRemoval } from "@/lib/use-chat-history";
 import { DeleteConfirmation } from "./delete-confirmation";
@@ -355,13 +355,13 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
             return <label key={field} className={`flex min-w-44 items-center gap-1.5 ${multiline ? "basis-full" : "flex-1"}`}>
               <span className="text-muted-foreground">{label}</span>
               <Field aria-label={label} className={multiline ? "min-h-20 max-h-52 min-w-0 text-xs" : "h-8 min-w-0 text-xs"}
-                placeholder={field === "values" ? "Comma-separated values" : field === "accessType" ? "TRUSTED or RESTRICTED" : undefined}
-                value={Array.isArray(value) ? value.join(",") : String(value ?? "")}
+                placeholder={field === "values" ? 'e.g. "Smith, John", Urgent' : field === "accessType" ? "TRUSTED or RESTRICTED" : undefined}
+                value={Array.isArray(value) ? formatSheetRowValues(value) : String(value ?? "")}
                 onChange={event => {
                   const config = { ...selected.config };
                   const raw = event.target.value;
                   if (!raw) delete config[field];
-                  else config[field] = field === "values" ? raw.split(",") : raw;
+                  else config[field] = field === "values" ? parseSheetRowValues(raw, { preserveEmpty: true }) : raw;
                   updateNode(selected.id, { config });
                 }} />
             </label>;

@@ -116,6 +116,26 @@ describe("workflow planner schedule parsing", () => {
     expect(messageEdit.draft.timezone).toBe("UTC");
     expect(messageEdit.draft.nodes.find((n) => n.id === "output")?.config).toMatchObject({ text: "Move this to 10 AM Monday UTC" });
   });
+
+  test("parses hourly and minute cadences and refuses silent 9 AM fallback on unsupported cadences", () => {
+    expect(createPlan("Every hour check my Google Calendar, search Drive for 'notes', and post in Slack C123456.").draft.cron).toBe("0 * * * *");
+    expect(createPlan("Hourly check Calendar, Drive, and post in Slack C123456.").draft.cron).toBe("0 * * * *");
+    expect(createPlan("Every 2 hours check Calendar, Drive, and post in Slack C123456.").draft.cron).toBe("0 */2 * * *");
+    expect(createPlan("Every 2 hours on weekdays check Calendar, Drive, and post in Slack C123456.").draft.cron).toBe("0 */2 * * 1-5");
+    expect(createPlan("Every 30 minutes check Calendar, Drive, and post in Slack C123456.").draft.cron).toBe("*/30 * * * *");
+    expect(createPlan("Every minute check Calendar, Drive, and post in Slack C123456.").draft.cron).toBe("* * * * *");
+    for (const unsupported of [
+      "Every 90 minutes check Calendar, Drive, and post in Slack C123456.",
+      "Every 25 hours check Calendar, Drive, and post in Slack C123456.",
+      "Every 45 seconds check Calendar, Drive, and post in Slack C123456.",
+      "Every 2 weeks check Calendar, Drive, and post in Slack C123456.",
+      "Monthly check Calendar, Drive, and post in Slack C123456.",
+      "Quarterly check Calendar, Drive, and post in Slack C123456.",
+      "Every other Tuesday check Calendar, Drive, and post in Slack C123456.",
+    ]) {
+      expect(planWorkflowFromChat(unsupported), unsupported).toBeUndefined();
+    }
+  });
 });
 
 describe("concurrent schedule updates", () => {

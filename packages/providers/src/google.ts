@@ -2,7 +2,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import type { AppId, ConnectionState } from "@loomy/contracts";
 import { allowedAlbumRequest, ComposioClient, TOOLKIT_ALLOWLIST } from "./composio.js";
-import { FixtureStore, ProviderError } from "./store.js";
+import { FixtureStore, parseRetryAfterMs, ProviderError } from "./store.js";
 
 export const googleCallback = "/api/loomy/connections/google/callback";
 const namespace = "google-grants-v1";
@@ -69,7 +69,7 @@ export class GoogleBroker extends ComposioClient {
       body: new URLSearchParams({ ...fields, client_id: this.settings.client, client_secret: this.settings.secret }),
     }).catch(() => { throw new ProviderError(503, "Google authorization unavailable"); });
     const data = await response.json().catch(() => ({})) as TokenResponse;
-    if (data.error === "invalid_grant") throw new ProviderError(409, "Reconnect this Google app.");
+    if (data.error === "invalid_grant") throw new ProviderError(409, "Reconnect this Google app.", { revoked: true });
     if (!response.ok || !data.access_token || !data.expires_in) throw new ProviderError(503, "Google authorization failed");
     return { access: data.access_token, refresh: data.refresh_token, scopes: data.scope?.split(" ") ?? [], expires: Date.now() + data.expires_in * 1000 };
   }
@@ -100,16 +100,22 @@ export class GoogleBroker extends ComposioClient {
     if (await this.load(owner, id, app)) await this.save(owner, id, null);
   }
 
-  private async access(owner: string, id: string, app: AppId) {
+  private async access(owner: string, id: string, app: AppId, staleAccess?: string): Promise<Grant> {
     const grant = await this.load(owner, id, app);
-    if (!grant?.refresh) throw new ProviderError(409, "Reconnect this Google app.");
-    if (grant.access && grant.expires > Date.now() + 60_000) return grant;
+    if (!grant?.refresh) throw new ProviderError(409, "Reconnect this Google app.", { revoked: true });
+    const force = staleAccess !== undefined && grant.access === staleAccess;
+    if (!force && grant.access && grant.expires > Date.now() + 60_000) return grant;
     const key = JSON.stringify([owner, id, app]);
     const active = this.requests.get(key);
-    if (active) return active;
+    if (active) {
+      const resolved = await active;
+      if (staleAccess === undefined || resolved.access !== staleAccess) return resolved;
+      // The in-flight refresh returned the token that just received 401; fall through for one fresh attempt.
+      return this.access(owner, id, app, staleAccess);
+    }
     const refresh = this.exchange({ grant_type: "refresh_token", refresh_token: grant.refresh }).then(async token => {
       const next = { app, refresh: token.refresh ?? grant.refresh, access: token.access, expires: token.expires };
-      if (!(await this.load(owner, id, app))?.refresh) throw new ProviderError(409, "Connection revoked");
+      if (!(await this.load(owner, id, app))?.refresh) throw new ProviderError(409, "Connection revoked", { revoked: true });
       await this.save(owner, id, next);
       return next;
     }).catch(async error => {
@@ -120,22 +126,50 @@ export class GoogleBroker extends ComposioClient {
     return refresh;
   }
 
-  /** Send bearer tokens only to the selected app's approved API origins. Never retry an ambiguous write. */
+  /** Send bearer tokens only to the selected app's approved API origins. Refresh once on 401 before revoking. */
   override async proxy<T = unknown>(owner: string, id: string, app: AppId, url: string, method: "GET" | "POST" | "PATCH" | "PUT", body?: unknown, headers?: Record<string, string>): Promise<T> {
     if (!direct(id)) return super.proxy<T>(owner, id, app, url, method, body, headers);
     const target = new URL(url);
     if (target.username || target.password || (!TOOLKIT_ALLOWLIST[app]?.allowedOrigins.includes(target.origin) && !allowedAlbumRequest(app, target, method))) {
       throw new ProviderError(400, "Invalid Google API origin");
     }
-    const grant = await this.access(owner, id, app);
-    const response = await this.requestGoogle(target.href, {
-      method, redirect: "error", signal: AbortSignal.timeout(12_000),
-      headers: { Authorization: "Bearer " + grant.access, "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    }).catch(() => { throw new ProviderError(503, "Google API unavailable"); });
-    if (response.status === 401) await this.save(owner, id, null);
-    if ([401, 403].includes(response.status)) throw new ProviderError(409, "Check Google permissions and reconnect this app.");
-    if (!response.ok) throw new ProviderError(response.status === 429 ? 429 : 503, "Google API request failed");
-    return response.json() as Promise<T>;
+    const send = async (accessToken: string) => {
+      const reqHeaders = new Headers();
+      if (headers) {
+        for (const [name, value] of Object.entries(headers)) {
+          const lower = name.toLowerCase();
+          if (lower === "authorization" || lower === "host" || lower === "content-length") continue;
+          reqHeaders.set(name, value);
+        }
+      }
+      reqHeaders.set("Authorization", "Bearer " + accessToken);
+      if (!reqHeaders.has("content-type")) reqHeaders.set("Content-Type", "application/json");
+      return this.requestGoogle(target.href, {
+        method, redirect: "error", signal: AbortSignal.timeout(12_000),
+        headers: reqHeaders,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }).catch(() => { throw new ProviderError(503, "Google API unavailable"); });
+    };
+    let grant = await this.access(owner, id, app);
+    let response = await send(grant.access!);
+    if (response.status === 401) {
+      // Retry exactly once after forcing a token refresh; never wipe the grant on transient refresh outages.
+      grant = await this.access(owner, id, app, grant.access);
+      response = await send(grant.access!);
+    }
+    if (response.status === 401) {
+      await this.save(owner, id, null);
+      throw new ProviderError(409, "Check Google permissions and reconnect this app.", { revoked: true });
+    }
+    if (response.status === 403) throw new ProviderError(409, "Check Google permissions and reconnect this app.");
+    if (!response.ok) {
+      const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+      throw new ProviderError(response.status === 429 ? 429 : 503, "Google API request failed", { retryAfterMs });
+    }
+    if (response.status === 204 || response.status === 205) return undefined as T;
+    const text = await response.text().catch(() => { throw new ProviderError(502, "Google API returned an unexpected response"); });
+    if (!text.trim()) return undefined as T;
+    try { return JSON.parse(text) as T; }
+    catch { throw new ProviderError(502, "Google API returned an unexpected response"); }
   }
 }

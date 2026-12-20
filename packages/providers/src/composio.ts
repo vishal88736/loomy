@@ -2,7 +2,7 @@ import type { AppId, ConnectionState } from "@loomy/contracts";
 import { APP_BY_ID } from "@loomy/contracts/apps";
 import type { AccountBroker } from "./connections.js";
 import { encodeDraft } from "./adapter-input.js";
-import { ProviderError } from "./store.js";
+import { parseRetryAfterMs, ProviderError } from "./store.js";
 
 /** Permit only the two app-owned album operations outside the Picker origin. */
 export function allowedAlbumRequest(app: AppId, url: URL, method: string) {
@@ -87,6 +87,10 @@ export class ComposioClient implements AccountBroker {
           throw new ProviderError(409, "Connected account requires reconnection");
         }
       }
+      if (response.status === 429 || response.status === 503) {
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+        throw new ProviderError(response.status, "Composio rejected the request", { retryAfterMs });
+      }
       throw new ProviderError(503, "Composio rejected the request");
     }
     if (response.status === 204) return undefined as T;
@@ -131,7 +135,7 @@ export class ComposioClient implements AccountBroker {
     if (!Array.isArray(result.items)) throw new ProviderError(503, "Composio returned an invalid account list");
     const account = result.items.find((item) => item.id === accountId && item.toolkit?.slug === policy.slug);
     if (!account) return undefined;
-    if (account.is_disabled !== false || account.auth_config?.is_disabled !== false) return "revoked";
+    if (account.is_disabled === true || account.auth_config?.is_disabled === true) return "revoked";
     if (account.status === "ACTIVE") return "connected";
     if (account.status === "INITIATED" || account.status === "INITIALIZING") return "pending";
     return "revoked";
@@ -193,9 +197,9 @@ export class ComposioClient implements AccountBroker {
     const name = APP_BY_ID.get(app)?.displayName ?? "Connected app";
     const reconnectError = () =>
       new ProviderError(409, `${name} access is unavailable. Reconnect ${name} and check the requested permissions.`);
-    let result: { status?: number; data?: T };
+    let result: { status?: number; data?: T; headers?: Record<string, string | string[]> };
     try {
-      result = await this.request<{ status?: number; data?: T }>("/tools/execute/proxy", "POST", payload);
+      result = await this.request<{ status?: number; data?: T; headers?: Record<string, string | string[]> }>("/tools/execute/proxy", "POST", payload);
     } catch (error) {
       if (error instanceof ProviderError && error.status === 409) throw reconnectError();
       throw error;
@@ -204,10 +208,16 @@ export class ComposioClient implements AccountBroker {
       throw reconnectError();
     }
     if (result.status === 429) {
-      throw new ProviderError(429, `${name} rate limit reached. Try again shortly.`);
+      const retryHeader = Object.entries(result.headers ?? {}).find(([k]) => k.toLowerCase() === "retry-after")?.[1];
+      const retryAfterMs = parseRetryAfterMs(Array.isArray(retryHeader) ? retryHeader[0] : retryHeader);
+      throw new ProviderError(429, `${name} rate limit reached. Try again shortly.`, { retryAfterMs });
     }
     if (result.status == null || result.status < 200 || result.status >= 300 || result.data == null) {
-      throw new ProviderError(503, `${name} could not complete the request`);
+      const retryHeader = Object.entries(result.headers ?? {}).find(([k]) => k.toLowerCase() === "retry-after")?.[1];
+      const retryAfterMs = result.status === 503
+        ? parseRetryAfterMs(Array.isArray(retryHeader) ? retryHeader[0] : retryHeader)
+        : undefined;
+      throw new ProviderError(503, `${name} could not complete the request`, { retryAfterMs });
     }
     return result.data;
   }

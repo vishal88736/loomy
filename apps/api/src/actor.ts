@@ -3,7 +3,7 @@ import { deleteTarget, finishDeletion } from "./deletion.js";
 import { isIssueTrigger } from "@loomy/contracts/workflow";
 import { buildWorkflowDraft } from "./workflow-builder.js";
 import { requestedIssueRepository, workflowClarification, workflowRequest } from "./workflow-planner.js";
-import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
+import { CAPABILITY_BY_ID, isGitHubRepository } from "@loomy/contracts/apps";
 import { armPush, deliverPush, deviceFor, newPushState, removeDevice, subscribe, type subscriptionInput } from "./push.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -51,6 +51,41 @@ function finishUsage(c: {
     schedule:(delay, next) => c.schedule.after(delay, "retryUsage", runId, next),
     report:(msg, count) => c.log.error({msg, runId, attempt:count}),
   }, runId, attempt, reconcile);
+}
+
+/** Pause active workflows referencing apps that just transitioned to revoked, unless another account remains connected. */
+async function syncRevokedWorkflows(
+  c: {
+    state: ReturnType<typeof newOwnerState>;
+    key: readonly string[];
+    saveState(options: { immediate: true }): Promise<void>;
+    schedule: {
+      cron(expr: string, action: "fire", ...args: [string]): Promise<unknown>;
+      after(delay: number, action: "pump"): Promise<unknown>;
+      cancel(id: string): Promise<void>;
+      list?(): Promise<unknown[]>;
+    };
+  },
+  connections: ReturnType<typeof configuredConnections>,
+) {
+  if (!connections) return 0;
+  let paused = 0;
+  for (const app of connections.drainRevokedApps(c.key[0])) {
+    const remaining = await connections.listCached(c.key[0], app);
+    if (remaining.some((item) => item.status === "connected")) continue;
+    for (const wf of c.state.workflows ?? []) {
+      if (wf.status !== "active") continue;
+      const snap = getWorkflow(c.state, wf.botId, wf.id);
+      if (!snap || !snap.version.nodes.some((node) => node.app === app)) continue;
+      const updated = setWorkflowStatus(c.state, wf.botId, wf.id, "paused");
+      if (updated) {
+        await syncWorkflowSchedule(c as never, updated);
+        paused += 1;
+      }
+    }
+  }
+  if (paused > 0) await c.saveState({ immediate: true });
+  return paused;
 }
 
 /** Shared active-app validation, update, provider-approval sync, hydration, and schedule sync helper. */
@@ -361,6 +396,7 @@ export const owner = actor({
             approved,
             save: () => c.saveState({ immediate: true }),
           });
+          await syncRevokedWorkflows(c as never, configuredConnections());
           if (!decided) return null;
           if (decided?.workflowRun.status === "waiting") await c.schedule.after(Math.max(10, approvalDeadlineAt(wfRun) - Date.now() + 1), "pump");
           await armPush(c);
@@ -395,6 +431,7 @@ export const owner = actor({
               capability: meta.capability,
             },
           );
+          await syncRevokedWorkflows(c as never, broker);
           pending.status = result.status;
           emit(c.state, run.id, { type: "approval", approval: { ...pending } });
           switch (result.status) {
@@ -586,6 +623,7 @@ export const owner = actor({
           await c.schedule.after(10, "pump");
           return admitted[0];
         } catch (error) {
+          await syncRevokedWorkflows(c as never, configuredConnections());
           return { conflict: error instanceof ProviderError ? error.message : "Could not check GitHub. Check the repository and connection." };
         }
       }
@@ -615,6 +653,7 @@ export const owner = actor({
           approved,
           save: () => c.saveState({ immediate: true }),
         });
+        await syncRevokedWorkflows(c as never, configuredConnections());
         if (result?.workflowRun.status === "waiting") await c.schedule.after(Math.max(10, approvalDeadlineAt(wfRun) - Date.now() + 1), "pump");
         await armPush(c);
         await c.schedule.after(10, "pump");
@@ -638,6 +677,7 @@ export const owner = actor({
               botId, workflowId, version: workflowVersion, scheduleId: id,
             });
           } catch (error) {
+            await syncRevokedWorkflows(c as never, configuredConnections());
             c.log.warn({ msg: "Workflow trigger failed", workflowId, app: "github", status: error instanceof ProviderError ? error.status : "unknown" });
             const linked = c.state.schedules.find(item => item.id === id && item.enabled && item.workflowVersion === workflowVersion);
             // Surface a failed check once. Never consume the cursor or manufacture an issue on outage.
@@ -698,6 +738,7 @@ export const owner = actor({
             occurrenceId: trigger.occurrenceId,
             save: () => c.saveState({ immediate: true }),
           });
+          await syncRevokedWorkflows(c as never, configuredConnections());
           if (wfRun.status === "waiting") {
             await c.schedule.after(Math.max(10, approvalDeadlineAt(wfRun) - Date.now() + 1), "pump");
             return;
@@ -839,7 +880,8 @@ export const owner = actor({
               build: async recipe => {
                 if (run.status !== "running" || existingDraft()) return "A draft is already saved or the turn is closed.";
                 try {
-                  const repo = requestedIssueRepository(planning ?? run.prompt);
+                  const rawRepo = requestedIssueRepository(planning ?? run.prompt);
+                  const repo = rawRepo === undefined || rawRepo === "" || isGitHubRepository(rawRepo) ? rawRepo : undefined;
                   if (repo !== undefined && recipe.steps.some(step => step.capability === "github.issue.create")) {
                     return "GitHub is the trigger. Remove github.issue.create and include just the requested downstream actions.";
                   }
@@ -909,7 +951,12 @@ export const owner = actor({
               executeRead: async (app: AppId, capability: CapabilityId, args: Record<string, unknown>) => {
                 if (run.status !== "running") throw new ProviderError(409, "Run is no longer active.");
                 if (CAPABILITY_BY_ID.get(capability)?.kind !== "read") throw new ProviderError(400, "Write requires approval");
-                return executeCapability(broker, ownerId, app, capability, args);
+                try {
+                  return await executeCapability(broker, ownerId, app, capability, args);
+                } catch (error) {
+                  await syncRevokedWorkflows(c as never, broker);
+                  throw error;
+                }
               },
               requestWrite: async (app: AppId, capability: CapabilityId, destination: string, payload: Record<string, unknown>, summary: string, preview?: string) => {
                 if (run.status !== "running") return "Run is no longer active.";

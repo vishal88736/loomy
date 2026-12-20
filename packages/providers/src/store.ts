@@ -9,7 +9,36 @@ export function key(value: string): string {
 }
 
 export class ProviderError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  readonly retryAfterMs?: number;
+  readonly revoked: boolean;
+  constructor(
+    readonly status: number,
+    message: string,
+    options?: { retryAfterMs?: number; revoked?: boolean },
+  ) {
+    super(message);
+    this.retryAfterMs = options?.retryAfterMs;
+    this.revoked = Boolean(options?.revoked);
+  }
+}
+
+/** Parse an HTTP Retry-After header (seconds or HTTP-date), bounded to avoid stalling workers. */
+export function parseRetryAfterMs(
+  header: string | null | undefined,
+  now = Date.now(),
+  maxMs = 30_000,
+): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const ms = Math.round(Number(trimmed) * 1000);
+    return Number.isFinite(ms) && ms > 0 ? Math.min(ms, maxMs) : undefined;
+  }
+  const at = Date.parse(trimmed);
+  if (!Number.isFinite(at)) return undefined;
+  const delta = at - now;
+  return delta > 0 ? Math.min(delta, maxMs) : undefined;
 }
 
 /** Bound an asynchronous provider call with a cleared timeout, mapping expiry to a ProviderError. */

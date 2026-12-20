@@ -1,5 +1,6 @@
 /** Owner-scoped visual workflow CRUD, DAG executor, and approval-gate orchestration. */
 import { randomUUID } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
 import { CronExpressionParser } from "cron-parser";
 import type { AppId, Workflow, WorkflowDraftBody, WorkflowDraftInput, WorkflowEdge, WorkflowNode, WorkflowRun, WorkflowSnapshot, WorkflowStatus, WorkflowVersion, StepRun } from "@loomy/contracts";
 import { syncIssueWatch } from "./workflow-issues.js";
@@ -295,8 +296,14 @@ async function advanceWorkflowSteps(params: {
   runId: string;
   save(): Promise<void>;
   deadline: number;
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
 }): Promise<WorkflowRun> {
-  const { state, workflow, version, wfRun, order, connections, ownerId, botId, runId, save, deadline } = params;
+  const {
+    state, workflow, version, wfRun, order, connections, ownerId, botId, runId, save, deadline,
+    sleep = (ms: number) => wait(ms),
+    random = Math.random,
+  } = params;
   const nodeMap = new Map(version.nodes.map((n) => [n.id, n]));
   const stepMap = new Map(wfRun.steps.map((s) => [s.nodeId, s]));
   const incomingEdges = new Map<string, WorkflowEdge[]>();
@@ -524,10 +531,10 @@ async function advanceWorkflowSteps(params: {
           actionArgs.sessionId = inputObj.sessionId.trim();
         }
         step.input = actionArgs;
-        // Bounded retry for safe read-only steps on transient 429/503 responses.
+        // Bounded exponential backoff (with Retry-After and jitter) for safe read-only steps on 429/503.
         let result: unknown;
         let lastErr: unknown;
-        for (let retry = 0; retry < 2; retry++) {
+        for (let attempt = 0; attempt < 3; attempt++) {
           if (state.runs.find((r) => r.id === runId)?.status === "cancelled") break;
           if (Date.now() > deadline) throw new ProviderError(408, "Workflow runtime limit exceeded.");
           try {
@@ -537,7 +544,14 @@ async function advanceWorkflowSteps(params: {
           } catch (err) {
             lastErr = err;
             const retryable = err instanceof ProviderError && (err.status === 429 || err.status === 503);
-            if (!retryable || retry === 1) break;
+            if (!retryable || attempt === 2) break;
+            const expBackoff = Math.max(100, Math.round(250 * 2 ** attempt * (0.5 + random() * 0.5)));
+            const delayMs = err.retryAfterMs !== undefined && err.retryAfterMs > 0
+              ? Math.min(err.retryAfterMs, 30_000)
+              : expBackoff;
+            if (Date.now() + delayMs > deadline) break;
+            await sleep(delayMs);
+            if (state.runs.find((r) => r.id === runId)?.status === "cancelled") break;
           }
         }
         if (lastErr !== undefined) throw lastErr;
@@ -632,8 +646,10 @@ export async function executeWorkflowRun(params: {
   occurrenceId: string;
   save(): Promise<void>;
   maxRuntimeMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
 }): Promise<WorkflowRun> {
-  const { state, connections, ownerId, botId, runId, workflowId, occurrenceId, save, maxRuntimeMs = 60_000 } = params;
+  const { state, connections, ownerId, botId, runId, workflowId, occurrenceId, save, maxRuntimeMs = 60_000, sleep, random } = params;
   ensureWorkflowState(state);
   const workflow = state.workflows!.find((item) => item.id === workflowId && item.botId === botId);
   if (!workflow) throw new WorkflowConflictError(404, "Workflow not found");
@@ -702,6 +718,8 @@ export async function executeWorkflowRun(params: {
       runId: existing.runId,
       save,
       deadline: resolveRunDeadline(existing, maxRuntimeMs),
+      sleep,
+      random,
     });
   }
 
@@ -743,6 +761,8 @@ export async function executeWorkflowRun(params: {
     runId,
     save,
     deadline: resolveRunDeadline(wfRun, maxRuntimeMs),
+    sleep,
+    random,
   });
 }
 

@@ -143,23 +143,42 @@ function isPlanningRequest(text: string) {
   return new Set(apps.map(app => /^doc/.test(app) ? "docs" : app)).size >= 2;
 }
 
-/** Only use explicitly supplied GitHub URLs or owner/name pairs, never examples or timezone strings. */
+const englishSlashWords = new Set([
+  "and", "or", "yes", "no", "read", "write", "edit", "view", "create", "update", "delete",
+  "on", "off", "in", "out", "up", "down", "am", "pm", "if", "else", "either", "neither",
+  "true", "false", "docs", "doc", "sheets", "slides", "drive", "gmail", "slack", "notion",
+  "github", "issues", "prs", "tasks", "notes", "files", "calendar", "meet", "chat", "forms",
+  "contacts", "photos", "w", "o", "n", "a", "ci", "cd", "ui", "ux", "qa", "qc", "dev", "prod",
+]);
+const nonTriggerIssueAction = /\b(?:edit|rename|update|delete|close|reopen|label|assign|list|show|get|read|find|search|count|summarize)\s+(?:all\s+|every\s+|each\s+|my\s+|the\s+)?(?:git\s*hub\s+)?is{1,3}ues?\b/i;
+
+/** Only use explicitly supplied GitHub URLs or owner/name pairs, never ratios, examples, slash phrases, or timezones. */
 function repositoryIn(text: string) {
   const url = /(?:^|[\s(\x60])(?:https?:\/\/)?github\.com\/([\w-]+\/[\w.-]+)(?=$|[\s/),!?#\x60])/i.exec(text);
   if (url) {
     const repo = url[1].replace(/\.$/, "").replace(/\.git$/i, "");
     return isGitHubRepository(repo) ? repo : undefined;
   }
+  const explicit = /\b(?:repo(?:sitory)?|github(?:\s+repo(?:sitory)?)?)(?:\s+is|\s*[:=])?\s+([\w-]+\/[\w.-]+)(?=$|[\s),!?\x60])/i.exec(text);
+  if (explicit) {
+    const value = explicit[1].replace(/\.$/, "").replace(/\.git$/i, "");
+    if (isGitHubRepository(value)) {
+      try { validateTimezone(value); } catch { return value; }
+    }
+  }
   for (const match of text.matchAll(/(?:^|[\s(\x60])([\w-]+\/[\w.-]+)(?=$|[\s),!?\x60])/gi)) {
     const value = match[1].replace(/\.$/, "").replace(/\.git$/i, "");
-    if (!isGitHubRepository(value) || /^ci\/cd$/i.test(value)) continue;
+    if (!isGitHubRepository(value)) continue;
+    const [owner, repo] = value.toLowerCase().split("/");
+    if (englishSlashWords.has(owner) && englishSlashWords.has(repo)) continue;
     try { validateTimezone(value); } catch { return value; }
   }
 }
 
 /** Pin issue-trigger input to user text even when the model omits or guesses a repository. */
 export function requestedIssueRepository(text: string) {
-  if (isPlanningRequest(text) && githubRequest.test(text) && futureIssue.test(text) && !otherIssueEvent.test(text) && !createIssueAction.test(text)) {
+  if (isPlanningRequest(text) && githubRequest.test(text) && futureIssue.test(text) &&
+      !otherIssueEvent.test(text) && !createIssueAction.test(text) && !nonTriggerIssueAction.test(text)) {
     return repositoryIn(text) ?? "";
   }
 }
@@ -193,6 +212,32 @@ export function workflowClarification(text: string) {
   if (!githubRequest.test(text) && !/\b(?:every|daily|weekly|manual|gmail|slack|notion|sheets|forms|drive|calendar)\b/i.test(text)) {
     return "What should trigger the Google Doc workflow? For example, a new GitHub issue or a specific schedule. No document has been created.";
   }
+}
+
+const unsupportedCadence = /\b(?:seconds?|secs?|quarterly|monthly|biweekly|fortnight(?:ly)?|twice\s+a|every\s+other|every\s+\d+\s+(?:days?|weeks?|months?|years?)|every\s+\d+\s+hours?|every\s+\d+\s+minutes?|every\s+\d+\s+mins?)\b/i;
+
+/** Parse sub-daily cadences accurately; return null when a cadence is unsupported so we never default to 9 AM daily. */
+function parseCadenceCron(scheduleText: string, fallbackDays = "*"): string | null | undefined {
+  const everyMinutes = /\bevery\s+(\d+)\s+(?:minutes?|mins?)\b/i.exec(scheduleText);
+  if (everyMinutes) {
+    const n = Number(everyMinutes[1]);
+    if (!Number.isInteger(n) || n < 1 || n > 59) return null;
+    return `${n === 1 ? "*" : `*/${n}`} * * * ${recurrence(scheduleText, fallbackDays)}`;
+  }
+  if (/\bevery\s+minute\b/i.test(scheduleText)) {
+    return `* * * * ${recurrence(scheduleText, fallbackDays)}`;
+  }
+  const everyHours = /\bevery\s+(\d+)\s+hours?\b/i.exec(scheduleText);
+  if (everyHours) {
+    const n = Number(everyHours[1]);
+    if (!Number.isInteger(n) || n < 1 || n > 23) return null;
+    return `0 ${n === 1 ? "*" : `*/${n}`} * * ${recurrence(scheduleText, fallbackDays)}`;
+  }
+  if (/\b(?:every\s+hour|hourly)\b/i.test(scheduleText)) {
+    return `0 * * * ${recurrence(scheduleText, fallbackDays)}`;
+  }
+  if (unsupportedCadence.test(scheduleText)) return null;
+  return undefined;
 }
 
 /** Deterministic planner translating the canonical workflow prompt and follow-up edits into validated graphs. */
@@ -316,11 +361,19 @@ export function planWorkflowFromChat(
   const hasDrive = /\bdrive\b|\bfiles?\b/i.test(text);
   const hasOutput = /\bslack\b|\bnotion\b/i.test(text);
   if (hasCalendar && hasDrive && hasOutput) {
+    const cadenceCron = parseCadenceCron(scheduleText, "*");
+    if (cadenceCron === null) return undefined;
     const parsed = parseTime(scheduleText);
     if (!parsed && timeRe.test(scheduleText)) return undefined;
-    const t = parsed ?? { hour: 9, minute: 0 };
-    const weekdays = recurrence(scheduleText, "*");
-    const cron = `${t.minute} ${t.hour} * * ${weekdays}`;
+    let cron: string;
+    if (cadenceCron) {
+      cron = cadenceCron;
+    } else {
+      const t = parsed ?? { hour: 9, minute: 0 };
+      const weekdays = recurrence(scheduleText, "*");
+      cron = `${t.minute} ${t.hour} * * ${weekdays}`;
+    }
+    const weekdays = cron.split(/\s+/)[4] ?? "*";
     const timezone = parseZone(scheduleText);
     const friendly = `${describeSchedule(cron)} (${describeTimeZone(timezone)})`;
     const query = extractDriveQuery(text);

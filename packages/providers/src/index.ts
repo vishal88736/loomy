@@ -6,10 +6,10 @@ import { createAgentCoreBrowser } from "./agentcore-browser.js";
 import { BrowserService } from "./browser.js";
 import { configuredConnections, configuredGmailConnections, ConnectionService, hashPayload } from "./connections.js";
 import { ComposioClient, TOOLKIT_ALLOWLIST } from "./composio.js";
-import { executeCapability, invokeAdapter } from "./adapters.js";
+import { executeApprovedCapability, executeCapability, invokeAdapter } from "./adapters.js";
 import { PhotoPickerService } from "./photos.js";
-import { FixtureStore, ProviderError } from "./store.js";
-export { BrowserService, ComposioClient, configuredConnections, configuredGmailConnections, ConnectionService, executeCapability, FixtureStore, hashPayload, invokeAdapter, PhotoPickerService, ProviderError, TOOLKIT_ALLOWLIST };
+import { FixtureStore, parseRetryAfterMs, ProviderError } from "./store.js";
+export { BrowserService, ComposioClient, configuredConnections, configuredGmailConnections, ConnectionService, executeApprovedCapability, executeCapability, FixtureStore, hashPayload, invokeAdapter, parseRetryAfterMs, PhotoPickerService, ProviderError, TOOLKIT_ALLOWLIST };
 export type { PhotoPickerItem, PhotoPickerPollingConfig, PhotoPickerSessionView, PhotoPickerStatus } from "./photos.js";
 export type { Connection, DraftApproval } from "@loomy/contracts";
 
@@ -201,6 +201,6 @@ export function createProviderRouter(options: {dataDir?: string; browserProvider
       return json({ error: "Provider unavailable" }, 503);
     }
   }
-  return { handle, browser, connections, photos, close: () => browser.shutdown() };
+  return { handle, browser, connections, photos, drainRevokedApps: (ownerId: string) => connections?.drainRevokedApps(ownerId) ?? [], close: () => browser.shutdown() };
 }
 export { chatImages } from "./store.js";

@@ -431,9 +431,23 @@ test("new operations reject empty provider receipts instead of confirming a writ
       args[4] === "GET" ? proxy<T>(...args) : {} as T;
     for (const item of additionalWrites) {
       const conn = await service.connect("alice", item.app);
-      const account = await service.requireAccount("alice", conn.id);
-      await expect(invokeAdapter(service, "alice", account, item.capability, item.config), item.capability)
-        .rejects.toMatchObject({ status: 502 });
+      const approval = await service.requestAction("alice", conn.id, {
+        operationId: `empty-${item.capability}`,
+        capability: item.capability,
+        destination: item.app === "github" ? String(item.config.repo) : "target",
+        payload: item.config,
+        summary: `Test ${item.capability}`,
+      }, "run-empty");
+      let caught: unknown;
+      await service.respondApproval("alice", approval.id, "approve", "run-empty", async (pending, account) => {
+        try {
+          await invokeAdapter(service, "alice", account, pending.capability, item.config);
+        } catch (err) {
+          caught = err;
+          throw err;
+        }
+      });
+      expect(caught, item.capability).toMatchObject({ status: 502 });
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

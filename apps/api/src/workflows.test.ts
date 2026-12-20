@@ -1321,3 +1321,104 @@ test("catalog actions pass results to the next step and bind the resolved write 
     expect(state.approvals).toHaveLength(1);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("Sheets row parsing preserves quoted commas, escaped quotes, and JSON arrays", async () => {
+  const { buildWorkflowDraft } = await import("./workflow-builder.js");
+  const { formatSheetRowValues, parseSheetRowValues } = await import("@loomy/contracts/workflow");
+  expect(parseSheetRowValues('"Smith, John", Urgent')).toEqual(["Smith, John", "Urgent"]);
+  expect(parseSheetRowValues('"Say ""hi""", ok')).toEqual(['Say "hi"', "ok"]);
+  expect(parseSheetRowValues('["Smith, John", "Urgent", 42]')).toEqual(["Smith, John", "Urgent", "42"]);
+  expect(formatSheetRowValues(["Smith, John", 'Say "hi"', "Urgent"])).toBe('"Smith, John", "Say ""hi""", Urgent');
+  expect(parseSheetRowValues(formatSheetRowValues(["Smith, John", 'Say "hi"', "Urgent"]))).toEqual(["Smith, John", 'Say "hi"', "Urgent"]);
+  const draft = buildWorkflowDraft({
+    name: "Sheets CSV",
+    steps: [{
+      capability: "sheets.append",
+      inputs: [
+        { field: "spreadsheetId", value: "sheet123" },
+        { field: "range", value: "Sheet1!A:B" },
+        { field: "values", value: '"Smith, John", Urgent' },
+      ],
+    }],
+  });
+  expect(draft.nodes.find((n) => n.capability === "sheets.append")?.config.values).toEqual(["Smith, John", "Urgent"]);
+});
+
+test("read-only workflow steps retry 429/503 with bounded exponential backoff and Retry-After", async () => {
+  const { parseRetryAfterMs } = await import("@loomy/providers");
+  expect(parseRetryAfterMs("2")).toBe(2000);
+  expect(parseRetryAfterMs("999")).toBe(30_000);
+  expect(parseRetryAfterMs("0")).toBeUndefined();
+
+  const dir = await mkdtemp(join(tmpdir(), "loomy-backoff-"));
+  try {
+    let attempts = 0;
+    const delays: number[] = [];
+    const broker = {
+      startConnection: async () => ({ providerAccountId: "p1", connectLink: "https://connect.composio.dev/b" }),
+      status: async () => "connected" as const,
+      revoke: async () => {},
+      read: async () => [],
+      createDraft: async () => {},
+      proxy: async <T>(): Promise<T> => {
+        attempts += 1;
+        if (attempts === 1) throw new ProviderError(429, "Rate limited", { retryAfterMs: 1200 });
+        if (attempts === 2) throw new ProviderError(503, "Temp outage");
+        return { title: "OK", body: { content: [] } } as T;
+      },
+    };
+    const connections = new ConnectionService(new FixtureStore(dir), broker);
+    await connections.connect("alice", "google-docs");
+    const state = newOwnerState();
+    state.bots.push({ id: "b1", name: "Bot", instructions: "", createdAt: "" });
+    const wf = createWorkflow(state, "b1", {
+      name: "Retry test",
+      nodes: [
+        { id: "t", kind: "trigger", label: "Manual", config: {} },
+        { id: "d", kind: "action", label: "Read doc", app: "google-docs", capability: "docs.read", config: { documentId: "doc123" } },
+      ],
+      edges: [{ id: "e1", from: "t", fromOutput: "tick", to: "d", toInput: "trigger" }],
+    })!;
+    const run = await executeWorkflowRun({
+      state,
+      connections,
+      ownerId: "alice",
+      botId: "b1",
+      runId: "r1",
+      workflowId: wf.workflow.id,
+      occurrenceId: "occ-backoff",
+      save: async () => {},
+      sleep: async (ms) => { delays.push(ms); },
+      random: () => 0.5,
+    });
+    expect(run.status).toBe("completed");
+    expect(attempts).toBe(3);
+    expect(delays).toEqual([1200, 375]);
+
+    // Exhausting 3 attempts on persistent 429 fails cleanly after two non-zero exponential delays.
+    attempts = 0;
+    const failDelays: number[] = [];
+    broker.proxy = async () => {
+      attempts += 1;
+      throw new ProviderError(429, "Rate limited");
+    };
+    const failed = await executeWorkflowRun({
+      state,
+      connections,
+      ownerId: "alice",
+      botId: "b1",
+      runId: "r2",
+      workflowId: wf.workflow.id,
+      occurrenceId: "occ-backoff-fail",
+      save: async () => {},
+      sleep: async (ms) => { failDelays.push(ms); },
+      random: () => 0.5,
+    });
+    expect(failed.status).toBe("failed");
+    expect(attempts).toBe(3);
+    expect(failDelays).toEqual([188, 375]);
+    expect(failDelays[1]).toBeGreaterThan(failDelays[0]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

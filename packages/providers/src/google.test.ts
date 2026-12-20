@@ -187,3 +187,108 @@ test("Google access_denied requires owner, closes only that pending attempt, and
     assert.equal(calls, 0);
   } finally { await rm(dir, {recursive: true, force: true}); }
 });
+
+test("GoogleBroker refreshes once on 401, preserves grant on transient refresh outage, revokes and syncs catalog on persistent 401, handles 204 and forwards custom headers", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-google-401-"));
+  const store = new FixtureStore(join(dir, "store"));
+  const settings = { client: "testclient", secret: "testsecret", origin: "https://example.org", encryptionKey: Buffer.alloc(32, 9) };
+  let mode: "recover" | "refresh-503" | "persistent-401" | "204" | "headers" = "recover";
+  let tokenCalls = 0;
+  let apiCalls = 0;
+  let seenHeaders: Headers | undefined;
+  let revokedEvents: string[] = [];
+
+  const broker = new GoogleBroker("broker", store, settings, async (url, init) => {
+    const u = String(url);
+    if (u === "https://oauth2.googleapis.com/token") {
+      tokenCalls += 1;
+      const body = new URLSearchParams(String(init?.body));
+      if (body.get("grant_type") === "authorization_code") {
+        return Response.json({
+          access_token: "initial-access",
+          refresh_token: "keep-me",
+          expires_in: 3600,
+          scope: "https://www.googleapis.com/auth/documents.readonly https://www.googleapis.com/auth/documents",
+        });
+      }
+      if (mode === "refresh-503") return Response.json({ error: "temporarily_unavailable" }, { status: 503 });
+      return Response.json({ access_token: "refreshed-access-" + tokenCalls, expires_in: 3600 });
+    }
+    apiCalls += 1;
+    seenHeaders = new Headers(init?.headers);
+    if (mode === "headers") return Response.json({ ok: true });
+    if (mode === "204") return new Response(null, { status: 204 });
+    if (mode === "recover") {
+      return seenHeaders.get("authorization") === "Bearer initial-access"
+        ? Response.json({ error: "unauth" }, { status: 401 })
+        : Response.json({ title: "Recovered Doc" });
+    }
+    return Response.json({ error: "unauth" }, { status: 401 });
+  });
+  const service = new ConnectionService(store, broker, {
+    onRevoked: (_owner, app) => { revokedEvents.push(app); },
+  });
+  try {
+    const conn = await service.connect("owner", "google-docs");
+    const state = new URL(conn.connectLink!).searchParams.get("state")!;
+    await service.completeGoogle("owner", state, "code-1");
+
+    // 1. Mid-run 401 triggers one forced refresh + retry and succeeds while keeping connection active.
+    const recovered = await service.runWithConnection("owner", conn.id, (acc) =>
+      broker.proxy("owner", acc.providerAccountId!, "google-docs", "https://docs.googleapis.com/v1/documents/doc_1", "GET"));
+    assert.deepEqual(recovered, { title: "Recovered Doc" });
+    assert.equal(tokenCalls, 2);
+    assert.equal(apiCalls, 2);
+    assert.equal((await service.catalog("owner"))[0].status, "connected");
+
+    // 2. Custom headers are forwarded while caller Authorization cannot override broker token.
+    mode = "headers";
+    await service.runWithConnection("owner", conn.id, (acc) =>
+      broker.proxy("owner", acc.providerAccountId!, "google-docs", "https://docs.googleapis.com/v1/documents/doc_1", "GET", undefined, {
+        "X-Custom-Test": "yes",
+        Authorization: "Bearer evil",
+      }));
+    assert.equal(seenHeaders?.get("x-custom-test"), "yes");
+    assert.equal(seenHeaders?.get("authorization"), "Bearer refreshed-access-2");
+
+    // 3. 204 No Content returns undefined without SyntaxError.
+    mode = "204";
+    assert.equal(await service.runWithConnection("owner", conn.id, (acc) =>
+      broker.proxy("owner", acc.providerAccountId!, "google-docs", "https://docs.googleapis.com/v1/documents/doc_1", "GET")), undefined);
+
+    // 4. Transient 503 during refresh does not wipe the grant.
+    mode = "refresh-503";
+    await assert.rejects(
+      service.runWithConnection("owner", conn.id, (acc) =>
+        broker.proxy("owner", acc.providerAccountId!, "google-docs", "https://docs.googleapis.com/v1/documents/doc_1", "GET")),
+      (err: unknown) => err instanceof Error && err.message.includes("Google authorization failed"),
+    );
+    assert.equal((await service.catalog("owner"))[0].status, "connected");
+    assert.deepEqual(revokedEvents, []);
+
+    // 5. Persistent 401 after refresh wipes the grant, updates catalog immediately, and reports revoked app.
+    mode = "persistent-401";
+    await assert.rejects(
+      service.runWithConnection("owner", conn.id, (acc) =>
+        broker.proxy("owner", acc.providerAccountId!, "google-docs", "https://docs.googleapis.com/v1/documents/doc_1", "GET")),
+      (err: unknown) => err instanceof Error && err.message.includes("reconnect"),
+    );
+    assert.equal((await service.catalog("owner"))[0].status, "revoked");
+    assert.deepEqual(revokedEvents, ["google-docs"]);
+    assert.deepEqual(service.drainRevokedApps("owner"), ["google-docs"]);
+
+    // 6. Even if broker.proxy() wipes the grant directly outside ConnectionService, catalog() syncs immediately.
+    revokedEvents = [];
+    const conn2 = await service.connect("owner", "google-docs");
+    const state2 = new URL(conn2.connectLink!).searchParams.get("state")!;
+    await service.completeGoogle("owner", state2, "code-2");
+    await assert.rejects(
+      broker.proxy("owner", "google:" + state2, "google-docs", "https://docs.googleapis.com/v1/documents/doc_1", "GET"),
+    );
+    const catalogAfterDirectWipe = await service.catalog("owner");
+    assert.equal(catalogAfterDirectWipe.find((item) => item.id === conn2.id)?.status, "revoked");
+    assert.deepEqual(service.drainRevokedApps("owner"), ["google-docs"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

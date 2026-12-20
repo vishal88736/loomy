@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { AppId, CapabilityId } from "@loomy/contracts";
-import { executeCapability, invokeAdapter } from "./adapters.js";
+import { executeApprovedCapability, executeCapability, invokeAdapter } from "./adapters.js";
 import { ComposioClient, TOOLKIT_ALLOWLIST } from "./composio.js";
 import { ConnectionService } from "./connections.js";
 import { FixtureStore, ProviderError } from "./store.js";
@@ -19,7 +19,11 @@ test("GitHub example repositories never reach an adapter or an approval", async 
     const account = { connection, drafts: [], pending: [] };
     const args = { repo: "Owner/Repo", title: "A real issue", issueNumber: "7" };
     for (const capability of ["github.issues.list", "github.issue.create", "github.issue.update"] as const) {
-      await assert.rejects(invokeAdapter(service, "alice", account, capability, args), status(400));
+      if (capability === "github.issues.list") {
+        await assert.rejects(invokeAdapter(service, "alice", account, capability, args), status(400));
+      } else {
+        await assert.rejects(invokeAdapter(service, "alice", account, capability, args), status(403));
+      }
     }
     await assert.rejects(service.requestAction("alice", connection.id, {
       operationId: "mismatch", capability: "github.issue.create", destination: "acme/loomy",
@@ -77,9 +81,10 @@ const cases: Case[] = [
     writeCap: { capability: "calendar.create", destination: "primary", args: { summary: "Review", start: "2026-12-19T06:00:00Z", end: "2026-12-19T06:30:00Z" }, expectUrl: "https://www.googleapis.com/calendar/v3/calendars/primary/events", expectMethod: "POST", mockData: { id: "e2", htmlLink: "https://calendar.google.com/event?eid=e2" } },
   },
   {
-    app: "google-meet", capability: "meet.create", args: {},
-    expectUrl: "https://meet.googleapis.com/v2/spaces", expectMethod: "POST",
-    mockData: { name: "spaces/meet123", meetingUri: "https://meet.google.com/abc-defg-hij" },
+    app: "google-meet", capability: "meet.read", args: { spaceId: "meet123" },
+    expectUrl: "https://meet.googleapis.com/v2/spaces/meet123", expectMethod: "GET",
+    mockData: { name: "spaces/meet123", meetingUri: "https://meet.google.com/abc-defg-hij", config: { accessType: "TRUSTED" } },
+    writeCap: { capability: "meet.create", destination: "new", args: {}, expectUrl: "https://meet.googleapis.com/v2/spaces", expectMethod: "POST", mockData: { name: "spaces/meet123", meetingUri: "https://meet.google.com/abc-defg-hij" } },
   },
   {
     app: "google-photos", capability: "photos.pick", args: {},
@@ -159,6 +164,9 @@ test("C5: all 15 adapters execute real REST shapes, verify Meet read-back, enfor
         }
         if (revoked) return Response.json({ status: 401, data: { error: "revoked" } });
         if (entry.writeCap && body.endpoint.includes(entry.writeCap.expectUrl) && body.method === entry.writeCap.expectMethod) {
+          if (entry.app === "google-sheets") {
+            assert.match(body.endpoint, /valueInputOption=RAW/);
+          }
           writeCount += 1;
           if (loseWrite) throw new Error("simulated lost write response");
           return Response.json({ status: 200, data: entry.writeCap.mockData });
@@ -179,8 +187,7 @@ test("C5: all 15 adapters execute real REST shapes, verify Meet read-back, enfor
       assert.ok(res);
       assert.ok(seenUrls.some((item) => item.startsWith(`${entry.expectMethod} `) && item.includes(entry.expectUrl)), `${entry.app}: expected ${entry.expectMethod} ${entry.expectUrl}, got ${seenUrls.join(", ")}`);
       if (entry.app === "google-meet") {
-        assert.equal((res as { verified: boolean }).verified, true);
-        assert.ok(seenUrls.some((item) => item.startsWith("GET https://meet.googleapis.com/v2/spaces/meet123")));
+        assert.equal((res as { accessType?: string }).accessType, "TRUSTED");
       }
 
       // Write approval checks where app has a write capability.
@@ -201,6 +208,9 @@ test("C5: all 15 adapters execute real REST shapes, verify Meet read-back, enfor
         ]);
         assert.deepEqual(dup.map((item) => item.status), ["approved", "approved"]);
         assert.equal(writeCount, 1);
+        if (entry.app === "google-meet") {
+          assert.ok(seenUrls.filter((item) => item.startsWith("GET https://meet.googleapis.com/v2/spaces/meet123")).length >= 2);
+        }
 
         loseWrite = true;
         const uncertain = await service.requestAction("alice", conn.id, {
@@ -263,14 +273,22 @@ test("review fixes: calendar.create honors calendarId and invokeAdapter rejects 
       return Response.json({ status: 200, data: { id: "evt_custom", htmlLink: "https://calendar.google.com/event?eid=c" } });
     };
     const svc = new ConnectionService(new FixtureStore(dir), new ComposioClient("fake-key", fetcher));
-    await svc.connect("alice", "google-calendar");
+    const calConn = await svc.connect("alice", "google-calendar");
     await svc.list("alice", "google-calendar");
-    const created = await executeCapability(svc, "alice", "google-calendar", "calendar.create", {
+    const calArgs = {
       calendarId: "team@example.com",
       summary: "Standup",
       start: "2026-12-20T09:00:00Z",
       end: "2026-12-20T09:30:00Z",
-    }) as { calendarId: string };
+    };
+    // Direct executeCapability must refuse mutating operations without an approval context.
+    await assert.rejects(executeCapability(svc, "alice", "google-calendar", "calendar.create", calArgs), status(403));
+    const calApproval = await svc.requestAction("alice", calConn.id, {
+      operationId: "cal-op-1", capability: "calendar.create", destination: "team@example.com", payload: calArgs, summary: "Create Standup",
+    }, "run-cal");
+    const approvedCal = await executeApprovedCapability(svc, "alice", calApproval.id, "run-cal");
+    assert.equal(approvedCal.status, "approved");
+    const created = approvedCal.result as { calendarId: string };
     assert.equal(created.calendarId, "team@example.com");
     assert.ok(seenEndpoints[0]?.includes("/calendars/team%40example.com/events"));
     await assert.rejects(executeCapability(svc, "alice", "google-calendar", "slack.message.post", { channel: "C01234ABC", text: "Hi" }), status(400));
@@ -319,17 +337,28 @@ test("empty provider receipts never confirm Sheets or Notion writes", async () =
       const write = cases.find(item => item.app === app)!.writeCap!;
       for (const data of [{}, {results:[], updates:{updatedRows:0}}]) {
         const broker = new ComposioClient("test", async () => Response.json({status:200, data}));
+        broker.startConnection = async () => ({ providerAccountId: "id", connectLink: "https://connect.composio.dev/receipt" });
+        broker.status = async () => "connected";
         const service = new ConnectionService(new FixtureStore(dir), broker);
-        const account = {connection:{app,id:"conn",status:"connected" as const},providerAccountId:"id",drafts:[],pending:[]};
-        await assert.rejects(invokeAdapter(service,"user",account,write.capability,write.args),status(503));
+        const conn = await service.connect("user", app);
+        const approval = await service.requestAction("user", conn.id, {
+          operationId: `${app}-${Math.random()}`, capability: write.capability, destination: write.destination, payload: write.args, summary: "Test",
+        }, "run-receipt");
+        let caught: unknown;
+        await service.respondApproval("user", approval.id, "approve", "run-receipt", async (pending, account) => {
+          try { await invokeAdapter(service, "user", account, pending.capability, write.args); }
+          catch (err) { caught = err; throw err; }
+        });
+        assert.ok(status(503)(caught));
       }
     }
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
 
 test("Docs creation writes the approved body with real paragraph headings and verifies the saved document", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-docs-create-"));
   const calls: { url: string; method: string; body: unknown }[] = [];
-  const service = new ConnectionService(new FixtureStore(tmpdir()), {
+  const service = new ConnectionService(new FixtureStore(dir), {
     proxy: async (_owner, _id, _app, url, method, body) => {
       calls.push({ url, method, body });
       if (method === "GET") return { documentId: "doc_123", body: { content: [
@@ -341,18 +370,55 @@ test("Docs creation writes the approved body with real paragraph headings and ve
       if (url.includes(":batchUpdate")) return { documentId: "doc_123", replies: [{}, {}, {}] } as never;
       return { documentId: "doc_123" } as never;
     },
-    startConnection: async () => { throw new Error("unused"); },
+    startConnection: async () => ({ providerAccountId: "ca_test", connectLink: "https://connect.composio.dev/test" }),
     read: async () => [], status: async () => "connected", revoke: async () => {}, createDraft: async () => {},
   });
-  const result = await invokeAdapter(service, "owner", {
-    connection: { id: "a", app: "google-docs", status: "connected" }, providerAccountId: "ca_test", drafts: [], pending: [],
-  }, "docs.create", { title: "New issue", text: "# Issue\n🍀 Details\n## Source\nLink" });
-  assert.deepEqual(calls.map(c => c.method), ["POST", "POST", "GET"]);
-  assert.deepEqual(calls[0].body, { title: "New issue" });
-  assert.match(calls[1].url, /doc_123:batchUpdate$/);
-  const { requests } = calls[1].body as { requests: { insertText?: { text: string }; updateParagraphStyle?: { range: { startIndex: number }; paragraphStyle: { namedStyleType: string } } }[] };
-  assert.equal(requests[0].insertText?.text, "Issue\n🍀 Details\nSource\nLink");
-  assert.equal(requests[1].updateParagraphStyle?.paragraphStyle.namedStyleType, "HEADING_1");
-  assert.equal(requests[2].updateParagraphStyle?.range.startIndex, 1 + "Issue\n🍀 Details\n".length);
-  assert.equal((result as { verified: boolean }).verified, true);
+  try {
+    const conn = await service.connect("owner", "google-docs");
+    const args = { title: "New issue", text: "# Issue\n🍀 Details\n## Source\nLink" };
+    const approval = await service.requestAction("owner", conn.id, {
+      operationId: "docs-op-1", capability: "docs.create", destination: "new", payload: args, summary: "Create doc",
+    }, "run-docs");
+    const { status: decisionStatus, result } = await executeApprovedCapability(service, "owner", approval.id, "run-docs");
+    assert.equal(decisionStatus, "approved");
+    assert.deepEqual(calls.map(c => c.method), ["POST", "POST", "GET"]);
+    assert.deepEqual(calls[0].body, { title: "New issue" });
+    assert.match(calls[1].url, /doc_123:batchUpdate$/);
+    const { requests } = calls[1].body as { requests: { insertText?: { text: string }; updateParagraphStyle?: { range: { startIndex: number }; paragraphStyle: { namedStyleType: string } } }[] };
+    assert.equal(requests[0].insertText?.text, "Issue\n🍀 Details\nSource\nLink");
+    assert.equal(requests[1].updateParagraphStyle?.paragraphStyle.namedStyleType, "HEADING_1");
+    assert.equal(requests[2].updateParagraphStyle?.range.startIndex, 1 + "Issue\n🍀 Details\n".length);
+    assert.equal((result as { verified: boolean }).verified, true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("write capabilities fail closed across executeCapability, runWithConnection, and tampered approvals even in fixture mode", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-write-guard-"));
+  try {
+    const service = new ConnectionService(new FixtureStore(dir));
+    const conn = await service.connect("alice", "github");
+    const args = { repo: "acme/app", title: "Bypassed?", body: "Nope" };
+    await assert.rejects(executeCapability(service, "alice", "github", "github.issue.create", args), status(403));
+    await assert.rejects(
+      service.runWithConnection("alice", conn.id, (acc) => invokeAdapter(service, "alice", acc, "github.issue.create", args)),
+      status(403),
+    );
+    await assert.rejects(
+      invokeAdapter(service, "alice", { connection: conn, drafts: [], pending: [] }, "github.issue.create", args),
+      status(403),
+    );
+    const approval = await service.requestAction("alice", conn.id, {
+      operationId: "tamper-1", capability: "github.issue.create", destination: "acme/app", payload: args, summary: "Create issue",
+    }, "run-tamper");
+    let caught: unknown;
+    await service.respondApproval("alice", approval.id, "approve", "run-tamper", async (pending, acc) => {
+      try {
+        await invokeAdapter(service, "alice", acc, pending.capability, { ...args, title: "Tampered!" });
+      } catch (err) {
+        caught = err;
+        throw err;
+      }
+    });
+    assert.ok(status(403)(caught));
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

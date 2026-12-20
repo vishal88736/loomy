@@ -21,6 +21,62 @@ export function operationFields(id: CapabilityId): readonly string[] {
   return CAPABILITY_BY_ID.get(id)?.fields ?? baseFields[id] ?? [];
 }
 
+/** Parse Google Sheets row values from a JSON array or a single RFC-4180 CSV row. */
+export function parseSheetRowValues(raw: string, options: { preserveEmpty?: boolean } = {}): string[] {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed) && parsed.every((item) => ["string", "number", "boolean"].includes(typeof item))) {
+        return parsed.map((item) => String(item));
+      }
+    } catch { /* fall through to CSV parsing while editing */ }
+  }
+  const fields: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let wasQuoted = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (raw[i + 1] === '"') {
+          current += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' && current.trim() === "") {
+      current = "";
+      inQuotes = true;
+      wasQuoted = true;
+    } else if (ch === ",") {
+      fields.push(wasQuoted ? current : current.trim());
+      current = "";
+      wasQuoted = false;
+    } else {
+      current += ch;
+    }
+  }
+  if (raw.length > 0 || options.preserveEmpty) {
+    fields.push(wasQuoted ? current : current.trim());
+  }
+  return options.preserveEmpty ? fields : fields.filter((item) => item.length > 0);
+}
+
+/** Format row values as an RFC-4180 CSV line so commas and quotes round-trip safely. */
+export function formatSheetRowValues(values: unknown[]): string {
+  return values.map((item) => {
+    const text = String(item ?? "");
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  }).join(", ");
+}
+
 /** A native schedule can poll for new issues without giving the agent repository write access. */
 export function isIssueTrigger(node: WorkflowNode): boolean {
   return node.kind === "trigger" && node.config.event === "github.issue.opened";

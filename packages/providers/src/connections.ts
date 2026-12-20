@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { ActionApproval, AppId, ApprovalBinding, CapabilityId, Connection, ConnectionState, DraftApproval, ExpectedApprovalBinding } from "@loomy/contracts";
@@ -77,19 +78,91 @@ function draftInput(draft: Draft) {
 }
 
 /** Per-owner multi-app brokerage shared by the API and native runner on the single host. */
+export type ApprovedExecutionContext = {
+  ownerId: string;
+  connectionId: string;
+  app: AppId;
+  capability: CapabilityId;
+  destination: string;
+  payloadHash: string;
+  approvalId: string;
+  payload: unknown;
+};
+
+// Only ConnectionService.respondApproval enters approvedExecution; runWithConnection enters readOnlyScope.
+const approvedExecution = new AsyncLocalStorage<ApprovedExecutionContext>();
+const readOnlyScope = new AsyncLocalStorage<boolean>();
+
+/** Enforce defense-in-depth at the adapter boundary: mutations require an active, hash-bound approval context. */
+export function assertApprovedExecution(
+  ownerId: string,
+  account: StoredAccount,
+  capability: CapabilityId,
+  args: Record<string, unknown>,
+): void {
+  const ctx = approvedExecution.getStore();
+  if (!ctx || readOnlyScope.getStore() === true) {
+    throw new ProviderError(403, `Write capability "${capability}" requires an explicit approved execution context.`);
+  }
+  if (
+    ctx.ownerId !== ownerId ||
+    ctx.connectionId !== account.connection.id ||
+    ctx.app !== account.connection.app ||
+    ctx.capability !== capability ||
+    hashPayload(args) !== hashPayload(ctx.payload)
+  ) {
+    throw new ProviderError(403, `Write capability "${capability}" does not match the approved execution context.`);
+  }
+}
+
+/** True when executing inside ConnectionService.runWithConnection without an approval grant. */
+export function isInReadOnlyScope(): boolean {
+  return readOnlyScope.getStore() === true && !approvedExecution.getStore();
+}
+
 export class ConnectionService {
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly namespace: string;
   private readonly legacyNamespace: string;
+  private readonly revokedApps = new Map<string, Set<AppId>>();
+  private onRevoked?: (ownerId: string, app: AppId) => void | Promise<void>;
 
   private readonly statusTimeoutMs: number;
   readonly photos: PhotoPickerService;
 
-  constructor(private readonly store: FixtureStore, readonly broker?: AccountBroker, options?: { statusTimeoutMs?: number }) {
+  constructor(
+    private readonly store: FixtureStore,
+    readonly broker?: AccountBroker,
+    options?: { statusTimeoutMs?: number; onRevoked?: (ownerId: string, app: AppId) => void | Promise<void> },
+  ) {
     this.namespace = broker ? "gmail-connections-v2" : "connections-v2";
     this.legacyNamespace = broker ? "gmail-accounts" : "accounts";
     this.statusTimeoutMs = options?.statusTimeoutMs ?? 5_000;
+    this.onRevoked = options?.onRevoked;
     this.photos = new PhotoPickerService(this.store, this);
+  }
+
+  /** Register a listener notified whenever a connected account transitions to revoked. */
+  setRevokedHandler(handler: (ownerId: string, app: AppId) => void | Promise<void>) {
+    this.onRevoked = handler;
+  }
+
+  /** Return and clear apps whose connected accounts transitioned to revoked for this owner. */
+  drainRevokedApps(ownerId: string): AppId[] {
+    const apps = this.revokedApps.get(ownerId);
+    if (!apps?.size) return [];
+    this.revokedApps.delete(ownerId);
+    return [...apps];
+  }
+
+  private recordRevokedApp(ownerId: string, app: AppId) {
+    let apps = this.revokedApps.get(ownerId);
+    if (!apps) {
+      apps = new Set();
+      this.revokedApps.set(ownerId, apps);
+    }
+    apps.add(app);
+    void Promise.resolve(this.onRevoked?.(ownerId, app)).catch(() => {});
   }
 
   /** A per-owner serialized transaction avoids racing migration, connect, approval, and revoke. */
@@ -135,12 +208,14 @@ export class ConnectionService {
     return this.store.write(this.namespace, ownerId, record);
   }
 
-  private markRevoked(account: StoredAccount) {
+  private markRevoked(account: StoredAccount, ownerId?: string) {
+    const wasConnected = account.connection.status === "connected";
     account.connection.status = "revoked";
     delete account.connection.connectLink;
     for (const pending of account.pending) {
       if (pending.approval.status === "pending") pending.approval.status = "stale";
     }
+    if (wasConnected && ownerId) this.recordRevokedApp(ownerId, account.connection.app);
   }
 
   private async observeStatus(ownerId: string, providerAccountId: string, app: AppId): Promise<ConnectionState | undefined> {
@@ -181,7 +256,7 @@ export class ConnectionService {
         delete account.connection.connectLink;
       }
     } else if (observed === "revoked" || account.connection.status === "connected") {
-      this.markRevoked(account);
+      this.markRevoked(account, ownerId);
     } else {
       return false;
     }
@@ -204,10 +279,40 @@ export class ConnectionService {
     return items.filter((item) => !app || item.app === app);
   }
 
-  /** Refresh pending authorizations separately so a provider outage cannot hide unrelated apps. */
+  /** Refresh pending authorizations separately and sync local direct Google grants so catalog never shows stale connected state. */
   async catalog(ownerId: string) {
     const cached = await this.listCached(ownerId);
+    const localGoogleIds = this.broker instanceof GoogleBroker
+      ? await this.store.read<OwnerConnections>(this.namespace, ownerId).then((rec) => {
+          const map = new Map<string, string>();
+          if (rec?.version === 2) {
+            for (const [id, acct] of Object.entries(rec.accounts)) {
+              if (acct.connection.status === "connected" && acct.providerAccountId?.startsWith("google:")) {
+                map.set(id, acct.providerAccountId);
+              }
+            }
+          }
+          return map;
+        })
+      : new Map<string, string>();
     return Promise.all(cached.map(async item => {
+      if (item.status === "connected" && localGoogleIds.has(item.id) && this.broker instanceof GoogleBroker) {
+        const providerAccountId = localGoogleIds.get(item.id)!;
+        // Direct Google status checks read local encrypted storage only (no network calls).
+        const localStatus = await this.broker.status(ownerId, providerAccountId, item.app);
+        if (localStatus === "revoked") {
+          return this.transaction(ownerId, async (record) => {
+            const account = record.accounts[item.id];
+            if (!account) return { ...item, status: "revoked" as const };
+            if (account.connection.status === "connected") {
+              this.markRevoked(account, ownerId);
+              await this.write(ownerId, record);
+            }
+            return { ...account.connection };
+          });
+        }
+        return item;
+      }
       if (item.status !== "pending") return item;
       try { return await this.get(ownerId, item.id); }
       catch (error) {
@@ -325,7 +430,7 @@ export class ConnectionService {
     return this.transaction(ownerId, async (record) => {
       const current = this.owned(record, connectionId);
       if (current.providerAccountId) await this.broker?.revoke(ownerId, current.providerAccountId, current.connection.app);
-      this.markRevoked(current);
+      this.markRevoked(current, ownerId);
       await this.write(ownerId, record);
       return { ...current.connection };
     });
@@ -539,8 +644,24 @@ export class ConnectionService {
             await this.write(ownerId, record);
             return { ...approval };
           }
-          try { await executor(pending, account); }
+          const grant: ApprovedExecutionContext = {
+            ownerId,
+            connectionId: account.connection.id,
+            app: pending.app,
+            capability: pending.capability,
+            destination: pending.destination,
+            payloadHash: pending.payloadHash,
+            approvalId: pending.approval.id,
+            payload: pending.payload,
+          };
+          try {
+            await readOnlyScope.run(false, () => approvedExecution.run(grant, () => executor(pending, account)));
+          }
           catch (error) {
+            if (error instanceof ProviderError && error.revoked) {
+              this.markRevoked(account, ownerId);
+              await this.write(ownerId, record);
+            }
             // Record only the operation and a safe category. A lost response must never cause a second dispatch.
             console.warn("Connected write unconfirmed", {
               app: pending.app, capability: pending.capability, workflow: Boolean(pending.binding?.workflowId),
@@ -594,11 +715,19 @@ export class ConnectionService {
     });
   }
 
-  /** Execute a read-only call against an owner's active connection. */
+  /** Execute a read-only call against an owner's active connection. Writes are blocked inside this scope. */
   async runWithConnection<T>(ownerId: string, connectionId: string, task: (account: StoredAccount) => Promise<T>): Promise<T> {
     return this.transaction(ownerId, async (record) => {
       const account = await this.requireInTx(ownerId, record, connectionId);
-      return task(account);
+      try {
+        return await readOnlyScope.run(true, () => task(account));
+      } catch (error) {
+        if (error instanceof ProviderError && error.revoked) {
+          this.markRevoked(account, ownerId);
+          await this.write(ownerId, record);
+        }
+        throw error;
+      }
     });
   }
 }

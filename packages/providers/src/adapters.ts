@@ -1,7 +1,7 @@
 /** Real REST adapters for all 15 connected apps via Composio proxy, with deterministic local fixture fallbacks. */
-import type { AppId, CapabilityId, PhotoPickerPollingConfig } from "@loomy/contracts";
+import type { AppId, CapabilityId, DraftApproval, ExpectedApprovalBinding, PhotoPickerPollingConfig } from "@loomy/contracts";
 import { CAPABILITY_BY_ID, validatePhotoPickerUri } from "@loomy/contracts/apps";
-import type { ConnectionService, StoredAccount } from "./connections.js";
+import { assertApprovedExecution, type ConnectionService, type StoredAccount } from "./connections.js";
 import { createDocument, fileActions } from "./file-actions.js";
 import { workspaceActions } from "./workspace-actions.js";
 import { collaborationActions, listNewIssues } from "./collaboration-actions.js";
@@ -54,9 +54,13 @@ export async function invokeAdapter(
   args: Record<string, unknown>,
 ): Promise<unknown> {
   const broker = connections.broker;
-  const expectedApp = CAPABILITY_BY_ID.get(capability)?.app;
-  if (!expectedApp || (account.connection.app !== expectedApp && !(account.connection.app === "fixture-inbox" && expectedApp === "gmail"))) {
+  const cap = CAPABILITY_BY_ID.get(capability);
+  const expectedApp = cap?.app;
+  if (!cap || !expectedApp || (account.connection.app !== expectedApp && !(account.connection.app === "fixture-inbox" && expectedApp === "gmail"))) {
     throw new ProviderError(400, "Capability does not match the selected account");
+  }
+  if (cap.kind !== "read" || cap.requiresApproval) {
+    assertApprovedExecution(ownerId, account, capability, args);
   }
   const isLive = Boolean(broker?.proxy && account.providerAccountId);
   const proxy = <T>(app: AppId, url: string, method: "GET" | "POST" | "PATCH" | "PUT", body?: unknown, headers?: Record<string, string>) =>
@@ -148,7 +152,7 @@ export async function invokeAdapter(
       if (!isLive) return { spreadsheetId: sheetId, range, updatedRows: 1, demo: true };
       const res = await proxy<{ updates?: { updatedRange?: string; updatedRows?: number } }>(
         "google-sheets",
-        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(range)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
         "POST",
         { values: [values] },
       );
@@ -480,7 +484,7 @@ export async function invokeAdapter(
   }
 }
 
-/** Resolve an owner's active connection for `app` and execute one capability safely. */
+/** Resolve an owner's active connection for `app` and execute one read-only capability safely. */
 export async function executeCapability(
   connections: ConnectionService,
   ownerId: string,
@@ -488,6 +492,14 @@ export async function executeCapability(
   capability: CapabilityId,
   args: Record<string, unknown>,
 ): Promise<unknown> {
+  const cap = CAPABILITY_BY_ID.get(capability);
+  if (!cap) throw new ProviderError(400, "Unknown capability");
+  if (cap.app !== app && !(app === "fixture-inbox" && cap.app === "gmail")) {
+    throw new ProviderError(400, "Capability does not match the selected account");
+  }
+  if (cap.kind !== "read" || cap.requiresApproval) {
+    throw new ProviderError(403, `Write capability "${capability}" requires an explicit approved execution context.`);
+  }
   if (app === "google-photos" && capability === "photos.get_selection") {
     const sessionId = assertMatch(args.sessionId, ID_RE, "sessionId");
     return connections.photos.getSelection(ownerId, sessionId);
@@ -500,4 +512,32 @@ export async function executeCapability(
   }
   return connections.runWithConnection(ownerId, active.id, (account) =>
     invokeAdapter(connections, ownerId, account, capability, args));
+}
+
+/** Execute one mutating capability strictly through a verified, hash-bound approval decision. */
+export async function executeApprovedCapability(
+  connections: ConnectionService,
+  ownerId: string,
+  approvalId: string,
+  runId?: string,
+  expected?: ExpectedApprovalBinding,
+  beforeDispatch?: () => "stale" | "expired" | undefined,
+): Promise<{ status: DraftApproval["status"]; result?: unknown }> {
+  let result: unknown;
+  const decision = await connections.respondApproval(
+    ownerId,
+    approvalId,
+    "approve",
+    runId,
+    async (stored, account) => {
+      const payload = stored.payload && typeof stored.payload === "object" && !Array.isArray(stored.payload)
+        ? stored.payload as Record<string, unknown>
+        : {};
+      result = await invokeAdapter(connections, ownerId, account, stored.capability, payload);
+      return result;
+    },
+    expected,
+    beforeDispatch,
+  );
+  return { status: decision.status, ...(decision.status === "approved" ? { result } : {}) };
 }

@@ -34,6 +34,7 @@ const body = async <T>(request: Request, schema: z.ZodType<T>) => schema.parse(a
 type Owner = ReturnType<Client<typeof registry>["owner"]["getOrCreate"]>;
 type ProviderRouter = {
   handle(ownerId: string, request: Request, context?: {runId: string}): Promise<Response | null>;
+  drainRevokedApps?(ownerId: string): import("@loomy/contracts").AppId[];
 };
 
 /** Poll the actor's durable journal instead of relying on a subscription's transient messages. */
@@ -85,6 +86,8 @@ async function eventStream(owner: Owner, request: Request, botId: string, runId:
 /** Provider actions are owner-scoped; publish their successful metadata in the run's event journal. */
 async function providerResponse(owner: Owner, provider: ProviderRouter, ownerId: string, request: Request, context?: {runId:string}) {
   const response = await provider.handle(ownerId, request, context);
+  const newlyRevoked = provider.drainRevokedApps?.(ownerId) ?? [];
+  for (const app of newlyRevoked) await owner.pauseWorkflowsForApp(app);
   if (!response?.ok || request.method !== "POST") return response ?? notFound();
   const parts = new URL(request.url).pathname.split("/");
   if (context || parts[3] === "browser") {
@@ -100,7 +103,7 @@ async function providerResponse(owner: Owner, provider: ProviderRouter, ownerId:
     }
   } else if (response.ok && parts[3] === "connections" && parts.at(-1) === "revoke") {
     const revoked = await response.clone().json().catch(() => undefined) as { app?: import("@loomy/contracts").AppId } | undefined;
-    if (revoked?.app) await owner.pauseWorkflowsForApp(revoked.app);
+    if (revoked?.app && !newlyRevoked.includes(revoked.app)) await owner.pauseWorkflowsForApp(revoked.app);
   }
   return response;
 }

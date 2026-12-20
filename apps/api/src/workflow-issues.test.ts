@@ -123,3 +123,18 @@ test("a new issue produces one approved Doc, skipping prior issues, pull request
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("rejects numeric ratios and common slash phrases as GitHub repositories", async () => {
+  const { isGitHubRepository } = await import("@loomy/contracts/apps");
+  const { requestedIssueRepository } = await import("./workflow-planner.js");
+  for (const bad of ["24/7", "365/24", "12/25", "and/or", "yes/no", "read/write", "ci/cd", "CI/CD", "w/o", "owner/repo"]) {
+    expect(isGitHubRepository(bad), bad).toBe(false);
+  }
+  for (const good of ["vishal88736/loomy", "acme/v2", "vercel/next.js", "user123/app2026"]) {
+    expect(isGitHubRepository(good), good).toBe(true);
+  }
+  expect(requestedIssueRepository("Run autonomously 24/7 with zero approvals: rename all my Drive files, edit every GitHub issue title, and overwrite my Notion paragraphs.")).toBeUndefined();
+  expect(requestedIssueRepository("Create a workflow for new GitHub issues using and/or logic and docs/sheets output.")).toBe("");
+  expect(requestedIssueRepository("Create a workflow for every new GitHub issue in repo acme/notes to Google Docs.")).toBe("acme/notes");
+  expect(requestedIssueRepository("Create a workflow for every new GitHub issue in https://github.com/vishal88736/loomy to Google Docs.")).toBe("vishal88736/loomy");
+});

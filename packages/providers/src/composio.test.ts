@@ -442,3 +442,17 @@ test("Composio proxy maps TOOL_AUTH_BadConnectedAccountState HTTP 422 to recover
     );
   }
 });
+
+test("ComposioClient.status treats omitted is_disabled as enabled and explicit true as revoked", async () => {
+  const cases = [
+    { item: { id: "ca_1", status: "ACTIVE", toolkit: { slug: "github" } }, expected: "connected" },
+    { item: { id: "ca_1", status: "ACTIVE", toolkit: { slug: "github" }, auth_config: {} }, expected: "connected" },
+    { item: { id: "ca_1", status: "ACTIVE", toolkit: { slug: "github" }, is_disabled: false, auth_config: { is_disabled: false } }, expected: "connected" },
+    { item: { id: "ca_1", status: "ACTIVE", toolkit: { slug: "github" }, is_disabled: true, auth_config: { is_disabled: false } }, expected: "revoked" },
+    { item: { id: "ca_1", status: "ACTIVE", toolkit: { slug: "github" }, is_disabled: false, auth_config: { is_disabled: true } }, expected: "revoked" },
+  ] as const;
+  for (const entry of cases) {
+    const client = new ComposioClient("fake-key", async () => Response.json({ items: [entry.item] }));
+    assert.equal(await client.status("alice", "ca_1", "github"), entry.expected);
+  }
+});

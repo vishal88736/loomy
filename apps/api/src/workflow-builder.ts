@@ -1,7 +1,7 @@
 /** Convert model-selected catalog operations into an inert, typed draft with explicit approval gates. */
 import type { WorkflowDraftBody, WorkflowEdge, WorkflowNode } from "@loomy/contracts";
 import { CAPABILITY_BY_ID, isCapabilityId, isGitHubRepository, REAL_APPS } from "@loomy/contracts/apps";
-import { operationFields, validateWorkflowGraph } from "@loomy/contracts/workflow";
+import { operationFields, parseSheetRowValues, validateWorkflowGraph } from "@loomy/contracts/workflow";
 
 export type WorkflowRecipe = {
   name: string;
@@ -57,7 +57,7 @@ export function buildWorkflowDraft(recipe: WorkflowRecipe): WorkflowDraftBody {
       if (!fields.includes(field) || Object.hasOwn(config, field)) throw new Error("Unknown or duplicate field on " + cap.id);
       if (!value.trim()) continue;
       if (field === "repo" && !isGitHubRepository(value.trim())) throw new Error("Supply a real GitHub repository.");
-      config[field] = field === "values" ? value.split(",").map(s => s.trim()) : value.trim();
+      config[field] = field === "values" ? parseSheetRowValues(value) : value.trim();
     }
     if (cap.requiresApproval) append({ id: "gate" + (index + 1), kind: "approval", label: "Approve " + cap.label, config: {} });
     append({ id: "step" + (index + 1), kind: "action", label: cap.label, app: cap.app, capability: cap.id, config });
