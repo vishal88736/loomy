@@ -688,7 +688,7 @@ export const owner = actor({
           const outcome = await runPiTurn({
             engine, meter, answers, ownerId, db:c.db, bot:{...bot}, run:{...run},
             base:c.state.baseByRun[run.id],
-            emitted:c.state.events.filter(event=>event.runId===run.id&&event.type==="text").map(event=>event.type==="text"?event.text:"").join(""),
+            emitted:readEvents(c.state, bot.id, run.id, 0)!.events.filter(event => event.type === "text").map(event => event.text).join(""),
             hasPendingApproval: () => findDraft()?.status === "pending",
             storeBase:async base=>{
               c.state.baseByRun[run.id]=base;

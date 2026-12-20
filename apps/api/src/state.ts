@@ -1,3 +1,4 @@
+import { visibleRunEvents } from "./reply.js";
 import { newPushState, queuePush, type PushState } from "./push.js";
 import { randomUUID } from "node:crypto";
 import { messageParts, TERMINAL_RUN_STATUSES, type ReplyTarget, type ReplyQuote } from "@loomy/contracts";
@@ -85,7 +86,7 @@ export function resolveReply(state: OwnerState, botId: string, target: ReplyTarg
   if (!source) return;
   let text = source.prompt || "Image";
   if (eventId !== undefined) {
-    const parts = messageParts(state.events.filter(event => event.runId === runId));
+    const parts = messageParts(visibleRunEvents(state.events.filter(event => event.runId === runId)));
     const part = parts.find(item => "eventId" in item && item.eventId === eventId);
     if (!part || !("text" in part)) return;
     text = part.text;
@@ -168,12 +169,12 @@ export function readHistory(state: OwnerState, botId: string, cursor?: ChatCurso
   if (!forward) runs.reverse();
   const events = new Map<string, RunEvent[]>(runs.map(run => [run.id, []]));
   for (const event of state.events) events.get(event.runId)?.push(event);
-  return { runs: runs.map(run => ({ ...run, events: events.get(run.id) })), before, previousCreatedAt };
+  return { runs: runs.map(run => ({ ...run, events: visibleRunEvents(events.get(run.id)!) })), before, previousCreatedAt };
 }
 
 export function readEvents(state: OwnerState, botId: string, runId: string, cursor: number) {
   const run = state.runs.find((item) => item.id === runId && item.botId === botId);
-  return run ? { run, events: state.events.filter((event) => event.runId === runId && event.id > cursor) } : null;
+  return run ? { run, events: visibleRunEvents(state.events.filter((event) => event.runId === runId)).filter(event => event.id > cursor) } : null;
 }
 
 /** Pending approvals cannot be decided twice or after their turn ends. */

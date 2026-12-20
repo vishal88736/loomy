@@ -7,6 +7,30 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { flash, sarvamModels } from "./sarvam.js";
 import { test, expect } from "vitest";
 import { unansweredTurn, classifyTurnError, ensureVisibleOutput, projectText, turnTimeoutMs } from "./pi.js";
+import { emit, enqueue, newOwnerState, readEvents, readHistory, resolveReply } from "./state.js";
+
+test("Bedrock control tags stay private across streamed deltas, durable history, cursors, and quotes", () => {
+  const raw = "<thinking>hidden</thinking>\n\n<thinking>another plan</thinking>\n<response>Hello there</response>";
+  const project = (text: string) => projectText({ entries: [], docs: {
+    "pi.live": { generation: { message: { role: "assistant", content: [{ type: "text", text }] } } },
+  } }, 0);
+  for (let end = 1; end <= raw.length; end++) {
+    expect("Hello there".startsWith(project(raw.slice(0, end)))).toBe(true);
+  }
+  expect(project(raw)).toBe("Hello there");
+  expect(project("<thinking>never closed")).toBe("");
+  expect(project("Use 3 < 4 and <div> tags.")).toBe("Use 3 < 4 and <div> tags.");
+  const state = newOwnerState();
+  state.bots.push({ id: "bot", name: "Chat", instructions: "", createdAt: "" });
+  const run = enqueue(state, "bot", "Hello");
+  for (const text of ["<thi", "nking>hidden", "</thinking>\n<res", "ponse>Hello ", "there</response>"]) {
+    emit(state, run.id, { type: "text", text });
+  }
+  const visible = readHistory(state, "bot")!.runs[0].events!;
+  expect(visible.filter(e => e.type === "text").map(e => e.text).join("")).toBe("Hello there");
+  expect(JSON.stringify(readEvents(state, "bot", run.id, 2))).not.toContain("hidden");
+  expect(resolveReply(state, "bot", { runId: run.id, eventId: 2 })?.text).toBe("Hello there");
+});
 
 test("stream projection omits prior turns, reasoning, tool content and failed attempts",()=>{
   const assistant=(text:string,stopReason="stop")=>({role:"assistant",stopReason,content:[{type:"text",text},{type:"thinking",thinking:"private"}]});
