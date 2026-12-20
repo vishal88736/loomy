@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { ActionApproval, AppId, ApprovalBinding, CapabilityId, Connection, ConnectionState, DraftApproval, ExpectedApprovalBinding } from "@loomy/contracts";
 import { APP_BY_ID, isAppId } from "@loomy/contracts/apps";
+import { GoogleBroker } from "./google.js";
 import { ComposioGmail } from "./composio.js";
 import { PhotoPickerService } from "./photos.js";
 import { FixtureStore, ProviderError, withTimeout } from "./store.js";
@@ -165,7 +166,11 @@ export class ConnectionService {
       await this.write(ownerId, record);
       return true;
     }
-    const observed = await this.observeStatus(ownerId, account.providerAccountId, account.connection.app);
+    let observed = await this.observeStatus(ownerId, account.providerAccountId, account.connection.app);
+    // A single incomplete page must not permanently revoke a previously verified grant.
+    if (observed === undefined && account.connection.status === "connected") {
+      observed = await this.observeStatus(ownerId, account.providerAccountId, account.connection.app);
+    }
     if (observed === "connected") {
       if (account.connection.status === "connected") return false;
       // Re-check pending expiry after network round-trip so slow polls cannot promote expired attempts.
@@ -197,6 +202,37 @@ export class ConnectionService {
       }
     }
     return items.filter((item) => !app || item.app === app);
+  }
+
+  /** Refresh pending authorizations separately so a provider outage cannot hide unrelated apps. */
+  async catalog(ownerId: string) {
+    const cached = await this.listCached(ownerId);
+    return Promise.all(cached.map(async item => {
+      if (item.status !== "pending") return item;
+      try { return await this.get(ownerId, item.id); }
+      catch (error) {
+        if (!(error instanceof ProviderError) || error.status < 500) throw error;
+        return item;
+      }
+    }));
+  }
+
+  /** Accept a callback only for this signed-in owner's current, unexpired attempt. */
+  async completeGoogle(ownerId: string, state: string, code: string) {
+    return this.transaction(ownerId, async record => {
+      const id = "google:" + state;
+      const account = Object.values(record.accounts).find(item => item.providerAccountId === id);
+      if (!(this.broker instanceof GoogleBroker) || !account || account.connection.status !== "pending" ||
+          !account.attemptExpiresAt || Date.now() >= account.attemptExpiresAt || !code) {
+        throw new ProviderError(409, "Google authorization expired or already handled");
+      }
+      await this.broker.completeGoogle(ownerId, id, account.connection.app, code, account.attemptExpiresAt);
+      await this.refresh(ownerId, record, account);
+      if (account.connection.status !== ("connected" as ConnectionState)) {
+        await this.broker.revoke(ownerId, id, account.connection.app);
+        throw new ProviderError(409, "Reconnect this app.");
+      }
+    });
   }
 
   async list(ownerId: string, app?: AppId): Promise<Connection[]> {
@@ -527,7 +563,14 @@ let configured: ConnectionService | undefined;
 export function configuredGmailConnections() {
   if (process.env.LOOMY_TOOL_PROVIDER !== "composio" || !process.env.COMPOSIO_API_KEY) return undefined;
   const directory = process.env.LOOMY_PROVIDER_DATA_DIR ?? join(process.cwd(), ".rivet", "provider-data");
-  configured ??= new ConnectionService(new FixtureStore(directory), new ComposioGmail(process.env.COMPOSIO_API_KEY));
+  if (!configured) {
+    const store = new FixtureStore(directory);
+    const { GOOGLE_OAUTH_CLIENT_ID: client, GOOGLE_OAUTH_CLIENT_SECRET: secret, GOOGLE_OAUTH_TOKEN_KEY: tokenKey, LOOMY_PUBLIC_ORIGIN: origin } = process.env;
+    const broker = client && secret && tokenKey && origin
+      ? new GoogleBroker(process.env.COMPOSIO_API_KEY, store, { client, secret, origin, encryptionKey: Buffer.from(tokenKey, "base64") })
+      : new ComposioGmail(process.env.COMPOSIO_API_KEY);
+    configured = new ConnectionService(store, broker);
+  }
   return configured;
 }
 

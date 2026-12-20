@@ -3,7 +3,7 @@
 This document tracks Google services beyond the core 12 Google adapters implemented in C5 (`packages/providers/src/adapters.ts`), alongside account eligibility, API restrictions, and required scopes.
 
 Status legend:
-- **verified (mocked)**: Adapter implemented and verified locally against mocked REST contracts; live verification blocked pending `COMPOSIO_API_KEY` and dedicated test accounts (see R2 in [production-handoff.md](production-handoff.md)).
+- **verified (mocked)**: Adapter implemented and verified locally against mocked REST contracts; live verification requires enabled Google APIs, user consent and dedicated test accounts (see R2 in [production-handoff.md](production-handoff.md)).
 - **restricted**: Official API exists, but requires Google Workspace admin setup, sensitive/restricted OAuth verification, or paid project access.
 - **blocked**: Not enabled in the current catalog because credentials, OAuth verification, or product/account eligibility are absent.
 - **unavailable**: Cannot be offered to personal `@gmail.com` accounts via standard user OAuth.
@@ -43,7 +43,7 @@ All 15 real apps are registered in `@loomy/contracts/apps`, implemented in `pack
 | Google Tasks | `googletasks` | `tasks.list` (`tasks_list`), `tasks.create` (`tasks_request_create`, approval) | verified (mocked) | blocked (R2) |
 | Google Contacts | `googlecontacts` | `contacts.search` (`contacts_search`) | verified (mocked) | blocked (R2) |
 | Google Forms | `googleforms` | `forms.read` (`forms_read`), `forms.summarize` (`forms_summarize`, aggregates answer text) | verified (mocked) | blocked (R2) |
-| Google Chat | `googlechat` | `chat.spaces.list` (`chat_list_spaces`), `chat.message.create` (`chat_request_message`, approval) | verified (mocked) | blocked (Workspace + R2) |
+| Google Chat | `google_chat` | `chat.spaces.list` (`chat_list_spaces`), `chat.message.create` (`chat_request_message`, approval) | verified (mocked) | blocked (Workspace + R2) |
 | Slack | `slack` | `slack.thread.read` (`slack_read_thread`), `slack.message.post` (`slack_request_post`, approval) | verified (mocked) | blocked (R2) |
 | GitHub | `github` | `github.issues.list` (`github_list_issues`), `github.issue.create` (`github_request_issue`, approval) | verified (mocked) | blocked (R2) |
 | Notion | `notion` | `notion.pages.search` (`notion_search_pages`), `notion.blocks.append` (`notion_request_append`, approval) | verified (mocked) | blocked (R2) |

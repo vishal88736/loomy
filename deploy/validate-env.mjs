@@ -59,6 +59,14 @@ export function validateEnv(env, service) {
     if (read("LOOMY_MODEL_PROVIDER") === "sarvam") require("SARVAM_API_KEY");
     if (read("LOOMY_MODEL_PROVIDER") === "bedrock") require("AWS_REGION");
     if (read("LOOMY_TOOL_PROVIDER") === "composio") require("COMPOSIO_API_KEY");
+    const google = ["GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "GOOGLE_OAUTH_TOKEN_KEY"];
+    if (google.some(key => read(key))) {
+      require(...google);
+      if (origin?.protocol !== "https:") problems.push("Direct Google OAuth requires an HTTPS public origin");
+      if (!/^[a-zA-Z0-9+/]{43}=$/.test(read("GOOGLE_OAUTH_TOKEN_KEY") ?? "")) {
+        problems.push("GOOGLE_OAUTH_TOKEN_KEY must encode 32 random bytes as base64");
+      }
+    }
     if (read("LOOMY_BROWSER_PROVIDER") === "agentcore") {
       require("AWS_REGION", "LOOMY_AGENTCORE_BROWSER_IDENTIFIER", "LOOMY_ARTIFACTS_BUCKET", "LOOMY_ARTIFACTS_PREFIX");
     }

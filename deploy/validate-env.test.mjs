@@ -65,3 +65,12 @@ test("AWS-only cognito and bedrock mode validates without Supabase or Composio",
   assert.match(validateEnv({ ...awsOnly, LOOMY_WEEKLY_TOKEN_LIMIT: "abc" }, "api").join(), /LOOMY_WEEKLY_TOKEN_LIMIT/);
   assert.deepEqual(validateEnv({ ...awsOnly, LOOMY_WEEKLY_TOKEN_LIMIT: "0", LOOMY_DEFAULT_FREE_TOKENS: "25000" }, "api"), []);
 });
+
+test("direct Google grants require a complete HTTPS configuration and a 32-byte key", () => {
+  const partial = { ...fixture, GOOGLE_OAUTH_CLIENT_ID: "example" };
+  assert.match(validateEnv(partial, "api").join(), /GOOGLE_OAUTH_CLIENT_SECRET/);
+  const full = {...partial, LOOMY_PUBLIC_ORIGIN:"https://localhost", GOOGLE_OAUTH_CLIENT_SECRET:"test",
+    GOOGLE_OAUTH_TOKEN_KEY:Buffer.alloc(32).toString("base64")};
+  assert.deepEqual(validateEnv(full, "api"), []);
+  assert.match(validateEnv({...full,GOOGLE_OAUTH_TOKEN_KEY:"bad"}, "api").join(), /32 random bytes/);
+});

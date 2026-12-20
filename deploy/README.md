@@ -4,6 +4,14 @@ The single-host AWS pilot uses Pi Durable with Sarvam, AgentCore Browser with pr
 
 For Bedrock chat with voice input, store `SARVAM_DICTATION_API_KEY` in Secrets Manager and leave `SARVAM_API_KEY` unset. The latter selects Sarvam for chat and also provides a fallback for dictation. Existing bots retain their original model provider.
 
+## Direct Google app connections
+
+Keep the existing Google sign-in callback. Register an additional authorized redirect URI on the web client by appending `/api/loomy/connections/google/callback` to the exact HTTPS public origin. Enable the requested Google APIs, configure OAuth data access, and add test users while the consent screen is in testing.
+
+Store `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `GOOGLE_OAUTH_TOKEN_KEY` together in the deployment secret. The last value is an independent 32-byte random key encoded as base64. Preserve it with backups. Replacing it requires reauthorization or a grant migration. Keep Composio configured for Slack, GitHub, Notion, and existing brokered Google connections. With all three Google fields present, new Google grants use per-app consent, PKCE, and encrypted token storage. Disconnect removes the local grant. To revoke project-wide Google access, visit the Google Account permissions page.
+
+Verify the new flow with a dedicated account. Connect Drive, finish consent, return to Loomy, and run a read-only search for a known test file. Check denial and reconnect separately. Test the Photos Picker with the Picker API enabled. Calendar, Chat, Meet and restricted Gmail or Drive permissions can also require organization approval.
+
 ## Credential-free local Compose
 
 Run from a clean checkout with Docker, Compose v2 (2.40.3 verified), curl and jq:

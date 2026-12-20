@@ -65,7 +65,7 @@ export function createProviderRouter(options: {dataDir?: string; browserProvider
   const photos = connections?.photos;
 
   async function catalog(ownerId: string): Promise<CatalogEntry[]> {
-    const list = connections ? await connections.list(ownerId) : [];
+    const list = connections ? await connections.catalog(ownerId) : [];
     const byApp = new Map<AppId, typeof list>();
     for (const item of list) {
       const bucket = byApp.get(item.app) ?? [];
@@ -149,6 +149,16 @@ export function createProviderRouter(options: {dataDir?: string; browserProvider
             return json({ error: unconfiguredMessage(payload.app as AppId | undefined) }, 503);
           }
           return json({ error: unconfiguredMessage() }, 503);
+        }
+        if (id === "google" && action === "callback" && req.method === "GET") {
+          const query = new URL(req.url).searchParams;
+          const state = query.get("state") ?? "";
+          const code = query.get("code") ?? "";
+          if (!/^[A-Za-z0-9_-]{43}$/.test(state) || !code || code.length > 4096) {
+            return json({ error: "Google authorization cancelled or invalid. Return to Loomy to retry." }, 400);
+          }
+          await connections.completeGoogle(ownerId, state, code);
+          return new Response(null, { status: 303, headers: { Location: "/bots", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
         }
         if (!id && req.method === "GET") {
           const appParam = new URL(req.url).searchParams.get("app");

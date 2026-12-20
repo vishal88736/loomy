@@ -35,7 +35,7 @@ export const TOOLKIT_ALLOWLIST: Readonly<Partial<Record<AppId, ToolkitPolicy>>> 
   "google-tasks": { slug: "googletasks", allowedOrigins: ["https://tasks.googleapis.com"], requiredScopes: APP_BY_ID.get("google-tasks")!.requiredScopes },
   "google-contacts": { slug: "googlecontacts", allowedOrigins: ["https://people.googleapis.com"], requiredScopes: APP_BY_ID.get("google-contacts")!.requiredScopes },
   "google-forms": { slug: "googleforms", allowedOrigins: ["https://forms.googleapis.com"], requiredScopes: APP_BY_ID.get("google-forms")!.requiredScopes },
-  "google-chat": { slug: "googlechat", allowedOrigins: ["https://chat.googleapis.com"], requiredScopes: APP_BY_ID.get("google-chat")!.requiredScopes },
+  "google-chat": { slug: "google_chat", allowedOrigins: ["https://chat.googleapis.com"], requiredScopes: APP_BY_ID.get("google-chat")!.requiredScopes },
   slack: { slug: "slack", allowedOrigins: ["https://slack.com"], requiredScopes: APP_BY_ID.get("slack")!.requiredScopes },
   github: { slug: "github", allowedOrigins: ["https://api.github.com"], requiredScopes: APP_BY_ID.get("github")!.requiredScopes },
   notion: { slug: "notion", allowedOrigins: ["https://api.notion.com"], requiredScopes: APP_BY_ID.get("notion")!.requiredScopes },

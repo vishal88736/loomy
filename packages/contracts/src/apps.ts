@@ -314,7 +314,7 @@ export const REAL_APPS: readonly AppDefinition[] = [
   {
     id: "google-chat",
     displayName: "Google Chat",
-    toolkitSlug: "googlechat",
+    toolkitSlug: "google_chat",
     description: "List spaces and prepare approved messages.",
     icon: "googlechat",
     requiredScopes: ["https://www.googleapis.com/auth/chat.spaces.readonly", "https://www.googleapis.com/auth/chat.messages.create"],
