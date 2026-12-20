@@ -80,7 +80,15 @@ export class ComposioClient implements AccountBroker {
     } catch {
       throw new ProviderError(503, "Composio is unavailable");
     }
-    if (!response.ok) throw new ProviderError(503, "Composio rejected the request");
+    if (!response.ok) {
+      if (response.status === 422) {
+        const failure = await response.json().catch(() => ({})) as { error?: { slug?: unknown } };
+        if (failure.error?.slug === "TOOL_AUTH_BadConnectedAccountState") {
+          throw new ProviderError(409, "Connected account requires reconnection");
+        }
+      }
+      throw new ProviderError(503, "Composio rejected the request");
+    }
     if (response.status === 204) return undefined as T;
     try { return await response.json() as T; }
     catch { throw new ProviderError(503, "Composio returned an unexpected response"); }
@@ -182,10 +190,18 @@ export class ComposioClient implements AccountBroker {
       ...(body === undefined ? {} : { body }),
       ...(headers ? { parameters: Object.entries(headers).map(([name, value]) => ({ name, value, type: "header" })) } : {}),
     };
-    const result = await this.request<{ status?: number; data?: T }>("/tools/execute/proxy", "POST", payload);
     const name = APP_BY_ID.get(app)?.displayName ?? "Connected app";
+    const reconnectError = () =>
+      new ProviderError(409, `${name} access is unavailable. Reconnect ${name} and check the requested permissions.`);
+    let result: { status?: number; data?: T };
+    try {
+      result = await this.request<{ status?: number; data?: T }>("/tools/execute/proxy", "POST", payload);
+    } catch (error) {
+      if (error instanceof ProviderError && error.status === 409) throw reconnectError();
+      throw error;
+    }
     if (result.status === 401 || result.status === 403) {
-      throw new ProviderError(409, `${name} access is unavailable. Reconnect ${name} and check the requested permissions.`);
+      throw reconnectError();
     }
     if (result.status === 429) {
       throw new ProviderError(429, `${name} rate limit reached. Try again shortly.`);

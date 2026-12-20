@@ -415,3 +415,30 @@ test("Photos Library access is limited to album creation and title changes", () 
   title.search = "?updateMask=coverPhotoMediaItemId";
   assert.equal(allowedAlbumRequest("google-photos", title, "PATCH"), false);
 });
+
+test("Composio proxy maps TOOL_AUTH_BadConnectedAccountState HTTP 422 to recoverable 409", async () => {
+  const cases = [
+    {
+      http: 422,
+      body: { error: { slug: "TOOL_AUTH_BadConnectedAccountState", status: 422 } },
+      expectedStatus: 409,
+    },
+    {
+      http: 422,
+      body: { error: { slug: "OTHER_VALIDATION_ERROR", status: 422 } },
+      expectedStatus: 503,
+    },
+  ];
+  for (const item of cases) {
+    const client = new ComposioClient("fake-key", async () =>
+      Response.json(item.body, { status: item.http }),
+    );
+    await assert.rejects(
+      client.proxy("alice", "ca_notion", "notion", "https://api.notion.com/v1/search", "POST", {}),
+      (error: unknown) =>
+        error instanceof ProviderError &&
+        error.status === item.expectedStatus &&
+        (item.expectedStatus === 409 ? error.message.includes("Reconnect Notion") : true),
+    );
+  }
+});
