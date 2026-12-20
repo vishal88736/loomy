@@ -54,7 +54,7 @@ export type AccountBroker = {
   revoke(ownerId: string, accountId: string, app?: AppId): Promise<void>;
   read(ownerId: string, accountId: string): Promise<{ subject: string; body: string }[]>;
   createDraft(ownerId: string, accountId: string, draft: { subject: string; body: string }): Promise<void>;
-  proxy?<T = unknown>(ownerId: string, accountId: string, app: AppId, url: string, method: "GET" | "POST" | "PATCH", body?: unknown, headers?: Record<string, string>): Promise<T>;
+  proxy?<T = unknown>(ownerId: string, accountId: string, app: AppId, url: string, method: "GET" | "POST" | "PATCH" | "PUT", body?: unknown, headers?: Record<string, string>): Promise<T>;
 };
 
 function canonical(value: unknown): string {

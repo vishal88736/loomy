@@ -2,27 +2,12 @@
 import type { AppId, CapabilityId, PhotoPickerPollingConfig } from "@loomy/contracts";
 import { CAPABILITY_BY_ID, validatePhotoPickerUri } from "@loomy/contracts/apps";
 import type { ConnectionService, StoredAccount } from "./connections.js";
+import { fileActions } from "./file-actions.js";
+import { workspaceActions } from "./workspace-actions.js";
+import { collaborationActions } from "./collaboration-actions.js";
 import { ProviderError } from "./store.js";
 
-const ID_RE = /^[A-Za-z0-9_-]{3,128}$/;
-const RANGE_RE = /^[A-Za-z0-9 _'-]{1,64}![A-Za-z0-9:]{2,20}$/;
-const SLACK_CH_RE = /^[CGD][A-Z0-9]{4,32}$/;
-const REPO_RE = /^[A-Za-z0-9_.-]{1,64}\/[A-Za-z0-9_.-]{1,100}$/;
-const SPACE_RE = /^spaces\/[A-Za-z0-9_-]{3,64}$/;
-
-function assertMatch(value: unknown, re: RegExp, label: string): string {
-  if (typeof value !== "string" || !re.test(value.trim())) {
-    throw new ProviderError(400, `Invalid ${label}`);
-  }
-  return value.trim();
-}
-
-function asText(value: unknown, label: string, max = 4000): string {
-  if (typeof value !== "string" || !value.trim() || value.length > max) {
-    throw new ProviderError(400, `Invalid ${label}`);
-  }
-  return value.trim();
-}
+import { ID_RE, RANGE_RE, SLACK_CH_RE, REPO_RE, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
 
 function optionalText(value: unknown, max = 2000): string {
   return typeof value === "string" ? value.slice(0, max) : "";
@@ -74,10 +59,33 @@ export async function invokeAdapter(
     throw new ProviderError(400, "Capability does not match the selected account");
   }
   const isLive = Boolean(broker?.proxy && account.providerAccountId);
-  const proxy = <T>(app: AppId, url: string, method: "GET" | "POST" | "PATCH", body?: unknown, headers?: Record<string, string>) =>
+  const proxy = <T>(app: AppId, url: string, method: "GET" | "POST" | "PATCH" | "PUT", body?: unknown, headers?: Record<string, string>) =>
     broker!.proxy!<T>(ownerId, account.providerAccountId!, app, url, method, body, headers);
 
   switch (capability) {
+    case "gmail.draft.update":
+    case "drive.create":
+    case "drive.update":
+    case "docs.update":
+    case "sheets.update":
+    case "slides.update":
+      return fileActions(capability, args, isLive, proxy);
+    case "calendar.update":
+    case "meet.read":
+    case "meet.update":
+    case "photos.album.create":
+    case "photos.album.update":
+    case "tasks.update":
+    case "contacts.create":
+    case "contacts.update":
+      return workspaceActions(capability, args, isLive, proxy);
+    case "forms.create":
+    case "forms.update":
+    case "chat.message.update":
+    case "slack.message.update":
+    case "github.issue.update":
+    case "notion.block.update":
+      return collaborationActions(capability, args, isLive, proxy);
     case "gmail.read":
       return isLive
         ? { messages: await broker!.read(ownerId, account.providerAccountId!) }
@@ -302,11 +310,12 @@ export async function invokeAdapter(
       const query = asText(args.query, "contact query", 120);
       if (!isLive) return { contacts: [{ name: "Demo Contact", email: "demo@example.com" }] };
       const params = new URLSearchParams({ query, readMask: "names,emailAddresses", pageSize: "10" });
-      const res = await proxy<{ results?: { person?: { names?: { displayName?: string }[]; emailAddresses?: { value?: string }[] } }[] }>(
+      const res = await proxy<{ results?: { person?: { resourceName?: string; names?: { displayName?: string }[]; emailAddresses?: { value?: string }[] } }[] }>(
         "google-contacts", `https://people.googleapis.com/v1/people:searchContacts?${params}`, "GET",
       );
       return {
         contacts: (res.results ?? []).slice(0, 10).map((item) => ({
+          personId: item.person?.resourceName?.split("/")[1],
           name: item.person?.names?.[0]?.displayName ?? "",
           email: item.person?.emailAddresses?.[0]?.value ?? "",
         })),
@@ -471,7 +480,7 @@ export async function invokeAdapter(
         { "Notion-Version": "2022-06-28" },
       );
       if (res.results?.length !== 1 || !res.results[0]?.id) throw new ProviderError(503, "Notion did not confirm the appended block");
-      return { pageId, appended: res.results.length };
+      return { pageId, appended: res.results.length, blockId: res.results[0].id };
     }
   }
 }

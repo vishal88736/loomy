@@ -192,6 +192,10 @@ export function validateWorkflowGraph(
         } else if (node.app !== cap.app) {
           errors.push(`Node ${node.id} capability ${node.capability} does not match app ${node.app}.`);
         }
+        for (const field of cap.fields ?? []) {
+          const value = node.config[field];
+          if (typeof value !== "string" || !value.trim()) missingInputs.push(`${field} for "${node.label}"`);
+        }
         // Check explicit parameters before activating scheduled/live runs.
         const hasDynamicDriveInput = node.capability === "drive.search" && edges.some(
           (edge) => edge.to === node.id && (edge.toInput === "events" || edge.toInput === "query"),

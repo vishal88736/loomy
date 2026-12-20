@@ -392,7 +392,7 @@ async function advanceWorkflowSteps(params: {
           const resolved = resolveWriteRequest(targetNode, summaryText);
           const operationId = `${wfRun.occurrenceId}:${wfRun.workflowId}:v${wfRun.version}:${targetNode.id}`;
           const preview = formatApprovalPreview(targetNode.app, resolved.destination, active.id, resolved.payload);
-          const summary = `Approve ${targetNode.label} (${resolved.destination})`;
+          const summary = `Approve ${CAPABILITY_BY_ID.get(targetNode.capability)?.label ?? targetNode.label} (${resolved.destination})`;
           const staged = await stageBoundWrite(connections, {
             ownerId,
             runId,

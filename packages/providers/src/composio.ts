@@ -1,7 +1,15 @@
 import type { AppId, ConnectionState } from "@loomy/contracts";
 import { APP_BY_ID } from "@loomy/contracts/apps";
 import type { AccountBroker } from "./connections.js";
+import { encodeDraft } from "./adapter-input.js";
 import { ProviderError } from "./store.js";
+
+/** Permit only the two app-owned album operations outside the Picker origin. */
+export function allowedAlbumRequest(app: AppId, url: URL, method: string) {
+  if (app !== "google-photos" || url.origin !== "https://photoslibrary.googleapis.com" || url.hash) return false;
+  return (method === "POST" && url.pathname === "/v1/albums" && !url.search) ||
+    (method === "PATCH" && /^\/v1\/albums\/[A-Za-z0-9_-]{3,128}$/.test(url.pathname) && url.search === "?updateMask=title");
+}
 
 type InboxMessage = { subject: string; body: string };
 type ConnectedAccount = {
@@ -156,14 +164,14 @@ export class ComposioClient implements AccountBroker {
     accountId: string,
     app: AppId,
     url: string,
-    method: "GET" | "POST" | "PATCH",
+    method: "GET" | "POST" | "PATCH" | "PUT",
     body?: unknown,
     headers?: Record<string, string>,
   ): Promise<T> {
     const policy = policyFor(app);
     const parsed = URL.canParse(url) ? new URL(url) : undefined;
     if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password ||
-        !policy.allowedOrigins.includes(parsed.origin)) {
+        (!policy.allowedOrigins.includes(parsed.origin) && !allowedAlbumRequest(app, parsed, method))) {
       throw new ProviderError(400, "Disallowed provider endpoint");
     }
     const payload: Record<string, unknown> = {
@@ -206,27 +214,8 @@ export class ComposioClient implements AccountBroker {
 
   /** Store an unsent plain-text Gmail draft. There is no mail-sending operation. */
   async createDraft(ownerId: string, accountId: string, draft: { subject: string; body: string }) {
-    const parts: string[] = [];
-    let chunk = "";
-    for (const character of draft.subject) {
-      if (Buffer.byteLength(chunk + character) > 42) {
-        parts.push("=?UTF-8?B?" + Buffer.from(chunk).toString("base64") + "?=");
-        chunk = "";
-      }
-      chunk += character;
-    }
-    if (chunk) parts.push("=?UTF-8?B?" + Buffer.from(chunk).toString("base64") + "?=");
-    const encodedBody = Buffer.from(draft.body.replace(/\r?\n/g, "\r\n"), "utf8").toString("base64");
-    const mime = [
-      "Subject: " + parts.join("\r\n "),
-      "MIME-Version: 1.0",
-      "Content-Type: text/plain; charset=UTF-8",
-      "Content-Transfer-Encoding: base64",
-      "",
-      encodedBody.match(/.{1,76}/g)?.join("\r\n") ?? "",
-    ].join("\r\n");
     const result = await this.proxy<{ id?: string }>(ownerId, accountId, "gmail", gmailBase + "/drafts", "POST", {
-      message: { raw: Buffer.from(mime).toString("base64url") },
+      message: { raw: encodeDraft(draft) },
     });
     if (!result.id) throw new ProviderError(503, "Gmail did not confirm that the draft was created");
   }

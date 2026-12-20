@@ -1,7 +1,7 @@
 /** Port value extraction, upstream summarization, write request resolution, and approval preview formatting. */
 import type { AppId, WorkflowNode } from "@loomy/contracts";
-import { APP_BY_ID } from "@loomy/contracts/apps";
-import { validateDestination } from "./tools.js";
+import { APP_BY_ID, CAPABILITY_BY_ID } from "@loomy/contracts/apps";
+import { catalogWrite, validateDestination } from "./tools.js";
 
 /** Read one named output port value from an upstream workflow step output. */
 export function extractPortValue(node: WorkflowNode | undefined, rawOutput: unknown, port: string): unknown {
@@ -45,6 +45,8 @@ export function summarizeUpstream(upstream: Record<string, unknown>): string {
 export function resolveWriteRequest(node: WorkflowNode, summaryText: string): { destination: string; payload: Record<string, unknown> } {
   const cap = node.capability!;
   const app = node.app!;
+  const definition = CAPABILITY_BY_ID.get(cap);
+  if (definition?.fields && definition.requiresApproval) return catalogWrite(definition, node.config);
   switch (cap) {
     case "slack.message.post": {
       const channel = validateDestination(app, String(node.config.channel ?? ""));
@@ -97,7 +99,9 @@ export function formatApprovalPreview(app: AppId, destination: string, connectio
     ...(typeof payload.subject === "string" && payload.subject ? [`Subject: ${payload.subject}`] : []),
     ...(typeof payload.title === "string" && payload.title ? [`Title: ${payload.title}`] : []),
   ];
-  const content = typeof payload.text === "string"
+  const content = payload.draftId || payload.messageId || payload.ts
+    ? JSON.stringify(payload, null, 2)
+    : typeof payload.text === "string"
     ? payload.text
     : typeof payload.body === "string"
       ? payload.body

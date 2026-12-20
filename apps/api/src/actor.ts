@@ -1,3 +1,4 @@
+import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import { armPush, deliverPush, deviceFor, newPushState, removeDevice, subscribe, type subscriptionInput } from "./push.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -757,6 +758,7 @@ export const owner = actor({
               enabledApps: connectedApps,
               executeRead: async (app: AppId, capability: CapabilityId, args: Record<string, unknown>) => {
                 if (run.status !== "running") throw new ProviderError(409, "Run is no longer active.");
+                if (CAPABILITY_BY_ID.get(capability)?.kind !== "read") throw new ProviderError(400, "Write requires approval");
                 return executeCapability(broker, ownerId, app, capability, args);
               },
               requestWrite: async (app: AppId, capability: CapabilityId, destination: string, payload: Record<string, unknown>, summary: string, preview?: string) => {

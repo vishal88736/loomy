@@ -1,6 +1,7 @@
 /** Narrowly typed capability tools, untrusted-data framing, and bound write approvals. */
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { arr, num, obj, opt, str, union, bool } from "@earendil-works/pi-schema";
+import type { CapabilityDefinition } from "@loomy/contracts/apps";
 import type { ActionApproval, AppId, ApprovalBinding, CapabilityId } from "@loomy/contracts";
 import { APP_BY_ID, CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import { hashPayload, ProviderError, type ConnectionService } from "@loomy/providers";
@@ -104,7 +105,7 @@ export async function resolveOwnerConnection(connections: ConnectionService, own
 /** Stage an approval-gated write request bound to the exact owner, run, destination, and payload hash. */
 export async function stageBoundWrite(connections: ConnectionService, req: BoundWriteRequest): Promise<ActionApproval> {
   const cap = CAPABILITY_BY_ID.get(req.capability);
-  if (!cap || cap.app !== req.app) throw new ProviderError(400, "Capability does not match app");
+  if (!cap?.requiresApproval || cap.app !== req.app) throw new ProviderError(400, "Capability does not match app");
   const destination = validateDestination(req.app, req.destination);
   const connection = await connections.get(req.ownerId, req.connectionId);
   if (connection.app !== req.app || connection.status !== "connected") {
@@ -127,7 +128,19 @@ export type CapabilityBridge = {
   requestWrite(app: AppId, capability: CapabilityId, destination: string, payload: Record<string, unknown>, summary: string, preview?: string): Promise<string>;
 };
 
-/** Install narrowly typed tools for all enabled non-Gmail capabilities into a Pi Durable registry. */
+/** Bind a catalog operation to the same target in chat and in the graph. */
+export function catalogWrite(cap: CapabilityDefinition, args: Record<string, unknown>) {
+  const payload: Record<string, string> = {};
+  for (const field of cap.fields ?? []) {
+    const value = args[field];
+    if (typeof value !== "string" || !value.trim() || value.length > 4000) throw new ProviderError(400, "Invalid " + field);
+    payload[field] = value.trim();
+  }
+  const target = cap.targetField ? payload[cap.targetField] : cap.app === "gmail" ? "drafts" : "new";
+  return { destination: validateDestination(cap.app, target), payload };
+}
+
+/** Register only the operations available to this owner's connected apps. */
 export function installCapabilityTools(registry: ReturnType<typeof createRegistry>, bridge: CapabilityBridge) {
   const enabled = new Set(bridge.enabledApps);
   const tools = [];
@@ -389,6 +402,22 @@ export function installCapabilityTools(registry: ReturnType<typeof createRegistr
         execute: async ({ pageId, text }) => ({ output: [{ type: "text" as const, text: await bridge.requestWrite("notion", "notion.blocks.append", pageId, { pageId, text }, `Append content to Notion page ${pageId}`, text) }] }),
       }),
     );
+  }
+  for (const cap of CAPABILITY_BY_ID.values()) {
+    if (!enabled.has(cap.app) || !cap.fields) continue;
+    const fields = Object.fromEntries(cap.fields.map(field => [field, str({ minLength: 1, maxLength: 4000 })]));
+    tools.push(defineTool({
+      name: cap.id.replaceAll(".", "_"),
+      description: cap.requiresApproval ? "Request approval to " + cap.label.toLowerCase() + "." : cap.description,
+      parameters: obj(fields),
+      replay: "safe",
+      execute: async args => {
+        if (!cap.requiresApproval) return readTool(cap.app, cap.id)(args);
+        const { destination, payload } = catalogWrite(cap, args);
+        const result = await bridge.requestWrite(cap.app, cap.id, destination, payload, cap.label + " · " + destination, JSON.stringify(payload, null, 2));
+        return { output: [{ type: "text" as const, text: result }] };
+      },
+    }));
   }
   if (tools.length) {
     registry.install(defineExtension({ name: "loomy-capabilities", tools }));

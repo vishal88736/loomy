@@ -29,7 +29,7 @@ test("Google OAuth only grants the requested app to its owner, refreshes and dis
       assert.equal(createHash("sha256").update(body.get("code_verifier")!).digest("base64url"),challenge);
       assert.equal(body.get("redirect_uri"), settings.origin + googleCallback);
       return Response.json({access_token:"short",refresh_token:"private",expires_in:30,
-        scope:body.get("code")==="partial" ? "" : "https://www.googleapis.com/auth/drive.readonly"});
+        scope:body.get("code")==="partial" ? "" : "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file"});
     }
     assert.equal(new URL(String(url)).origin,"https://www.googleapis.com");
     assert.equal(new Headers(init?.headers).get("Authorization"),"Bearer renewed");
@@ -103,7 +103,7 @@ test("Google OAuth callback checks owner, redirects once, and updates the catalo
     assert.equal(body.get("code"), "auth-code");
     assert.equal(createHash("sha256").update(body.get("code_verifier")!).digest("base64url"), challenge);
     assert.equal(body.get("redirect_uri"), settings.origin + googleCallback);
-    return Response.json({access_token:"access",refresh_token:"refresh",expires_in:3600,scope:"https://www.googleapis.com/auth/drive.readonly"});
+    return Response.json({access_token:"access",refresh_token:"refresh",expires_in:3600,scope:"https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file"});
   });
   const service = new ConnectionService(store, broker);
   const router = createProviderRouter({dataDir: dir, toolProvider: "composio", connections: service});

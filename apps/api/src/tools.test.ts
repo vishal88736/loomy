@@ -80,7 +80,7 @@ test("C4: bound approvals prevent wrong-owner use, edited payloads, duplicate wr
   }
 });
 
-test("F09: installCapabilityTools registers typed tools for all 14 non-Gmail apps (reads framed, writes approval-gated)", async () => {
+test("F09: installCapabilityTools registers typed tools for all 15 apps (reads framed, writes approval-gated)", async () => {
   const calls: { kind: "read" | "write"; app: string; capability: string }[] = [];
   const registry = createRegistry();
   const tools = installCapabilityTools(registry, {
@@ -95,9 +95,10 @@ test("F09: installCapabilityTools registers typed tools for all 14 non-Gmail app
     },
   });
   const toolNames = new Set(tools.map((t) => t.name));
-  // Every non-Gmail capability must have a registered tool.
+  // The inbox and new Gmail draft tools have a dedicated bridge.
   const expectedTools = [
     "calendar_list_events", "calendar_request_event",
+    "gmail_draft_update", "drive_create", "drive_update", "docs_update", "sheets_update", "slides_update", "calendar_update", "meet_read", "meet_update", "photos_album_create", "photos_album_update", "tasks_update", "contacts_create", "contacts_update", "forms_create", "forms_update", "chat_message_update", "slack_message_update", "github_issue_update", "notion_block_update",
     "drive_search_files",
     "docs_read_document", "docs_request_create",
     "sheets_read_range", "sheets_request_append",
@@ -128,11 +129,15 @@ test("F09: installCapabilityTools registers typed tools for all 14 non-Gmail app
   expect(parsed.untrustedExternalData).toBe(true);
   expect(parsed.source).toBe("google-forms");
 
+  const cell = tools.find(t => t.name === "sheets_update")!;
+  const cellResult = await cell.execute({ spreadsheetId: "sheet_123", range: "Plan!C2", value: "Ready" } as never, {} as never, {} as never) as { output: { text: string }[] };
+  expect(cellResult.output[0].text).toContain("Pending approval for google-sheets:sheets.update:sheet_123");
   const meetTool = tools.find((t) => t.name === "meet_request_space")!;
   const writeOut = await meetTool.execute({} as never, {} as never, {} as never) as { output: { text: string }[] };
   expect(writeOut.output[0].text).toContain("Pending approval for google-meet:meet.create:new");
   expect(calls).toEqual([
     { kind: "read", app: "google-forms", capability: "forms.summarize" },
+    { kind: "write", app: "google-sheets", capability: "sheets.update" },
     { kind: "write", app: "google-meet", capability: "meet.create" },
   ]);
 });

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import type { AppId, CapabilityId, WorkflowDraftBody } from "@loomy/contracts";
 import { REAL_APPS } from "@loomy/contracts/apps";
-import { ConnectionService, FixtureStore } from "@loomy/providers";
+import { ConnectionService, FixtureStore, invokeAdapter } from "@loomy/providers";
 import { newOwnerState } from "./state.js";
 import { createWorkflow, decideWorkflowGate, executeWorkflowRun } from "./workflows.js";
 
@@ -19,8 +19,14 @@ function makeMockBroker(state: { revoked: Set<AppId>; calls: ProxyCall[]; drafts
     revoke: async (_owner, _acct, app) => { if (app) state.revoked.add(app); },
     read: async () => [{ subject: "Quarterly update", body: "Metrics look good." }],
     createDraft: async (_owner, _acct, draft) => { state.drafts.push(draft); },
-    proxy: async <T>(_owner: string, _acct: string, app: AppId, url: string, method: "GET" | "POST" | "PATCH", body?: unknown): Promise<T> => {
+    proxy: async <T>(_owner: string, _acct: string, app: AppId, url: string, method: "GET" | "POST" | "PATCH" | "PUT", body?: unknown): Promise<T> => {
       state.calls.push({ app, url, method, body });
+      if (method === "GET" && url.includes("people/abc?")) {
+        return { resourceName: "people/abc", etag: "v1", metadata: { sources: [{ type: "CONTACT", etag: "v1" }] } } as T;
+      }
+      if (method === "GET" && url.endsWith("/spaces/abc")) return { name: "spaces/abc" } as T;
+      const match = additionalWrites.find(row => row.app === app && row.method === method && new URL(url).pathname.endsWith(row.path));
+      if (match) return match.receipt as T;
       if (app === "google-drive") {
         return { files: [{ id: "drv-1", name: "Roadmap.docx", mimeType: "application/vnd.google-apps.document" }] } as T;
       }
@@ -181,6 +187,60 @@ const WRITE_CASES: {
   },
 ];
 
+/** Verify the exact upstream method and resource in addition to exercising both approval decisions. */
+const additionalWrites: {
+  app: AppId; capability: CapabilityId; method: string; path: string;
+  config: Record<string, string>; receipt: unknown;
+}[] = [
+  { app: "gmail", capability: "gmail.draft.update", method: "PUT", path: "/drafts/abc",
+    config: {"draftId": "abc", "to": "test@example.org", "subject": "abc", "body": "abc"}, receipt: {"id": "abc", "message": {"id": "msg"}} },
+  { app: "google-drive", capability: "drive.create", method: "POST", path: "drive/v3/files",
+    config: {"name": "abc"}, receipt: {"id": "abc", "name": "abc"} },
+  { app: "google-drive", capability: "drive.update", method: "PATCH", path: "drive/v3/files/abc",
+    config: {"fileId": "abc", "name": "abc"}, receipt: {"id": "abc", "name": "abc"} },
+  { app: "google-docs", capability: "docs.update", method: "POST", path: "documents/abc:batchUpdate",
+    config: {"documentId": "abc", "text": "abc"}, receipt: {"documentId": "abc", "replies": [{}]} },
+  { app: "google-sheets", capability: "sheets.update", method: "POST", path: "spreadsheets/abc/values:batchUpdate",
+    config: {"spreadsheetId": "abc", "range": "Sheet1!A1", "value": "abc"}, receipt: {"spreadsheetId": "abc", "totalUpdatedCells": 1, "responses": [{"updatedCells": 1, "updatedRange": "Sheet1!A1", "updatedData": {"values": [["abc"]]}}]} },
+  { app: "google-slides", capability: "slides.update", method: "POST", path: "presentations/abc:batchUpdate",
+    config: {"presentationId": "abc", "find": "abc", "replacement": "new"}, receipt: {"presentationId": "abc", "replies": [{"replaceAllText": {"occurrencesChanged": 1}}]} },
+  { app: "google-calendar", capability: "calendar.update", method: "PATCH", path: "calendars/primary/events/abc",
+    config: {"calendarId": "primary", "eventId": "abc", "summary": "abc"}, receipt: {"id": "abc", "summary": "abc"} },
+  { app: "google-meet", capability: "meet.update", method: "PATCH", path: "spaces/abc",
+    config: {"spaceId": "abc", "accessType": "RESTRICTED"}, receipt: {"name": "spaces/abc", "config": {"accessType": "RESTRICTED"}} },
+  { app: "google-photos", capability: "photos.album.create", method: "POST", path: "v1/albums",
+    config: {"title": "abc"}, receipt: {"id": "abc", "title": "abc"} },
+  { app: "google-photos", capability: "photos.album.update", method: "PATCH", path: "v1/albums/abc",
+    config: {"albumId": "abc", "title": "abc"}, receipt: {"id": "abc", "title": "abc"} },
+  { app: "google-tasks", capability: "tasks.update", method: "PATCH", path: "tasks/abc",
+    config: {"taskListId": "@default", "taskId": "abc", "title": "abc"}, receipt: {"id": "abc", "title": "abc"} },
+  { app: "google-contacts", capability: "contacts.create", method: "POST", path: "people:createContact",
+    config: {"givenName": "abc", "familyName": "abc"}, receipt: {"resourceName": "people/abc", "names": [{"givenName": "abc", "familyName": "abc"}]} },
+  { app: "google-contacts", capability: "contacts.update", method: "PATCH", path: "people/abc:updateContact",
+    config: {"personId": "abc", "givenName": "abc", "familyName": "abc"}, receipt: {"resourceName": "people/abc", "names": [{"givenName": "abc", "familyName": "abc"}]} },
+  { app: "google-forms", capability: "forms.create", method: "POST", path: "v1/forms",
+    config: {"title": "abc"}, receipt: {"formId": "abc", "info": {"title": "abc"}} },
+  { app: "google-forms", capability: "forms.update", method: "POST", path: "forms/abc:batchUpdate",
+    config: {"formId": "abc", "title": "abc"}, receipt: {"form": {"formId": "abc", "info": {"title": "abc"}}} },
+  { app: "google-chat", capability: "chat.message.update", method: "PATCH", path: "spaces/team1/messages/abc",
+    config: {"space": "spaces/team1", "messageId": "abc", "text": "abc"}, receipt: {"name": "spaces/team1/messages/abc", "text": "abc"} },
+  { app: "slack", capability: "slack.message.update", method: "POST", path: "chat.update",
+    config: {"channel": "C01234ABC", "ts": "12345.123456", "text": "abc"}, receipt: {"ok": true, "channel": "C01234ABC", "ts": "12345.123456", "text": "abc"} },
+  { app: "github", capability: "github.issue.update", method: "PATCH", path: "repos/acme/repo/issues/77",
+    config: {"repo": "acme/repo", "issueNumber": "77", "title": "abc"}, receipt: {"number": 77, "title": "abc", "html_url": "https://github.com/acme/repo/issues/77"} },
+  { app: "notion", capability: "notion.block.update", method: "PATCH", path: "blocks/abcdef123456",
+    config: {"blockId": "abcdef123456", "text": "abcdef123456"}, receipt: {"id": "abcdef123456", "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "abcdef123456"}]}} },
+];
+
+const mutations = additionalWrites.map(item => ({
+  ...item,
+  assertCalls(calls: ProxyCall[]) {
+    const writes = calls.filter(call => call.method !== "GET");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ app: item.app, method: item.method, url: expect.stringContaining(item.path) });
+  },
+}));
+
 function buildReadDraft(app: AppId, capability: CapabilityId, config: Record<string, unknown>): WorkflowDraftBody {
   return {
     name: `${app} read workflow`,
@@ -214,7 +274,9 @@ describe("F09: all 15 real app workflows execute against mocked AccountBroker RE
     expect(covered).toEqual(expected);
   });
 
-  for (const item of READ_CASES) {
+  const space = { app: "google-meet", capability: "meet.read", config: { spaceId: "abc" },
+    check: (out: unknown) => expect(out).toMatchObject({ spaceId: "abc" }) } as const;
+  for (const item of [...READ_CASES, space]) {
     test(`read app ${item.app} (${item.capability}): succeeds when connected and fails closed when revoked`, async () => {
       const dir = await mkdtemp(join(tmpdir(), `loomy-wf-${item.app}-`));
       try {
@@ -250,7 +312,7 @@ describe("F09: all 15 real app workflows execute against mocked AccountBroker RE
     });
   }
 
-  for (const item of WRITE_CASES) {
+  for (const item of [...WRITE_CASES, ...mutations]) {
     test(`write app ${item.app} (${item.capability}): deny=0 writes, approve=1 write, revoked=0 writes`, async () => {
       const dir = await mkdtemp(join(tmpdir(), `loomy-wf-${item.app}-`));
       try {
@@ -348,4 +410,32 @@ describe("F09: all 15 real app workflows execute against mocked AccountBroker RE
       await rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("each app offers read, write and edit operations, with approval required for every mutation", () => {
+  for (const app of REAL_APPS) {
+    expect(app.capabilities.some(cap => cap.kind === "read"), app.id).toBe(true);
+    expect(app.capabilities.some(cap => cap.kind === "write" && !cap.id.endsWith(".update")), app.id).toBe(true);
+    expect(app.capabilities.some(cap => cap.id.endsWith(".update")), app.id).toBe(true);
+    for (const cap of app.capabilities) expect(cap.requiresApproval, cap.id).toBe(cap.kind === "write");
+  }
+});
+
+test("new operations reject empty provider receipts instead of confirming a write", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-no-receipt-"));
+  try {
+    const broker = makeMockBroker({ revoked: new Set(), calls: [], drafts: [] });
+    const service = new ConnectionService(new FixtureStore(dir), broker);
+    const proxy = broker.proxy!;
+    broker.proxy = async <T>(...args: Parameters<typeof proxy>) =>
+      args[4] === "GET" ? proxy<T>(...args) : {} as T;
+    for (const item of additionalWrites) {
+      const conn = await service.connect("alice", item.app);
+      const account = await service.requireAccount("alice", conn.id);
+      await expect(invokeAdapter(service, "alice", account, item.capability, item.config), item.capability)
+        .rejects.toMatchObject({ status: 502 });
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

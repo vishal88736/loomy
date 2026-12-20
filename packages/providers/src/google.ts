@@ -1,7 +1,7 @@
 /** New Google grants go directly to Google. Previously linked accounts keep their original broker. */
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import type { AppId, ConnectionState } from "@loomy/contracts";
-import { ComposioClient, TOOLKIT_ALLOWLIST } from "./composio.js";
+import { allowedAlbumRequest, ComposioClient, TOOLKIT_ALLOWLIST } from "./composio.js";
 import { FixtureStore, ProviderError } from "./store.js";
 
 export const googleCallback = "/api/loomy/connections/google/callback";
@@ -121,10 +121,10 @@ export class GoogleBroker extends ComposioClient {
   }
 
   /** Send bearer tokens only to the selected app's approved API origins. Never retry an ambiguous write. */
-  override async proxy<T = unknown>(owner: string, id: string, app: AppId, url: string, method: "GET" | "POST" | "PATCH", body?: unknown, headers?: Record<string, string>): Promise<T> {
+  override async proxy<T = unknown>(owner: string, id: string, app: AppId, url: string, method: "GET" | "POST" | "PATCH" | "PUT", body?: unknown, headers?: Record<string, string>): Promise<T> {
     if (!direct(id)) return super.proxy<T>(owner, id, app, url, method, body, headers);
     const target = new URL(url);
-    if (target.username || target.password || !TOOLKIT_ALLOWLIST[app]?.allowedOrigins.includes(target.origin)) {
+    if (target.username || target.password || (!TOOLKIT_ALLOWLIST[app]?.allowedOrigins.includes(target.origin) && !allowedAlbumRequest(app, target, method))) {
       throw new ProviderError(400, "Invalid Google API origin");
     }
     const grant = await this.access(owner, id, app);

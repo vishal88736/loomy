@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ComposioClient, ComposioGmail, TOOLKIT_ALLOWLIST } from "./composio.js";
+import { allowedAlbumRequest, ComposioClient, ComposioGmail, TOOLKIT_ALLOWLIST } from "./composio.js";
 import { ConnectionService } from "./connections.js";
 import { FixtureStore, ProviderError } from "./store.js";
 
@@ -403,4 +403,15 @@ test("F06: verifyCallback rechecks expiry after async status lookup without brea
     t.mock.timers.reset();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("Photos Library access is limited to album creation and title changes", () => {
+  const target = new URL("https://photoslibrary.googleapis.com/v1/albums");
+  assert.equal(allowedAlbumRequest("google-photos", target, "POST"), true);
+  assert.equal(allowedAlbumRequest("google-photos", target, "GET"), false);
+  const title = new URL(target.href + "/album_1?updateMask=title");
+  assert.equal(allowedAlbumRequest("google-photos", title, "PATCH"), true);
+  assert.equal(allowedAlbumRequest("google-drive", title, "PATCH"), false);
+  title.search = "?updateMask=coverPhotoMediaItemId";
+  assert.equal(allowedAlbumRequest("google-photos", title, "PATCH"), false);
 });
