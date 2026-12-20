@@ -7,6 +7,52 @@ import { ConnectionService, FixtureStore } from "@loomy/providers";
 import { newOwnerState } from "./state.js";
 import { createWorkflow, decideWorkflowGate, executeWorkflowRun, planWorkflowFromChat, setWorkflowStatus } from "./workflows.js";
 import { checkIssueTrigger } from "./workflow-issues.js";
+import { workflowClarification, workflowRequest } from "./workflow-planner.js";
+
+test("event handoffs and recurring app tasks are plans even without the word workflow", () => {
+  for (const prompt of [
+    "Whenever a GitHub issue is opened in acme/notes post the title to Slack.",
+    "On every new GitHub issue in acme/notes, add a row to Sheets.",
+    "Every Friday, find the brief in Drive and send a draft to Slack.",
+    "When a GitHub issue is created, make a Google Doc and notify Google Chat.",
+  ]) {
+    expect(workflowRequest(prompt), prompt).toBe(prompt);
+    expect(planWorkflowFromChat(prompt), prompt).toBeUndefined();
+  }
+  for (const prompt of [
+    "How do I create a workflow for new GitHub issues?",
+    "When was the last GitHub issue created?",
+    "List new GitHub issues and show the Google Doc.",
+    "Create a new GitHub issue about a Google Doc.",
+    "Every Friday remind me to read the brief.",
+  ]) {
+    expect(workflowRequest(prompt), prompt).toBeUndefined();
+    expect(planWorkflowFromChat(prompt), prompt).toBeUndefined();
+  }
+});
+
+test("a different GitHub event never becomes an issue creation trigger", () => {
+  const prompt = "When a GitHub issue is closed, create a Google Doc.";
+  expect(workflowRequest(prompt)).toBe(prompt);
+  expect(planWorkflowFromChat(prompt)).toBeUndefined();
+  expect(workflowClarification(prompt)).toMatch(/closed|closing/i);
+});
+
+test("a repository answer updates the draft and ignores unrelated slash pairs", () => {
+  const state = newOwnerState();
+  state.bots.push({ id: "bot", name: "Issues", instructions: "", createdAt: "" });
+  const plan = planWorkflowFromChat("When a new GitHub issue appears, create a Google Doc.")!;
+  const snap = createWorkflow(state, "bot", plan.draft)!;
+  for (const prompt of ["My repo is acme/notes", "https://github.com/acme/notes/issues", "use https://github.com/acme/notes.git"]) {
+    const edit = planWorkflowFromChat(prompt, snap);
+    expect(edit, prompt).toMatchObject({ kind: "update", workflowId: snap.workflow.id });
+    expect(edit?.draft.nodes[0].config.repo).toBe("acme/notes");
+  }
+  expect(planWorkflowFromChat("Asia/Kolkata", snap)).toBeUndefined();
+  expect(planWorkflowFromChat("owner/repo", snap)).toBeUndefined();
+  const supplied = planWorkflowFromChat("Create a workflow for CI/CD. For every new GitHub issue on https://github.com/acme/notes, create a Doc.");
+  expect(supplied?.draft.nodes[0].config.repo).toBe("acme/notes");
+});
 
 test("a new issue produces one approved Doc, skipping prior issues, pull requests and repeat polls", async () => {
   const dir = await mkdtemp(join(tmpdir(), "loomy-issues-"));

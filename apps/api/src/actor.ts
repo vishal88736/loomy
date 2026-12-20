@@ -2,7 +2,7 @@ import { checkIssueTrigger } from "./workflow-issues.js";
 import { deleteTarget, finishDeletion } from "./deletion.js";
 import { isIssueTrigger } from "@loomy/contracts/workflow";
 import { buildWorkflowDraft } from "./workflow-builder.js";
-import { workflowClarification, workflowRequest } from "./workflow-planner.js";
+import { requestedIssueRepository, workflowClarification, workflowRequest } from "./workflow-planner.js";
 import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import { armPush, deliverPush, deviceFor, newPushState, removeDevice, subscribe, type subscriptionInput } from "./push.js";
 import { randomUUID } from "node:crypto";
@@ -839,7 +839,14 @@ export const owner = actor({
               build: async recipe => {
                 if (run.status !== "running" || existingDraft()) return "A draft is already saved or the turn is closed.";
                 try {
-                  const draft = buildWorkflowDraft(recipe);
+                  const repo = requestedIssueRepository(planning ?? run.prompt);
+                  if (repo !== undefined && recipe.steps.some(step => step.capability === "github.issue.create")) {
+                    return "GitHub is the trigger. Remove github.issue.create and include just the requested downstream actions.";
+                  }
+                  if (repo === undefined && recipe.githubRepository !== undefined) {
+                    return "Use githubRepository only for an explicit new GitHub issue trigger. Ask for clarification if needed.";
+                  }
+                  const draft = buildWorkflowDraft(repo === undefined ? recipe : { ...recipe, githubRepository: repo });
                   const snapshot = createWorkflow(c.state, run.botId, draft);
                   if (!snapshot) return "Bot not found.";
                   const hydrated = await hydrateConnections(snapshot, broker, ownerId);
@@ -860,7 +867,7 @@ export const owner = actor({
                   ownerId: c.key[0],
                   botId: run.botId,
                   runId: run.id,
-                  prompt: requestText,
+                  prompt: planning ?? requestText,
                   save: () => c.saveState({ immediate: true }),
                 });
                 if (drafted) {

@@ -170,7 +170,7 @@ function turnTools(hooks: PiHooks, tavilyKey?: string) {
       defineTool({ name: "workflow_list", description: "List this bot's saved visual workflows.", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text" as const, text: await wf.list() }] }) }),
       defineTool({
         name: "workflow_build",
-        description: "Save an inactive workflow in execution order. Supply only catalog fields. Omit missing values. Refer to an earlier action's output with {{step1.documentId}} or {{step1.issues.0.title}}. Use githubRepository only for future GitHub issues, never an issue creation action. Catalog: " + operationGuide(),
+        description: "Save an inactive workflow in execution order. Supply only catalog fields. Omit missing values. Use {{step1.documentId}} or {{step1.issues.0.title}} for prior outputs. For a new GitHub issue trigger, supply githubRepository and use {{trigger.title}}, {{trigger.body}}, {{trigger.number}} and {{trigger.url}} in downstream actions. Never create a GitHub issue to set up a trigger. Catalog: " + operationGuide(),
         parameters: obj({
           name: str({ minLength: 1, maxLength: 120 }),
           cron: opt(str({ maxLength: 120 })), timezone: opt(str({ maxLength: 100 })),

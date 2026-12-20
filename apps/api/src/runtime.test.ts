@@ -963,6 +963,39 @@ test("a model-planned workflow can use the catalog, but cannot access one-off to
   } finally { model.mockRestore(); process.env.LOOMY_MODEL_PROVIDER = "fixture"; }
 });
 
+test("a model cannot invent a repository or turn the GitHub trigger into a write", async () => {
+  process.env.LOOMY_MODEL_PROVIDER = "bedrock";
+  const rejected: string[] = [];
+  const model = vi.spyOn(pi, "runPiTurn").mockImplementation(async hooks => {
+    const wf = hooks.workflows!;
+    rejected.push(await wf.build({
+      name: "Wrong direction", githubRepository: "guessed/example",
+      steps: [{ capability: "github.issue.create", inputs: [{ field: "repo", value: "guessed/example" }, { field: "title", value: "Oops" }] }],
+    }));
+    await wf.build({
+      name: "Notify Slack", githubRepository: "guessed/example",
+      steps: [{ capability: "slack.message.post", inputs: [{ field: "channel", value: "C123456" }, { field: "text", value: "{{trigger.title}}" }] }],
+    });
+    return "completed";
+  });
+  try {
+    const bot = await parsed<Bot>(await request("bots", "POST", { name: "Issue alerts" }));
+    const path = "bots/" + bot.id;
+    for (const repo of ["acme/notes", ""]) {
+      const prompt = "Whenever a new GitHub issue opens " + (repo ? "in " + repo : "") + ", post its title to Slack C123456.";
+      const host = await parsed<Run>(await request(path + "/runs", "POST", { prompt }));
+      const journal = await events(await request(path + "/runs/" + host.id + "/events"));
+      const saved = journal.find(e => e.type === "workflow")?.workflow;
+      expect(saved?.version.nodes.map(n => n.capability)).toEqual(["github.issues.list", undefined, "slack.message.post"]);
+      expect(saved?.version.nodes[0].config.repo).toBe(repo || undefined);
+      expect(saved?.missingInputs).toEqual(repo ? [] : ["GitHub repository for new issues"]);
+      expect(journal.some(e => e.type === "approval")).toBe(false);
+    }
+    expect(rejected).toEqual([expect.stringMatching(/trigger/i), expect.stringMatching(/trigger/i)]);
+    expect(await parsed(await request(path + "/schedules"))).toEqual([]);
+  } finally { model.mockRestore(); process.env.LOOMY_MODEL_PROVIDER = "fixture"; }
+});
+
 test("GitHub workflow checks require activation and a repository and never act on existing issues", async () => {
   const bot = await parsed<Bot>(await request("bots", "POST", { name: "Future events" }));
   const path = "bots/" + bot.id;
@@ -981,6 +1014,54 @@ test("GitHub workflow checks require activation and a repository and never act o
   await parsed(await request(url + "/pause", "POST"));
   expect((await request(url + "/run", "POST", { version: 1 })).status).toBe(409);
 });
+
+test("an incoming issue waits for approval without blocking chat and cancellation makes the write stale", async () => {
+  const owner = client.owner.getOrCreate(["fixture-alice"]);
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "Issue inbox" }));
+  const path = "bots/" + bot.id;
+  for (const app of ["github", "google-docs"]) await parsed(await request("connections/connect", "POST", { app }));
+  const ask = async (prompt: string) => parsed<Run>(await request(path + "/runs", "POST", { prompt }));
+  const host = await ask("For each new GitHub issue in acme/notes create a Google Doc with headings.");
+  const draft = (await events(await request(path + "/runs/" + host.id + "/events"))).find(e => e.type === "workflow");
+  if (!draft) throw new Error("Missing new issue workflow");
+  const id = draft.workflow.workflow.id;
+  const url = path + "/workflows/" + id;
+  await parsed(await request(url + "/resume", "POST", { version: 1 }));
+  const providers = await import("@loomy/providers");
+  const issue = {
+    repo: "acme/notes", number: 42, title: "Missing notes", body: "Check the heading",
+    url: "https://github.com/acme/notes/issues/42", createdAt: new Date().toISOString(),
+  };
+  const poll = vi.spyOn(providers, "executeCapability").mockResolvedValue({ issues: [issue] });
+  try {
+    const check = async () => parsed<Run>(await request(url + "/run", "POST", { version: 1 }));
+    const first = await check();
+    const runPath = path + "/runs/" + first.id;
+    await expect.poll(async () => (await owner.events(bot.id, first.id, 0))?.run.status, { timeout: 5000 }).toBe("waiting");
+    const gate = (await owner.events(bot.id, first.id, 0))?.events.find(e => e.type === "approval")?.approval;
+    const wfRun = (await owner.getWorkflow(bot.id, id, 1))?.latestRun;
+    if (!gate || !wfRun) throw new Error("Missing approval for the new issue");
+    expect(gate.preview).toContain("Issue #42");
+    expect(gate.preview).toContain(issue.body);
+    expect((await request(url + "?version=1", "DELETE")).status).toBe(409);
+    const chat = await ask("Hello there");
+    await expect.poll(async () => (await owner.events(bot.id, chat.id, 0))?.run.status, { timeout: 5000 }).toBe("completed");
+    expect((await owner.events(bot.id, first.id, 0))?.run.status).toBe("waiting");
+    await parsed(await request(runPath + "/cancel", "POST"));
+    for (const prefix of [runPath, url + "/runs/" + wfRun.id]) {
+      expect((await request(prefix + "/approvals/" + gate.id, "POST", { approved: true })).status).toBe(404);
+    }
+    const duplicate = await check();
+    expect(duplicate.status).toBe("completed");
+    expect((await owner.events(bot.id, duplicate.id, 0))?.events).toContainEqual(
+      expect.objectContaining({ type: "text", text: expect.stringContaining("No new GitHub issues") }),
+    );
+    expect(poll.mock.calls.map(call => call[3])).toEqual(["github.issues.list", "github.issues.list"]);
+  } finally {
+    poll.mockRestore();
+    await request(url + "/pause", "POST");
+  }
+}, 15_000);
 
 test("deleting a workflow checks owner and version, removes its schedule and cards, and keeps the bot chat", async () => {
   const bot = await parsed<Bot>(await request("bots", "POST", { name: "Temporary workflows" }));

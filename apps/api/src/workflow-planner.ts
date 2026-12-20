@@ -125,37 +125,67 @@ const buildRequest = /\b(?:create|make|start|draft|build|design|set\s*up|configu
 const docsRequest = /\b(?:google\s*)?docs?\b|\b(?:google\s+)?documents?\b/i;
 const githubRequest = /\bgit\s*hub\b/i;
 const issueRequest = /\bis{1,3}ues?\b/i;
-const futureIssue = /\b(?:when(?:ever)?|trigger|upcoming|future|watch|monitor)\b|\b(?:new|each|every)\s+(?:git\s*hub\s+)?is{1,3}ues?\b|\bis{1,3}ues?\s+(?:(?:is|are|gets?)\s+)?(?:created|opened|raised|added)\b/i;
-const aboutOnly = /^(?:how|what|why|explain|describe|don't|do not|cancel|stop|show me how|can you explain)\b/i;
+const createIssueAction = /\b(?:create|open|file|post|raise) (?:an? )?(?:new )?(?:github )?issue\b/i;
+const futureIssue = /\b(?:new|upcoming|future|each|every)\s+(?:git\s*hub\s+)?is{1,3}ues?\b|\bis{1,3}ues?\s+(?:(?:is|are|gets?)\s+)?(?:created|opened|raised|added)\b|\b(?:opens|creates|files|raises)\s+(?:an?\s+)?(?:github\s+)?issues?\b/i;
+const otherIssueEvent = /\bissues?\s+(?:(?:is|are|gets?|was|were)\s+)?(closed|reopened|updated|assigned|edited|deleted|labelled|labeled)\b|\b(closes|reopens|updates|assigns|edits|deletes|labels)\s+(?:an?\s+)?(?:github\s+)?issues?\b/i;
+const aboutOnly = /^(?:please\s+)?(?:how|what|why|when (?:was|were|did|is|will)|explain|describe|don't|do not|cancel|stop|show me how|(?:can|could|would) you (?:explain|show me how))\b/i;
 const workflowContext = /\b(?:git\s*hub|docs?|documents?|is{1,3}ues?|trigger|headings?|repository|repo|workflow|gmail|calendar|sheets|slack|notion|drive|photos|slides|forms|tasks|contacts|meet|google chat)\b/i;
+const appMention = /\b(?:git\s*hub|docs?|documents?|gmail|calendar|sheets|slack|notion|drive|photos|slides|forms|tasks|contacts|meet|google chat)\b/gi;
+const recurring = /\b(?:every (?:day|week|weekday|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|hour)|daily|hourly|weekly|monthly|on weekdays)\b/i;
+
+/** Separate standing event instructions from a one-off request to list or create an issue. */
+function isPlanningRequest(text: string) {
+  if (buildRequest.test(text)) return true;
+  if (githubRequest.test(text) && issueRequest.test(text) &&
+      /\b(?:when(?:ever)?|watch|monitor|upcoming|future|trigger|automatically|every time)\b|\b(?:on new|for new|each|every)\s+(?:new\s+)?(?:git\s*hub\s+)?issues?\b/i.test(text)) return true;
+  if (!recurring.test(text)) return false;
+  const apps = text.toLowerCase().match(appMention) ?? [];
+  return new Set(apps.map(app => /^doc/.test(app) ? "docs" : app)).size >= 2;
+}
 
 /** Only use explicitly supplied GitHub URLs or owner/name pairs, never examples or timezone strings. */
 function repositoryIn(text: string) {
-  const match = /(?:^|[\s(\x60])(?:https?:\/\/github\.com\/)?([\w-]+\/[\w.-]+)(?=$|[\s/),!?\x60])/i.exec(text);
-  const value = match?.[1].replace(/(?:\.git|\.)$/i, "");
-  if (!isGitHubRepository(value)) return;
-  try { validateTimezone(value); return; } catch { return value; }
+  const url = /(?:^|[\s(\x60])(?:https?:\/\/)?github\.com\/([\w-]+\/[\w.-]+)(?=$|[\s/),!?#\x60])/i.exec(text);
+  if (url) {
+    const repo = url[1].replace(/\.$/, "").replace(/\.git$/i, "");
+    return isGitHubRepository(repo) ? repo : undefined;
+  }
+  for (const match of text.matchAll(/(?:^|[\s(\x60])([\w-]+\/[\w.-]+)(?=$|[\s),!?\x60])/gi)) {
+    const value = match[1].replace(/\.$/, "").replace(/\.git$/i, "");
+    if (!isGitHubRepository(value) || /^ci\/cd$/i.test(value)) continue;
+    try { validateTimezone(value); } catch { return value; }
+  }
+}
+
+/** Pin issue-trigger input to user text even when the model omits or guesses a repository. */
+export function requestedIssueRepository(text: string) {
+  if (isPlanningRequest(text) && githubRequest.test(text) && futureIssue.test(text) && !otherIssueEvent.test(text) && !createIssueAction.test(text)) {
+    return repositoryIn(text) ?? "";
+  }
 }
 
 /** Keep short trigger clarifications with the user's unfinished request, never model or app output. */
 export function workflowRequest(prompt: string, previous: string[] = []) {
   const text = prompt.trim();
   if (aboutOnly.test(text)) return;
-  if (buildRequest.test(text) || (githubRequest.test(text) && docsRequest.test(text) && issueRequest.test(text) && futureIssue.test(text))) {
-    return text;
-  }
+  if (isPlanningRequest(text)) return text;
   if (text.length > 480 || (!workflowContext.test(text) && !repositoryIn(text))) return;
   if (/^(?:please\s+)?(?:create|open|edit|post|send|delete)\b/i.test(text)) return;
   const prior: string[] = [];
   for (const item of previous.slice(-5).reverse()) {
-    if (buildRequest.test(item)) return [item, ...prior, text].join("\n");
-    if (!workflowContext.test(item) || aboutOnly.test(item) || item.length > 480) break;
+    if (aboutOnly.test(item)) break;
+    if (isPlanningRequest(item)) return [item, ...prior, text].join("\n");
+    if (!workflowContext.test(item) || item.length > 480) break;
     prior.unshift(item);
   }
 }
 
 /** Keep incomplete workflow setup in chat without issuing a one-off app command. */
 export function workflowClarification(text: string) {
+  const unsupported = otherIssueEvent.exec(text);
+  if (githubRequest.test(text) && unsupported) {
+    return "I can watch for newly created issues. This trigger is unsupported (“" + unsupported[0] + "”). No workflow was saved.";
+  }
   if (!docsRequest.test(text)) return;
   if (githubRequest.test(text) && !futureIssue.test(text) && !/\b(?:existing|current|closed|updated|assigned|daily|weekly)\b/i.test(text)) {
     return "Which GitHub event should start the Google Doc workflow? I can watch for new issues. Include the repository link.";
@@ -179,7 +209,7 @@ export function planWorkflowFromChat(
 
   const repo = repositoryIn(text);
   const trigger = latest?.version.nodes.find(isIssueTrigger);
-  const repositoryReply = repo && /^(?:(?:use|repo(?:sitory)?(?: is)?)\s+)?(?:https?:\/\/github\.com\/)?[\w-]+\/[\w.-]+\/?[.!]?$/i.test(text);
+  const repositoryReply = repo && /^(?:use\s+)?(?:(?:(?:my|the)\s+)?repo(?:sitory)?(?: is|:)?\s+)?(?:(?:https?:\/\/)?github\.com\/)?[\w-]+\/[\w.-]+(?:\/issues)?\/?[.!]?$/i.test(text);
   if (repositoryReply && latest && trigger && latest.workflow.status === "draft") {
     const { name, cron, timezone, nodes, edges } = latest.version;
     return {
@@ -188,8 +218,8 @@ export function planWorkflowFromChat(
       reply: "Set the draft to watch **" + repo + "**. Activate it to start checking for new issues.",
     };
   }
-  if (githubRequest.test(text) && issueRequest.test(text) && docsRequest.test(text) && futureIssue.test(text) &&
-      !/\b(?:open issues only|(?:edit|append to|update) (?:an? |the )?(?:existing )?(?:google )?doc|(?:create|open|file) (?:an? )?(?:new )?(?:github )?issue\b|slack|notion|sheets|gmail)\b/i.test(text)) {
+  if (requestedIssueRepository(text) !== undefined && docsRequest.test(text) &&
+      !/\b(?:open issues only|(?:edit|append to|update) (?:an? |the )?(?:existing )?(?:google )?doc|slack|notion|sheets|gmail|calendar|drive|photos|slides|forms|tasks|contacts|meet|google chat)\b/i.test(text)) {
     const draft = buildWorkflowDraft({
       name: "New GitHub issue → Google Doc", githubRepository: repo ?? "",
       steps: [{ capability: "docs.create", inputs: [
