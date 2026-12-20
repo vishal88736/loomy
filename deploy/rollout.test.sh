@@ -15,6 +15,7 @@ cd source
 git config user.email fixture@example.com
 git config user.name Test
 mkdir -p deploy apps/web
+echo 'original proxy' > deploy/Caddyfile
 echo 'echo smoke >> "$log"' > deploy/smoke-production.sh
 echo 'echo full >> "$log"' > deploy/deploy-host.sh
 echo 'echo "${FAKE_SECRET:-existing}" > "$config"' > deploy/prepare-env.py
@@ -29,6 +30,7 @@ echo 'echo rendered > "$config"' > deploy/prepare-env.py
 git add deploy/prepare-env.py
 git commit -qm renderer
 renderer=$(git rev-parse HEAD)
+echo 'updated proxy' > deploy/Caddyfile
 echo 'exit 1' >> deploy/smoke-production.sh
 git commit -qam broken
 broken=$(git rev-parse HEAD)
@@ -55,6 +57,7 @@ docker() {
     'info --format {{.DockerRootDir}}') echo /fixture/docker ;;
     'image prune --force'|'builder prune --all --force --filter until=24h') ;;
     'builder prune --all --force') echo "$after_prune" > "$fixture/free" ;;
+    *'exec -T caddy caddy reload --config - --adapter caddyfile') cat >> "$log" ;;
     *prune*) echo "Unsafe prune command: $*" >&2; return 1 ;;
   esac
 }
@@ -85,6 +88,7 @@ awk '
   END {exit !(api && web && api < images && web < images && images < cache && cache < build)}
 ' "$log"
 command grep -q 'up --build --no-deps .* web' "$log"
+if command grep -q 'caddy reload' "$log"; then exit 1; fi
 test "$(cat "$fixture/deploy.env")" = existing
 
 # Low disk triggers full cache cleanup. A subsequent smoke failure can still roll back.
@@ -99,6 +103,7 @@ command grep -q '^full$' "$log"
 command grep -q 'tag loomy-api:previous loomy-api:latest' "$log"
 command grep -q 'tag loomy-web:previous loomy-web:latest' "$log"
 command grep -q 'up --no-build --wait' "$log"
+test "$(command grep ' proxy$' "$log")" = $'updated proxy\noriginal proxy'
 test "$(command grep -c '^smoke$' "$log")" = 3
 # Failed deployment restores the previous environment. A good retry keeps the new one.
 test "$(cat "$fixture/deploy.env")" = existing

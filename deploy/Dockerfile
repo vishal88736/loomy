@@ -25,7 +25,7 @@ FROM workspace AS web
 ARG LOOMY_PUBLIC_ORIGIN=""
 ENV LOOMY_PUBLIC_ORIGIN=${LOOMY_PUBLIC_ORIGIN}
 ENV NEXT_TELEMETRY_DISABLED=1
-RUN pnpm --filter @loomy/web build
+RUN pnpm --filter @loomy/web build && node deploy/check-public-assets.mjs
 ENV NODE_ENV=production
 EXPOSE 3000
 CMD ["sh", "-c", "node deploy/validate-env.mjs web && exec pnpm --filter @loomy/web start --hostname 0.0.0.0"]

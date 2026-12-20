@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { checkPublicAssets } from "./check-public-assets.mjs";
 import { validateEnv } from "./validate-env.mjs";
 
 const fixture = {
@@ -11,6 +15,21 @@ const fixture = {
 test("fixture requires no secrets", () => {
   assert.deepEqual(validateEnv(fixture, "api"), []);
   assert.deepEqual(validateEnv(fixture, "web"), []);
+});
+
+test("public build permits client IDs and publishable keys but rejects credentials without printing them", t => {
+  const root = mkdtempSync(join(tmpdir(), "loomy-public-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "bundle.js");
+  const key = "synthetic-only/with+symbols=";
+  const env = { GOOGLE_OAUTH_CLIENT_SECRET: key, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: "sb_publishable_public", LOOMY_COGNITO_CLIENT_ID: "public-client-id" };
+  writeFileSync(file, "public-client-id sb_publishable_public");
+  assert.equal(checkPublicAssets([root], env), 1);
+  for (const exposed of [key, encodeURIComponent(key), Buffer.from(key).toString("base64"), "ghp_" + "x".repeat(36), "apiKey='" + "a".repeat(30) + "'"]) {
+    writeFileSync(file, exposed);
+    assert.throws(() => checkPublicAssets([root], env), error =>
+      error.message.includes("Possible credential") && !error.message.includes(exposed) && !error.message.includes(file));
+  }
 });
 
 test("public fixture origin fails closed", () => {

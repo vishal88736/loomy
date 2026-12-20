@@ -1,4 +1,13 @@
 {$LOOMY_HOST:http://localhost} {
+	# Apply to both upstreams, including signed-out responses. Preserve the worker's own CSP.
+	header {
+		+Content-Security-Policy "frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Strict-Transport-Security "max-age=31536000"
+		-X-Powered-By
+	}
 	@loomy path /api/loomy /api/loomy/*
 	handle @loomy {
 		reverse_proxy api:3001 {

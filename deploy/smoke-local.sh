@@ -10,6 +10,18 @@ local_curl() { curl --noproxy localhost,127.0.0.1 "$@"; }
 "${compose[@]}" up --build --wait --wait-timeout 120
 
 local_curl --fail --silent --show-error --retry 5 --retry-connrefused --retry-delay 1 "$origin/api/health" >/dev/null
+for path in / /sw.js /api/loomy/bots; do
+  headers=$(local_curl --silent --show-error --dump-header - --output /dev/null "$origin$path" | tr -d '\r')
+  grep -iq '^x-content-type-options: nosniff$' <<< "$headers"
+  grep -iq '^x-frame-options: SAMEORIGIN$' <<< "$headers"
+  grep -iq '^referrer-policy: strict-origin-when-cross-origin$' <<< "$headers"
+  grep -iq '^strict-transport-security: max-age=31536000$' <<< "$headers"
+  grep -iq "^content-security-policy: .*frame-ancestors 'self'" <<< "$headers"
+  if grep -iq '^x-powered-by:' <<< "$headers"; then exit 1; fi
+  if [[ "$path" == /sw.js ]]; then
+    grep -iq "^content-security-policy: .*script-src 'self'" <<< "$headers"
+  fi
+done
 # The API must fail closed and accept only the explicit local fixture tokens.
 status=$(local_curl --silent --output /dev/null --write-out '%{http_code}' "$origin/api/loomy/bots")
 test "$status" = 401

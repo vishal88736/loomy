@@ -17,6 +17,10 @@ compose() {
 }
 
 smoke() {
+  # Git replaces the bind-mounted file. Feed the checked-out bytes directly on release and rollback.
+  if ! git diff --quiet "$previous" "$target" -- deploy/Caddyfile; then
+    compose exec -T caddy caddy reload --config - --adapter caddyfile < deploy/Caddyfile
+  fi
   local mode=
   if grep -q '^LOOMY_PASSWORD_TEST_ACCOUNT=' "$config"; then mode=--password-test; fi
   local origin auth_mode google_enabled
