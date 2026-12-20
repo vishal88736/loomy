@@ -39,35 +39,39 @@ export function QuestionCard({ item, answer, active, submit }: {
     }}>
     <fieldset disabled={pending} className="min-w-0">
       <legend className="w-full px-2 pt-1 pb-2 font-semibold wrap-anywhere">{item.question}</legend>
-      {item.multiple && <p className="px-2 pb-2 text-xs text-muted-foreground">Select all that apply</p>}
-      <div onKeyDown={event => {
-        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-        const buttons = Array.from(event.currentTarget.querySelectorAll("button"));
-        const index = buttons.indexOf(event.target as HTMLButtonElement);
-        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-          event.preventDefault();
-          const step = event.key === "ArrowDown" ? 1 : -1;
-          buttons[(index + step + buttons.length) % buttons.length]?.focus();
-        } else if (/^[1-6]$/.test(event.key) && !event.repeat) {
-          buttons[Number(event.key) - 1]?.click();
-        }
-      }}>
-        {item.options.map((option, index) => {
-          const selected = choices.includes(option);
-          return <Button key={option} type="button" variant="ghost" aria-pressed={item.multiple ? selected : undefined}
-            className="h-auto min-h-11 w-full justify-start gap-3 rounded-lg px-2 text-left whitespace-normal aria-pressed:bg-muted"
-            onClick={() => {
-              if (!item.multiple) void send({choices:[option]});
-              else setChoices(selected ? choices.filter(value => value !== option) : [...choices, option]);
-            }}>
-            <span aria-hidden className="grid size-6 shrink-0 place-items-center rounded-md border bg-background font-mono text-xs text-muted-foreground">
-              {selected ? <Check /> : index + 1}
-            </span>
-            <span className="min-w-0 wrap-anywhere">{option}</span>
-          </Button>;
-        })}
-      </div>
-      <div className="mt-2 flex items-center gap-2 border-t pt-2">
+      {item.options.length > 0 && (
+        <>
+          {item.multiple && <p className="px-2 pb-2 text-xs text-muted-foreground">Select all that apply</p>}
+          <div onKeyDown={event => {
+            if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            const buttons = Array.from(event.currentTarget.querySelectorAll("button"));
+            const index = buttons.indexOf(event.target as HTMLButtonElement);
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              const step = event.key === "ArrowDown" ? 1 : -1;
+              buttons[(index + step + buttons.length) % buttons.length]?.focus();
+            } else if (/^[1-6]$/.test(event.key) && !event.repeat) {
+              buttons[Number(event.key) - 1]?.click();
+            }
+          }}>
+            {item.options.map((option, index) => {
+              const selected = choices.includes(option);
+              return <Button key={option} type="button" variant="ghost" aria-pressed={item.multiple ? selected : undefined}
+                className="h-auto min-h-11 w-full justify-start gap-3 rounded-lg px-2 text-left whitespace-normal aria-pressed:bg-muted"
+                onClick={() => {
+                  if (!item.multiple) void send({choices:[option]});
+                  else setChoices(selected ? choices.filter(value => value !== option) : [...choices, option]);
+                }}>
+                <span aria-hidden className="grid size-6 shrink-0 place-items-center rounded-md border bg-background font-mono text-xs text-muted-foreground">
+                  {selected ? <Check /> : index + 1}
+                </span>
+                <span className="min-w-0 wrap-anywhere">{option}</span>
+              </Button>;
+            })}
+          </div>
+        </>
+      )}
+      <div className={item.options.length > 0 ? "mt-2 flex items-center gap-2 border-t pt-2" : "flex items-center gap-2"}>
         <input aria-label="Custom answer" placeholder="Type your own answer…" maxLength={2000}
           className="h-10 min-w-0 flex-1 rounded-lg bg-transparent px-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
           value={custom} onChange={event => setCustom(event.target.value)} />

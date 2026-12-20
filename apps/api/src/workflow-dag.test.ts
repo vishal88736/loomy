@@ -323,18 +323,57 @@ describe("15-app connected DAG compilation and execution matrix", () => {
 });
 
 describe("guardrails, self-healing validation, and capability registry", () => {
-  test("returns actionable errors for cycles, orphans, unknown slugs, and splits shared approval gates", () => {
+  test("returns actionable errors for cycles and unknown slugs, auto-wires omitted edges/names/triggers, normalizes aliases, and splits shared approval gates", () => {
     expect(compileWorkflowGraph({
       name: "Unknown op",
-      nodes: [{ id: "t", kind: "trigger" }, { id: "x", kind: "action", capability: "gmail.send" }],
+      nodes: [{ id: "t", kind: "trigger" }, { id: "x", kind: "action", capability: "foo.unknown" }],
       edges: [{ from: "t", to: "x" }],
-    })).toMatchObject({ ok: false, errors: [expect.stringMatching(/gmail\.send/)] });
+    })).toMatchObject({ ok: false, errors: [expect.stringMatching(/foo\.unknown/)] });
 
-    expect(compileWorkflowGraph({
-      name: "Orphan",
-      nodes: [{ id: "t", kind: "trigger" }, { id: "a", kind: "action", capability: "gmail.read" }],
+    // Omitted edges, name, and trigger auto-wire cleanly (while validateWorkflowGraph itself still rejects orphans).
+    const orphanDirect = validateWorkflowGraph({
+      nodes: [
+        { id: "t", kind: "trigger", label: "Manual", config: {} },
+        { id: "a", kind: "action", label: "Read Gmail", app: "gmail", capability: "gmail.read", config: {} },
+      ],
       edges: [],
-    })).toMatchObject({ ok: false, errors: [expect.stringMatching(/unreachable/i)] });
+    });
+    expect(orphanDirect.ok).toBe(false);
+    if (!orphanDirect.ok) expect(orphanDirect.errors.join(" ")).toMatch(/unreachable/i);
+
+    const autoWired = compileWorkflowGraph({
+      nodes: [
+        { id: "repos", kind: "action", capability: "github.repos.list" },
+        { id: "prs", kind: "action", capability: "github.prs.list" },
+        { id: "issues", kind: "action", capability: "github.issues.list" },
+        { id: "doc", kind: "action", capability: "google_docs.create", inputs: [{ field: "title", value: "GitHub Summary" }] },
+      ],
+    });
+    expect(autoWired.ok).toBe(true);
+    if (autoWired.ok) {
+      expect(autoWired.draft.name).toBe("GitHub → Google Docs");
+      expect(autoWired.draft.cron).toBe("0 9 * * *");
+      expect(autoWired.draft.nodes.some((n) => n.kind === "trigger")).toBe(true);
+      expect(autoWired.draft.nodes.some((n) => n.kind === "summarize")).toBe(true);
+      expect(autoWired.draft.nodes.some((n) => n.kind === "approval")).toBe(true);
+      expect(autoWired.draft.nodes.some((n) => n.capability === "github.pulls.list")).toBe(true);
+      expect(autoWired.draft.nodes.some((n) => n.capability === "docs.create")).toBe(true);
+      expect(autoWired.draft.edges.some((e) => e.from === "repos" && e.to === "prs")).toBe(true);
+      expect(autoWired.draft.edges.some((e) => e.from === "repos" && e.to === "issues")).toBe(true);
+    }
+
+    // gmail.send safely normalizes to gmail.draft.create with an approval gate (never sends).
+    const gmailAlias = compileWorkflowGraph({
+      nodes: [
+        { id: "inbox", kind: "action", capability: "gmail.read" },
+        { id: "send", kind: "action", capability: "gmail.send", inputs: [{ field: "subject", value: "Reply" }] },
+      ],
+    });
+    expect(gmailAlias.ok).toBe(true);
+    if (gmailAlias.ok) {
+      expect(gmailAlias.draft.nodes.find((n) => n.id === "send")?.capability).toBe("gmail.draft.create");
+      expect(gmailAlias.draft.nodes.some((n) => n.kind === "approval")).toBe(true);
+    }
 
     expect(compileWorkflowGraph({
       name: "Cycle",
@@ -411,5 +450,36 @@ describe("guardrails, self-healing validation, and capability registry", () => {
     expect(text).toContain("unsent drafts ONLY");
     expect(text).toContain("Picker sessions only");
     expect(text).toContain("at most 10 recently updated repos");
+  });
+
+  test("minimal partial payloads without name, trigger, or edges auto-wire across all 15 apps", () => {
+    const cases: { capability: string; expected: CapabilityId; approval: boolean }[] = [
+      { capability: "gmail.send", expected: "gmail.draft.create", approval: true },
+      { capability: "google_drive.search", expected: "drive.search", approval: false },
+      { capability: "google_docs.create", expected: "docs.create", approval: true },
+      { capability: "google_sheets.append", expected: "sheets.append", approval: true },
+      { capability: "google_slides.create", expected: "slides.create", approval: true },
+      { capability: "google_calendar.list", expected: "calendar.list", approval: false },
+      { capability: "google_meet.create", expected: "meet.create", approval: true },
+      { capability: "google_photos.pick", expected: "photos.pick", approval: false },
+      { capability: "google_tasks.create", expected: "tasks.create", approval: true },
+      { capability: "google_contacts.search", expected: "contacts.search", approval: false },
+      { capability: "google_forms.summarize", expected: "forms.summarize", approval: false },
+      { capability: "google_chat.message.create", expected: "chat.message.create", approval: true },
+      { capability: "github.prs.list", expected: "github.pulls.list", approval: false },
+      { capability: "slack.post", expected: "slack.message.post", approval: true },
+      { capability: "notion.append", expected: "notion.blocks.append", approval: true },
+    ];
+    for (const item of cases) {
+      const compiled = compileWorkflowGraph({
+        nodes: [{ id: "op", kind: "action", capability: item.capability }],
+      });
+      expect(compiled.ok, item.capability).toBe(true);
+      if (!compiled.ok) continue;
+      expect(compiled.draft.name.length, item.capability).toBeGreaterThan(0);
+      expect(compiled.draft.nodes.some((n) => n.kind === "trigger"), item.capability).toBe(true);
+      expect(compiled.draft.nodes.find((n) => n.id === "op")?.capability, item.capability).toBe(item.expected);
+      expect(compiled.draft.nodes.some((n) => n.kind === "approval"), item.capability).toBe(item.approval);
+    }
   });
 });

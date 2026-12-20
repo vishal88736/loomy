@@ -905,6 +905,7 @@ export const owner = actor({
                 if (run.status !== "running" || existingDraft()) return "A draft is already saved or the turn is closed.";
                 const compiled = buildWorkflowFromInput(input);
                 if (!compiled.ok) {
+                  c.log.warn({ msg: "workflow_build validation failed", tool: "workflow_build", runId: run.id, errors: compiled.errors });
                   return JSON.stringify({ ok: false, errors: compiled.errors });
                 }
                 const triggerNode = compiled.draft.nodes.find((node) => node.kind === "trigger" && node.config.event === "github.issue.opened");
@@ -914,10 +915,9 @@ export const owner = actor({
                   const targetRepo = typeof node.config.repo === "string" ? node.config.repo.toLowerCase() : "";
                   return !targetRepo || (watchedRepo !== "" && targetRepo === watchedRepo);
                 })) {
-                  return JSON.stringify({
-                    ok: false,
-                    errors: ["GitHub issue trigger cannot create an issue in the same watched repository (infinite loop). Remove github.issue.create or target a different repository."],
-                  });
+                  const errors = ["GitHub issue trigger cannot create an issue in the same watched repository (infinite loop). Remove github.issue.create or target a different repository."];
+                  c.log.warn({ msg: "workflow_build validation failed", tool: "workflow_build", runId: run.id, errors });
+                  return JSON.stringify({ ok: false, errors });
                 }
                 try {
                   const snapshot = createWorkflow(c.state, run.botId, compiled.draft);
@@ -934,10 +934,9 @@ export const owner = actor({
                     connectionStatuses: hydrated.connectionStatuses,
                   });
                 } catch (error) {
-                  return JSON.stringify({
-                    ok: false,
-                    errors: [error instanceof Error ? error.message : "Invalid workflow. Check the required fields, app operations, and schedule."],
-                  });
+                  const errors = [error instanceof Error ? error.message : "Invalid workflow. Check the required fields, app operations, and schedule."];
+                  c.log.warn({ msg: "workflow_build validation failed", tool: "workflow_build", runId: run.id, errors });
+                  return JSON.stringify({ ok: false, errors });
                 }
               },
               list: async () => JSON.stringify((listWorkflows(c.state, run.botId) ?? []).map(item => ({ id: item.workflow.id, name: item.version.name, version: item.workflow.currentVersion, status: item.workflow.status }))),
@@ -1039,8 +1038,13 @@ export const owner = actor({
             if (event?.type === "workflow") {
               const snapshot = event.workflow;
               const missing = [...(snapshot.missingInputs ?? []), ...(snapshot.missingConnections ?? [])];
-              const summary = snapshot.workflow.status === "active" ? "Updated the active workflow." : "Saved a workflow draft. Review the steps before running it.";
-              emit(c.state, run.id, { type: "text", text: summary + (missing.length ? " Still needed: " + missing.join(", ") + "." : "") });
+              const summary = snapshot.workflow.status === "active"
+                ? "Updated the active workflow."
+                : "Saved a workflow draft. Review the steps before running it.";
+              const gmailNote = snapshot.version.nodes.some((node) => node.capability === "gmail.draft.create")
+                ? " Gmail creates unsent drafts only (sending is disabled)."
+                : "";
+              emit(c.state, run.id, { type: "text", text: summary + gmailNote + (missing.length ? " Still needed: " + missing.join(", ") + "." : "") });
               setStatus(c.state, run, "completed");
               return;
             }

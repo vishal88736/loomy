@@ -6,7 +6,7 @@ import { operationFields, parseSheetRowValues, portsForNode, validateWorkflowGra
 export type AppConnectionStatus = "connected" | "revoked" | "disconnected";
 
 export type WorkflowRecipe = {
-  name: string;
+  name?: string;
   cron?: string;
   timezone?: string;
   githubRepository?: string;
@@ -31,13 +31,195 @@ export type WorkflowGraphEdgeInput = {
 };
 
 export type WorkflowGraphInput = {
-  name: string;
+  name?: string;
   cron?: string;
   timezone?: string;
   githubRepository?: string;
   nodes: WorkflowGraphNodeInput[];
-  edges: WorkflowGraphEdgeInput[];
+  edges?: WorkflowGraphEdgeInput[];
 };
+
+const CAPABILITY_ALIASES: Readonly<Record<string, CapabilityId>> = {
+  "gmail.send": "gmail.draft.create",
+  "gmail.email.send": "gmail.draft.create",
+  "gmail.reply": "gmail.draft.create",
+  "gmail.message.send": "gmail.draft.create",
+  "gmail.draft": "gmail.draft.create",
+  "gmail.inbox.read": "gmail.read",
+  "gmail.messages.list": "gmail.read",
+  "gmail.list": "gmail.read",
+  "gmail.draft.edit": "gmail.draft.update",
+  "gmail.drafts.update": "gmail.draft.update",
+  "google_drive.search": "drive.search",
+  "google-drive.search": "drive.search",
+  "drive.list": "drive.search",
+  "drive.find": "drive.search",
+  "google_drive.create": "drive.create",
+  "google-drive.create": "drive.create",
+  "google_drive.update": "drive.update",
+  "google-drive.update": "drive.update",
+  "drive.rename": "drive.update",
+  "google_docs.read": "docs.read",
+  "google-docs.read": "docs.read",
+  "googledocs.read": "docs.read",
+  "google_docs.create": "docs.create",
+  "google-docs.create": "docs.create",
+  "googledocs.create": "docs.create",
+  "docs.new": "docs.create",
+  "google_docs.update": "docs.update",
+  "google-docs.update": "docs.update",
+  "docs.append": "docs.update",
+  "google_sheets.read": "sheets.read",
+  "google-sheets.read": "sheets.read",
+  "google_sheets.append": "sheets.append",
+  "google-sheets.append": "sheets.append",
+  "sheets.row.append": "sheets.append",
+  "sheets.rows.append": "sheets.append",
+  "google_sheets.update": "sheets.update",
+  "google-sheets.update": "sheets.update",
+  "sheets.cell.update": "sheets.update",
+  "google_slides.read": "slides.read",
+  "google-slides.read": "slides.read",
+  "google_slides.create": "slides.create",
+  "google-slides.create": "slides.create",
+  "google_slides.update": "slides.update",
+  "google-slides.update": "slides.update",
+  "slides.replace": "slides.update",
+  "google_calendar.list": "calendar.list",
+  "google-calendar.list": "calendar.list",
+  "calendar.events.list": "calendar.list",
+  "calendar.read": "calendar.list",
+  "google_calendar.create": "calendar.create",
+  "google-calendar.create": "calendar.create",
+  "calendar.event.create": "calendar.create",
+  "calendar.events.create": "calendar.create",
+  "google_calendar.update": "calendar.update",
+  "google-calendar.update": "calendar.update",
+  "calendar.event.update": "calendar.update",
+  "calendar.rename": "calendar.update",
+  "google_meet.create": "meet.create",
+  "google-meet.create": "meet.create",
+  "meet.space.create": "meet.create",
+  "google_meet.read": "meet.read",
+  "google-meet.read": "meet.read",
+  "meet.space.get": "meet.read",
+  "google_meet.update": "meet.update",
+  "google-meet.update": "meet.update",
+  "meet.space.update": "meet.update",
+  "google_photos.pick": "photos.pick",
+  "google-photos.pick": "photos.pick",
+  "photos.picker.create": "photos.pick",
+  "photos.select": "photos.pick",
+  "google_photos.get_selection": "photos.get_selection",
+  "google-photos.get_selection": "photos.get_selection",
+  "photos.selection.get": "photos.get_selection",
+  "photos.read": "photos.get_selection",
+  "google_photos.album.create": "photos.album.create",
+  "google-photos.album.create": "photos.album.create",
+  "photos.create_album": "photos.album.create",
+  "google_photos.album.update": "photos.album.update",
+  "google-photos.album.update": "photos.album.update",
+  "photos.rename_album": "photos.album.update",
+  "google_tasks.list": "tasks.list",
+  "google-tasks.list": "tasks.list",
+  "tasks.read": "tasks.list",
+  "google_tasks.create": "tasks.create",
+  "google-tasks.create": "tasks.create",
+  "task.create": "tasks.create",
+  "google_tasks.update": "tasks.update",
+  "google-tasks.update": "tasks.update",
+  "tasks.rename": "tasks.update",
+  "google_contacts.search": "contacts.search",
+  "google-contacts.search": "contacts.search",
+  "contacts.list": "contacts.search",
+  "contacts.find": "contacts.search",
+  "google_contacts.create": "contacts.create",
+  "google-contacts.create": "contacts.create",
+  "contact.create": "contacts.create",
+  "google_contacts.update": "contacts.update",
+  "google-contacts.update": "contacts.update",
+  "contacts.rename": "contacts.update",
+  "google_forms.read": "forms.read",
+  "google-forms.read": "forms.read",
+  "forms.get": "forms.read",
+  "google_forms.summarize": "forms.summarize",
+  "google-forms.summarize": "forms.summarize",
+  "forms.responses.summarize": "forms.summarize",
+  "forms.responses.list": "forms.summarize",
+  "google_forms.create": "forms.create",
+  "google-forms.create": "forms.create",
+  "form.create": "forms.create",
+  "google_forms.update": "forms.update",
+  "google-forms.update": "forms.update",
+  "forms.rename": "forms.update",
+  "google_chat.spaces.list": "chat.spaces.list",
+  "google-chat.spaces.list": "chat.spaces.list",
+  "chat.list_spaces": "chat.spaces.list",
+  "google_chat.message.create": "chat.message.create",
+  "google-chat.message.create": "chat.message.create",
+  "chat.send": "chat.message.create",
+  "chat.post": "chat.message.create",
+  "google_chat.message.update": "chat.message.update",
+  "google-chat.message.update": "chat.message.update",
+  "chat.edit": "chat.message.update",
+  "slack.read": "slack.thread.read",
+  "slack.threads.read": "slack.thread.read",
+  "slack.post": "slack.message.post",
+  "slack.message.create": "slack.message.post",
+  "slack.send": "slack.message.post",
+  "slack.message.edit": "slack.message.update",
+  "slack.edit": "slack.message.update",
+  "github.prs.list": "github.pulls.list",
+  "github.pr.list": "github.pulls.list",
+  "github.pull_requests.list": "github.pulls.list",
+  "github.pullrequests.list": "github.pulls.list",
+  "github.list_pulls": "github.pulls.list",
+  "github.repo.list": "github.repos.list",
+  "github.repositories.list": "github.repos.list",
+  "github.list_repos": "github.repos.list",
+  "github.issue.list": "github.issues.list",
+  "github.list_issues": "github.issues.list",
+  "github.create_issue": "github.issue.create",
+  "github.issues.create": "github.issue.create",
+  "github.issues.update": "github.issue.update",
+  "github.update_issue": "github.issue.update",
+  "notion.search": "notion.pages.search",
+  "notion.page.search": "notion.pages.search",
+  "notion.pages.list": "notion.pages.search",
+  "notion.append": "notion.blocks.append",
+  "notion.block.append": "notion.blocks.append",
+  "notion.page.append": "notion.blocks.append",
+  "notion.block.edit": "notion.block.update",
+  "notion.blocks.update": "notion.block.update",
+};
+
+/** Normalize obvious LLM capability aliases/typos onto canonical catalog slugs while leaving unknown slugs untouched. */
+export function normalizeCapabilitySlug(raw: string): string {
+  const key = raw.trim().toLowerCase();
+  if (isCapabilityId(key)) return key;
+  return CAPABILITY_ALIASES[key] ?? raw.trim();
+}
+
+function generateWorkflowName(nodes: WorkflowNode[]): string {
+  const readApps: string[] = [];
+  const writeApps: string[] = [];
+  for (const node of nodes) {
+    if (node.kind !== "action" || !node.app || !node.capability) continue;
+    const cap = CAPABILITY_BY_ID.get(node.capability);
+    const label = REAL_APPS.find((app) => app.id === node.app)?.displayName ?? node.app;
+    if (cap?.requiresApproval) {
+      if (!writeApps.includes(label)) writeApps.push(label);
+    } else if (!readApps.includes(label)) {
+      readApps.push(label);
+    }
+  }
+  const left = readApps.slice(0, 2).join(" & ");
+  const right = writeApps.slice(0, 2).join(" & ");
+  if (left && right) return `${left} → ${right}`.slice(0, 120);
+  if (left) return `${left} Workflow`.slice(0, 120);
+  if (right) return `${right} Workflow`.slice(0, 120);
+  return "Automated Workflow";
+}
 
 export type WorkflowBuildInput = WorkflowRecipe | WorkflowGraphInput;
 
@@ -141,8 +323,14 @@ function defaultPortsForEdge(
     return { fromOutput, toInput: requestedIn };
   }
   if (toNode.kind === "approval") {
-    const pick = ["preview", "text", "input", "trigger"].find((port) => !usedInputs.has(port));
-    return { fromOutput, toInput: fromNode.kind === "trigger" ? "trigger" : (pick ?? "input") };
+    const outType = outPorts[fromOutput];
+    const preferred = fromNode.kind === "trigger"
+      ? ["trigger", "input"]
+      : outType === "text"
+        ? ["preview", "text", "input"]
+        : ["input", "preview", "text"];
+    const pick = preferred.find((port) => !usedInputs.has(port));
+    return { fromOutput, toInput: pick ?? "input" };
   }
   if (toNode.kind === "summarize") {
     const preferred = [fromOutput, "events", "files", "messages", "repos", "issues", "pulls", "tasks", "contacts", "spaces", "pages", "photos", "items", "text", "input"];
@@ -212,10 +400,9 @@ function isGraphInput(input: WorkflowBuildInput): input is WorkflowGraphInput {
  */
 export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflowResult {
   const errors: string[] = [];
-  const name = input.name?.trim();
-  if (!name) errors.push("Provide a non-empty workflow name.");
   if (!Array.isArray(input.nodes) || input.nodes.length === 0) errors.push("Include at least one node in nodes[].");
-  if (Boolean(input.cron) !== Boolean(input.timezone)) errors.push("Include both cron and timezone when scheduling.");
+  const cronInput = input.cron?.trim();
+  const timezoneInput = input.timezone?.trim() || (cronInput ? "UTC" : undefined);
   const watchRepo = input.githubRepository;
   if (watchRepo && !isGitHubRepository(watchRepo)) {
     errors.push(`Invalid githubRepository "${watchRepo}". Supply an actual owner/repo or leave it empty.`);
@@ -242,8 +429,8 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
         if (pair.value.trim()) cfg[pair.field] = pair.value.trim();
       }
       const isIssue = cfg.event === "github.issue.opened" || watchRepo !== undefined;
-      const cron = input.cron ?? (typeof cfg.cron === "string" ? cfg.cron : isIssue ? "*/15 * * * *" : undefined);
-      const timezone = input.timezone ?? (typeof cfg.timezone === "string" ? cfg.timezone : isIssue ? "UTC" : undefined);
+      const cron = cronInput ?? (typeof cfg.cron === "string" ? cfg.cron : isIssue ? "*/15 * * * *" : "0 9 * * *");
+      const timezone = timezoneInput ?? (typeof cfg.timezone === "string" ? cfg.timezone : "UTC");
       const repo = typeof cfg.repo === "string" && cfg.repo.trim() ? cfg.repo.trim() : watchRepo;
       if (repo && !isGitHubRepository(repo)) {
         errors.push(`Invalid trigger repository "${repo}".`);
@@ -252,7 +439,7 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
       rawNodes.push({
         id,
         kind: "trigger",
-        label: item.label?.trim() || (isIssue ? "New GitHub issue" : cron ? "Schedule" : "Manual run"),
+        label: item.label?.trim() || (isIssue ? "New GitHub issue" : "Daily 9 AM"),
         ...(isIssue ? { app: "github" as const, capability: "github.issues.list" as const } : {}),
         config: {
           ...(cron ? { cron, timezone } : {}),
@@ -273,11 +460,12 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
     }
 
     if (item.kind === "action") {
-      if (!item.capability || !isCapabilityId(item.capability)) {
+      const resolvedSlug = normalizeCapabilitySlug(String(item.capability ?? ""));
+      if (!resolvedSlug || !isCapabilityId(resolvedSlug)) {
         errors.push(`Unknown capability "${String(item.capability ?? "")}" on node "${id}". Choose a capability slug from the registry.`);
         continue;
       }
-      const cap = CAPABILITY_BY_ID.get(item.capability)!;
+      const cap = CAPABILITY_BY_ID.get(resolvedSlug)!;
       const rawCfg: Record<string, unknown> = { ...(item.config ?? {}) };
       for (const pair of item.inputs ?? []) {
         if (pair.value.trim()) rawCfg[pair.field] = pair.value.trim();
@@ -302,6 +490,26 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
   }
   if (errors.length) return { ok: false, errors };
 
+  // Auto-insert a default trigger when the model omitted one.
+  if (!rawNodes.some((node) => node.kind === "trigger")) {
+    const isIssue = watchRepo !== undefined;
+    const triggerId = seenIds.has("trigger") ? "trigger_auto" : "trigger";
+    seenIds.add(triggerId);
+    const defaultCron = cronInput ?? (isIssue ? "*/15 * * * *" : "0 9 * * *");
+    const defaultTz = timezoneInput ?? "UTC";
+    rawNodes.unshift({
+      id: triggerId,
+      kind: "trigger",
+      label: isIssue ? "New GitHub issue" : "Daily 9 AM",
+      ...(isIssue ? { app: "github" as const, capability: "github.issues.list" as const } : {}),
+      config: {
+        cron: defaultCron,
+        timezone: defaultTz,
+        ...(isIssue ? { event: "github.issue.opened", ...(watchRepo ? { repo: watchRepo } : {}) } : {}),
+      },
+    });
+  }
+
   const nodeMap = new Map(rawNodes.map((n) => [n.id, n]));
   const workingEdges: WorkflowEdge[] = [];
   const usedInputs = new Map<string, Set<string>>();
@@ -311,6 +519,17 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
     return set;
   };
   let edgeSeq = 1;
+  const connect = (fromNode: WorkflowNode, toNode: WorkflowNode, requestedOut?: string, requestedIn?: string, id?: string) => {
+    const { fromOutput, toInput } = defaultPortsForEdge(fromNode, toNode, ensureUsed(toNode.id), requestedOut, requestedIn);
+    ensureUsed(toNode.id).add(toInput);
+    workingEdges.push({
+      id: id?.trim() || `e${edgeSeq++}`,
+      from: fromNode.id,
+      fromOutput,
+      to: toNode.id,
+      toInput,
+    });
+  };
   for (const rawEdge of input.edges ?? []) {
     const fromNode = nodeMap.get(rawEdge.from);
     const toNode = nodeMap.get(rawEdge.to);
@@ -318,17 +537,55 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
       errors.push(`Edge references missing node(s): ${rawEdge.from} -> ${rawEdge.to}.`);
       continue;
     }
-    const { fromOutput, toInput } = defaultPortsForEdge(fromNode, toNode, ensureUsed(toNode.id), rawEdge.fromOutput, rawEdge.toInput);
-    ensureUsed(toNode.id).add(toInput);
-    workingEdges.push({
-      id: rawEdge.id?.trim() || `e${edgeSeq++}`,
-      from: fromNode.id,
-      fromOutput,
-      to: toNode.id,
-      toInput,
-    });
+    connect(fromNode, toNode, rawEdge.fromOutput, rawEdge.toInput, rawEdge.id);
   }
   if (errors.length) return { ok: false, errors };
+
+  // Auto-wire missing or partial edges cleanly across all 15 apps (never touching explicit cycles).
+  const triggerNodeInit = rawNodes.find((node) => node.kind === "trigger")!;
+  const hasIncoming = (id: string) => workingEdges.some((edge) => edge.to === id);
+  const hasOutgoing = (id: string) => workingEdges.some((edge) => edge.from === id);
+  const readNodes = rawNodes.filter((n) => n.kind === "action" && n.capability && !CAPABILITY_BY_ID.get(n.capability)?.requiresApproval);
+  const writeNodes = rawNodes.filter((n) => n.kind === "action" && n.capability && CAPABILITY_BY_ID.get(n.capability)?.requiresApproval);
+  const reposNode = readNodes.find((n) => n.capability === "github.repos.list");
+  const pickerNode = readNodes.find((n) => n.capability === "photos.pick");
+
+  for (const node of readNodes) {
+    if (hasIncoming(node.id)) continue;
+    if (reposNode && (node.capability === "github.issues.list" || node.capability === "github.pulls.list") && !String(node.config.repo ?? "").trim()) {
+      connect(reposNode, node);
+    } else if (pickerNode && node.capability === "photos.get_selection" && !String(node.config.sessionId ?? "").trim()) {
+      connect(pickerNode, node);
+    } else {
+      connect(triggerNodeInit, node);
+    }
+  }
+
+  let summarizeNode = rawNodes.find((n) => n.kind === "summarize");
+  const leafReads = readNodes.filter((n) => !hasOutgoing(n.id));
+  const unconnectedWrites = writeNodes.filter((n) => !hasIncoming(n.id));
+  if (!summarizeNode && leafReads.length >= 2 && unconnectedWrites.length > 0) {
+    const sumId = seenIds.has("summarize") ? "summarize_auto" : "summarize";
+    seenIds.add(sumId);
+    summarizeNode = { id: sumId, kind: "summarize", label: "Summarize", config: {} };
+    rawNodes.push(summarizeNode);
+    nodeMap.set(sumId, summarizeNode);
+  }
+  if (summarizeNode) {
+    for (const read of leafReads) {
+      if (!workingEdges.some((e) => e.from === read.id && e.to === summarizeNode!.id)) {
+        connect(read, summarizeNode);
+      }
+    }
+    if (!hasIncoming(summarizeNode.id)) connect(triggerNodeInit, summarizeNode);
+    for (const write of unconnectedWrites) connect(summarizeNode, write);
+  } else {
+    const upstream = leafReads[0] ?? triggerNodeInit;
+    for (const write of unconnectedWrites) connect(upstream, write);
+  }
+  for (const node of rawNodes) {
+    if (node.kind === "approval" && !hasIncoming(node.id)) connect(triggerNodeInit, node);
+  }
 
   // Auto-splice dedicated, unshared approval gates on every edge into a mutating action.
   // If a model connected a single approval gate to multiple writes, replace it with one private gate per write.
@@ -394,9 +651,12 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
     const gateUsedInputs = new Set<string>();
     for (const parentEdge of parentEdges) {
       const parentNode = nodeMap.get(parentEdge.from)!;
+      const outType = portsForNode(parentNode).outputs[parentEdge.fromOutput];
       const upstreamPort = parentNode.kind === "trigger"
         ? (gateUsedInputs.has("trigger") ? "input" : "trigger")
-        : (["preview", "text", "input"].find((p) => !gateUsedInputs.has(p)) ?? "input");
+        : outType === "text" && !gateUsedInputs.has("preview")
+          ? "preview"
+          : (["input", "text", "preview"].find((p) => !gateUsedInputs.has(p)) ?? "input");
       gateUsedInputs.add(upstreamPort);
       finalEdges.push({
         id: `${parentEdge.id}_${gateId}_in`,
@@ -416,8 +676,9 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
   }
 
   const triggerNode = finalNodes.find((n) => n.kind === "trigger");
-  const cron = input.cron ?? (typeof triggerNode?.config.cron === "string" ? triggerNode.config.cron : undefined);
-  const timezone = input.timezone ?? (typeof triggerNode?.config.timezone === "string" ? triggerNode.config.timezone : undefined);
+  const cron = cronInput ?? (typeof triggerNode?.config.cron === "string" ? triggerNode.config.cron : undefined);
+  const timezone = timezoneInput ?? (typeof triggerNode?.config.timezone === "string" ? triggerNode.config.timezone : undefined);
+  const name = input.name?.trim() || generateWorkflowName(finalNodes);
 
   const check = validateWorkflowGraph({ nodes: finalNodes, edges: finalEdges, cron, timezone }, { requireInputs: false });
   if (!check.ok) return { ok: false, errors: check.errors };
@@ -450,9 +711,8 @@ export function buildWorkflowFromInput(input: WorkflowBuildInput): CompiledWorkf
 export function buildWorkflowDraft(recipe: WorkflowRecipe): WorkflowDraftBody {
   const watch = recipe.githubRepository !== undefined;
   const cron = recipe.cron ?? (watch ? "*/15 * * * *" : undefined);
-  const timezone = recipe.timezone ?? (watch ? "UTC" : undefined);
-  if (Boolean(cron) !== Boolean(timezone)) throw new Error("Include a timezone with the schedule.");
-  if (!recipe.name.trim() || !recipe.steps.length || recipe.steps.length > 12) throw new Error("Choose a name and 1 to 12 actions.");
+  const timezone = recipe.timezone ?? (cron ? "UTC" : undefined);
+  if (!recipe.steps.length || recipe.steps.length > 12) throw new Error("Choose 1 to 12 actions.");
   const repo = recipe.githubRepository;
   if (repo && !isGitHubRepository(repo)) throw new Error("Use the repository supplied by the user.");
   const nodes: WorkflowNode[] = [{
@@ -477,8 +737,9 @@ export function buildWorkflowDraft(recipe: WorkflowRecipe): WorkflowDraftBody {
     nodes.push({ ...node, position: { x: 12 + nodes.length * 152, y: 72 } });
   };
   for (const [index, step] of recipe.steps.entries()) {
-    if (!isCapabilityId(step.capability)) throw new Error("Choose an operation from the app catalog.");
-    const cap = CAPABILITY_BY_ID.get(step.capability)!;
+    const slug = normalizeCapabilitySlug(step.capability);
+    if (!isCapabilityId(slug)) throw new Error(`Unknown capability "${step.capability}". Choose an operation from the app catalog.`);
+    const cap = CAPABILITY_BY_ID.get(slug)!;
     const fields = operationFields(cap.id);
     const rawConfig: Record<string, unknown> = {};
     for (const { field, value } of step.inputs) {
@@ -491,7 +752,8 @@ export function buildWorkflowDraft(recipe: WorkflowRecipe): WorkflowDraftBody {
     if (cap.requiresApproval) append({ id: "gate" + (index + 1), kind: "approval", label: "Approve " + cap.label, config: {} });
     append({ id: "step" + (index + 1), kind: "action", label: cap.label, app: cap.app, capability: cap.id, config });
   }
-  const draft = { name: recipe.name, ...(cron ? { cron, timezone } : {}), nodes, edges };
+  const name = recipe.name?.trim() || generateWorkflowName(nodes);
+  const draft = { name, ...(cron ? { cron, timezone } : {}), nodes, edges };
   const check = validateWorkflowGraph(draft);
   if (!check.ok) throw new Error(check.errors.join(" "));
   return draft;

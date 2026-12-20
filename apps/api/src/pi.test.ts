@@ -6,7 +6,7 @@ import { Harness, createRegistry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { flash, sarvamModels } from "./sarvam.js";
 import { test, expect } from "vitest";
-import { unansweredTurn, classifyTurnError, ensureVisibleOutput, projectText, turnTimeoutMs } from "./pi.js";
+import { unansweredTurn, classifyTurnError, ensureVisibleOutput, normalizeQuestionOptions, projectText, turnTimeoutMs } from "./pi.js";
 import { emit, enqueue, newOwnerState, readEvents, readHistory, resolveReply } from "./state.js";
 
 test("Bedrock control tags stay private across streamed deltas, durable history, cursors, and quotes", () => {
@@ -110,4 +110,13 @@ test("resolved Pi failures distinguish provider limits from local allowance and 
   expect(unansweredTurn("turn_limit", "private", meter).message).toContain("tool limit");
   expect(unansweredTurn("model_error", "private", meter).message).not.toContain("private");
   expect(unansweredTurn("model_error", "provider timeout", {...meter, blocked: true}).code).toBe("quota");
+});
+
+test("open-ended questions strip bogus Yes/No options while preserving genuine choices", () => {
+  expect(normalizeQuestionOptions("What is the name of the workflow?", ["Yes", "No"])).toEqual([]);
+  expect(normalizeQuestionOptions("Which repository should I watch?", ["Yes", "No"])).toEqual([]);
+  expect(normalizeQuestionOptions("Provide the Google Doc ID", undefined)).toEqual([]);
+  expect(normalizeQuestionOptions("Enter the Slack channel ID", [])).toEqual([]);
+  expect(normalizeQuestionOptions("Do you want a summary?", ["Yes", "No"])).toEqual(["Yes", "No"]);
+  expect(normalizeQuestionOptions("Pick an output app", ["Google Docs", "Slack"])).toEqual(["Google Docs", "Slack"]);
 });

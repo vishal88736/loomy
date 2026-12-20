@@ -899,7 +899,7 @@ test("Bedrock chat routes every workflow message directly to the model with live
         name: "Broken draft",
         nodes: [
           { id: "t", kind: "trigger", label: "Manual" },
-          { id: "bad", kind: "action", capability: "gmail.send" },
+          { id: "bad", kind: "action", capability: "foo.unknown" },
         ],
         edges: [{ from: "t", to: "bad" }],
       });
@@ -934,7 +934,7 @@ test("Bedrock chat routes every workflow message directly to the model with live
     expect(model).toHaveBeenCalledOnce();
     expect(seenStatuses[0]?.["google-docs"]).toBe("connected");
     expect(seenStatuses[0]?.github).toBe("disconnected");
-    expect(JSON.parse(toolResults[0])).toMatchObject({ ok: false, errors: [expect.stringMatching(/gmail\.send/i)] });
+    expect(JSON.parse(toolResults[0])).toMatchObject({ ok: false, errors: [expect.stringMatching(/foo\.unknown/i)] });
     expect(JSON.parse(toolResults[1])).toMatchObject({ ok: true, status: "draft" });
     const drafts = await parsed<import("@loomy/contracts").WorkflowSnapshot[]>(await request(path + "/workflows"));
     expect(drafts).toHaveLength(1);
@@ -1192,8 +1192,9 @@ test("the durable agent uses only planning tools, saves a draft, then returns to
     }
     expect((await turn("Hello")).at(-1)).toMatchObject({ type: "status", status: "completed" });
     const planned = await turn("Make a workflow to post the first Drive result for status to Slack C123456");
-    expect(names[0]).toEqual(expect.arrayContaining(["ask_user_question", "workflow_build"]));
-    expect(names[0].every(name => name.startsWith("workflow_") || name === "ask_user_question")).toBe(true);
+    expect(names[0]).toContain("workflow_build");
+    expect(names[0]).not.toContain("ask_user_question");
+    expect(names[0].every(name => name.startsWith("workflow_"))).toBe(true);
     expect(responses[0]).toMatchObject({ type: "text", text: expect.stringContaining('"status":"draft"') });
     expect(planned.filter(e => e.type === "workflow")).toHaveLength(1);
     expect(planned.filter(e => e.type === "text").map(e => e.text).join("")).toMatch(/^Saved a workflow draft/);
@@ -1252,3 +1253,73 @@ test("chat remains usable while a scheduled workflow approval is pending", async
   expect(await statusOf(wfRun.id)).toBe("waiting");
   await parsed(await request(path + "/runs/" + wfRun.id + "/cancel", "POST"));
 }, 15_000);
+
+test("workflow turn withholds ask_user_question and compiles minimal GitHub all-repos prompt on 1 tool call; repeat question blocked on chat turn", async () => {
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools } = await import("@earendil-works/pi-ai");
+  const bedrock = await import("./bedrock.js");
+  const script = fauxProvider({ provider: bedrock.bedrockRef().provider, models: [{ id: bedrock.bedrockModelId() }], tokensPerSecond: 10000 });
+  const models = createModels();
+  models.setProvider(script.provider);
+  const mockModel = vi.spyOn(bedrock, "bedrockModels").mockReturnValue(models);
+  const seenTools: string[][] = [];
+  script.setResponses([
+    context => {
+      seenTools.push(getCurrentTools(context.messages).map(t => t.name));
+      return fauxAssistantMessage(fauxToolCall("workflow_build", {
+        nodes: [
+          { id: "repos", kind: "action", capability: "github.repos.list" },
+          { id: "prs", kind: "action", capability: "github.prs.list" },
+          { id: "issues", kind: "action", capability: "github.issues.list" },
+          { id: "doc", kind: "action", capability: "google_docs.create" },
+        ],
+      }), { stopReason: "toolUse" });
+    },
+    () => fauxAssistantMessage("Saved your workflow draft."),
+    context => {
+      seenTools.push(getCurrentTools(context.messages).map(t => t.name));
+      return fauxAssistantMessage([
+        fauxToolCall("ask_user_question", { question: "What is the Slack channel ID?", options: ["Yes", "No"] }),
+        fauxToolCall("ask_user_question", { question: "What is the Slack channel ID?", options: ["Yes", "No"] }),
+      ], { stopReason: "toolUse" });
+    },
+    context => fauxAssistantMessage(JSON.stringify(context.messages.filter(m => m.role === "toolResult").map(m => m.content[0]))),
+  ]);
+  process.env.LOOMY_MODEL_PROVIDER = "bedrock";
+  try {
+    const bot = await parsed<Bot>(await request("bots", "POST", { name: "Draft-first GitHub" }));
+    const path = "bots/" + bot.id;
+    const wfHost = await parsed<Run>(await request(path + "/runs", "POST", {
+      prompt: "make a workflow to make a summary of the pr request and the issues on my github of all repo to a doc",
+    }));
+    const wfEvents = await events(await request(path + "/runs/" + wfHost.id + "/events"));
+    expect(seenTools[0]).toContain("workflow_build");
+    expect(seenTools[0]).not.toContain("ask_user_question");
+    const wfEvent = wfEvents.find(e => e.type === "workflow");
+    expect(wfEvent?.type).toBe("workflow");
+    if (wfEvent?.type === "workflow") {
+      expect(wfEvent.workflow.version.nodes.map(n => n.capability).filter(Boolean)).toEqual(
+        expect.arrayContaining(["github.repos.list", "github.pulls.list", "github.issues.list", "docs.create"]),
+      );
+      expect(wfEvent.workflow.version.nodes.some(n => n.kind === "summarize")).toBe(true);
+      expect(wfEvent.workflow.version.nodes.some(n => n.kind === "approval")).toBe(true);
+    }
+    expect(wfEvents.some(e => e.type === "question")).toBe(false);
+
+    // On a non-workflow chat turn, ask_user_question is present, strips bogus Yes/No options on open-ended questions, and blocks duplicate calls.
+    const qHost = await parsed<Run>(await request(path + "/runs", "POST", { prompt: "Help me pick a channel" }));
+    const alice = client.owner.getOrCreate(["fixture-alice"]);
+    await expect.poll(async () => (await alice.events(bot.id, qHost.id, 0))?.run.status, { timeout: 5000 }).toBe("waiting");
+    const qEv = (await alice.events(bot.id, qHost.id, 0))?.events.find(e => e.type === "question");
+    expect(qEv?.type).toBe("question");
+    if (qEv?.type === "question") {
+      expect(qEv.question.options).toEqual([]);
+      expect((await request(path + "/runs/" + qHost.id + "/questions/" + qEv.question.id, "POST", { choices: [], custom: "C12345" })).ok).toBe(true);
+    }
+    const qFinal = await events(await request(path + "/runs/" + qHost.id + "/events"));
+    expect(qFinal.at(-1)).toMatchObject({ type: "status", status: "completed" });
+    expect(qFinal.filter(e => e.type === "text").map(e => e.text).join("")).toMatch(/already asked|only one question/i);
+  } finally {
+    process.env.LOOMY_MODEL_PROVIDER = "fixture";
+    mockModel.mockRestore();
+  }
+}, 25_000);
