@@ -187,6 +187,28 @@ describe("15-app connected DAG compilation and execution matrix", () => {
     expect(text).toContain("Project brief (profit)");
   });
 
+  test("automatic trigger and approval edges never reuse IDs reserved by the model", () => {
+    const result = compileWorkflowGraph({
+      nodes: [
+        { id: "pages", kind: "action", capability: "notion.pages.search", config: { query: "planning" } },
+        { id: "calendar", kind: "action", capability: "calendar.list" },
+        { id: "summary", kind: "summarize" },
+        { id: "share", kind: "action", capability: "slack.message.post", config: { channel: "C123456" } },
+      ],
+      edges: [
+        { from: "calendar", to: "summary" },
+        { id: "e1", from: "pages", to: "summary" },
+        { id: "e2_in", from: "summary", to: "share" },
+      ],
+    });
+    if (!result.ok) throw new Error(result.errors.join(" "));
+    const { edges, nodes } = result.draft;
+    expect(new Set(edges.map(e => e.id)).size).toBe(edges.length);
+    expect(edges).toContainEqual(expect.objectContaining({ id: "e1", from: "pages", to: "summary" }));
+    const gate = nodes.find(n => n.kind === "approval");
+    expect(edges.filter(e => e.to === "share")).toMatchObject([{ from: gate?.id }]);
+  });
+
   test("a missing edge for an explicit output reference binds the correct dependencies", () => {
     const compiled = compileWorkflowGraph({ nodes: [
       { id: "search", kind: "action", capability: "drive.search", config: { query: "report" } },

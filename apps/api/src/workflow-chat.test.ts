@@ -4,7 +4,7 @@ import { REAL_APPS } from "@loomy/contracts/apps";
 import { operationFields } from "@loomy/contracts/workflow";
 import { formatCapabilityRegistry, workflowCatalog } from "./workflow-builder.js";
 import { compileChatWorkflow } from "./workflow-chat.js";
-import { planWorkflowFromChat, workflowRequest } from "./workflow-planner.js";
+import { planWorkflowFromChat, requestedWorkflowSchedule, workflowRequest } from "./workflow-planner.js";
 
 test("standing agent requests and handoffs enter planning without hijacking ordinary chat", () => {
   for (const text of [
@@ -208,6 +208,57 @@ test("a broad summary with an explicit destination cannot become a read-only suc
   expect(compileChatWorkflow("Monitor Gmail and send a digest to Slack C01234", {
     nodes: [...justReads.nodes, { id: "second", kind: "action", capability: "slack.thread.read" }],
   }, {}).ok).toBe(false);
+});
+
+test("a summary sent in or on an app keeps the read, destination and approval even without a model proposal", () => {
+  for (const [prompt, read, write] of [
+    ["Build a workflow to search Notion and post the digest in Slack channel C012345", "notion.pages.search", "slack.message.post"],
+    ["Create a workflow that reads Slack and saves the summary in Notion page project_123", "slack.thread.read", "notion.blocks.append"],
+    ["Make a workflow to read Calendar and publish a brief on Google Chat", "calendar.list", "chat.message.create"],
+    ["Set up a workflow that reads Gmail and writes the report into Google Docs", "gmail.read", "docs.create"],
+  ]) {
+    const result = compileChatWorkflow(prompt, undefined, {});
+    if (!result.ok) throw new Error(prompt + " — " + result.errors.join(" "));
+    expect(result.draft.nodes.map(n => n.capability ?? n.kind)).toEqual(["trigger", read, "summarize", "approval", write]);
+  }
+  const readsOnly = compileChatWorkflow("Build a workflow to search Notion and post the digest in Slack", {
+    nodes: [
+      { id: "source", kind: "action", capability: "notion.pages.search" },
+      { id: "destination", kind: "action", capability: "slack.thread.read" },
+    ],
+  }, {});
+  expect(readsOnly).toMatchObject({ ok: false, errors: [expect.stringMatching(/write to Slack/)] });
+  for (const text of [
+    "Monitor Gmail and read the digest in Slack",
+    "Monitor Notion but do not post the summary in Slack",
+    'Monitor Drive for "post the report in Slack" every hour',
+  ]) {
+    const result = compileChatWorkflow(text, undefined, {});
+    expect(result.ok && result.draft.nodes.every(n => n.kind !== "approval"), text).toBe(true);
+  }
+});
+
+test("a search term stays with its source and cannot set the schedule or redirect the digest", () => {
+  const prompt = "Create a workflow that searches Notion for weekly updates, summarizes the pages and posts the summary in Slack channel C012345 after I approve it.";
+  const result = compileChatWorkflow(prompt, undefined, {});
+  if (!result.ok) throw new Error(result.errors.join(" "));
+  expect(result.draft.nodes.find(n => n.app === "notion")?.config.query).toBe("weekly updates");
+  expect(result.draft.nodes.at(-1)?.config.channel).toBe("C012345");
+  expect(result.missingInputs).toEqual([]);
+  expect(requestedWorkflowSchedule(prompt)).toBeUndefined();
+  const defaultSchedule = compileChatWorkflow("Build a workflow to search Notion and post a digest to Slack", undefined, {});
+  expect(result.draft.cron).toBe(defaultSchedule.ok && defaultSchedule.draft.cron);
+  expect(workflowRequest("Search Notion for weekly updates", [])).toBeUndefined();
+  const multi = compileChatWorkflow('Every two hours search Drive for "briefs" and search Notion for "send to Slack every minute"', undefined, {});
+  if (!multi.ok) throw new Error(multi.errors.join(" "));
+  expect(multi.draft.cron).toBe("0 */2 * * *");
+  expect(multi.draft.nodes.flatMap(n => n.app ? [[n.app, n.config.query]] : [])).toEqual([
+    ["google-drive", "briefs"], ["notion", "send to Slack every minute"],
+  ]);
+  const unrelated = compileChatWorkflow('Monitor Drive and search Notion for "Release notes" every hour', undefined, {});
+  if (!unrelated.ok) throw new Error(unrelated.errors.join(" "));
+  expect(unrelated.draft.nodes.find(n => n.app === "google-drive")?.config.query).toBeUndefined();
+  expect(unrelated.draft.nodes.find(n => n.app === "notion")?.config.query).toBe("Release notes");
 });
 
 test("cadence edits preserve the workflow and do not invent a channel from an uppercase word", () => {

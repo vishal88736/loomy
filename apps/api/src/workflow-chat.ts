@@ -26,7 +26,9 @@ function monitoringStep(app: AppDefinition): WorkflowGraphNodeInput {
 function requestedChanges(intent: string) {
   const actions = intent
     .replace(/\bsave (?:an? |the |this |my )?(?:workflow|automation|agent|bot|draft)\b/gi, " ")
-    .replace(/\b(?:do not|don['’]t|never|without)\s+(?:post|send|write|share|notify|publish|edit|update|creat|sav)\w*\b[^.;,\n]*/gi, " ");
+    .replace(/\b(?:do not|don['’]t|never|without)\s+(?:post|send|writ|shar|notif|publish|edit|updat|creat|sav)\w*\b[^.;,\n]*/gi, " ")
+    // Normalize a directed handoff, but leave "read the digest in ..." as a read.
+    .replace(/\b(?:posts?|sends?|publishes|publish|shares?|saves?|writes?|appends?)\s+(?:it|(?:an? |the |my )?(?:summary|digest|brief|report|results?|output))\s+(?:in|on|into|to)\s+/gi, "post to ");
   const write = /\b(?:append|posts?|publish|sends?|notify|reply|edit|rename|update|replace|writes?|add|share|upload|save)\b/i.test(actions) ||
     /\b(?:creates?|make|draft|to|into)\s+(?:(?:an?|the|new|my|google)\s+)*(?:doc(?:ument)?s?|files?|forms?|tasks?|decks?|slides?|messages?|sheets?|emails?|issues?|events?|slack|notion|contacts?|albums?|meetings?)\b/i.test(actions);
   const targets = new Set<AppId>();
@@ -228,7 +230,7 @@ export function compileChatWorkflow(
     compiled.draft.nodes = compiled.draft.nodes.map(node => node.kind === "trigger"
       ? { ...node, label: "Manual run", config: {} } : node);
   }
-  const nodes = applyNamedInputs(intent, compiled.draft.nodes);
+  const nodes = applyNamedInputs(text, compiled.draft.nodes);
   for (const node of nodes) {
     if (node.kind !== "action") continue;
     for (const [field, value] of Object.entries(node.config)) {

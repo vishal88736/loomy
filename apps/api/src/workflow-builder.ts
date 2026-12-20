@@ -509,12 +509,20 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
     if (!set) { set = new Set(); usedInputs.set(nodeId, set); }
     return set;
   };
+  // Reserve even late explicit IDs before adding trigger, join and approval edges.
+  const edgeIds = new Set(input.edges?.map(edge => edge.id?.trim()).filter(Boolean));
   let edgeSeq = 1;
+  const allocateEdgeId = (suffix = "") => {
+    let id: string;
+    do { id = `e${edgeSeq++}${suffix}`; } while (edgeIds.has(id));
+    edgeIds.add(id);
+    return id;
+  };
   const connect = (fromNode: WorkflowNode, toNode: WorkflowNode, requestedOut?: string, requestedIn?: string, id?: string) => {
     const { fromOutput, toInput } = defaultPortsForEdge(fromNode, toNode, ensureUsed(toNode.id), requestedOut, requestedIn);
     ensureUsed(toNode.id).add(toInput);
     workingEdges.push({
-      id: id?.trim() || `e${edgeSeq++}`,
+      id: id?.trim() || allocateEdgeId(),
       from: fromNode.id,
       fromOutput,
       to: toNode.id,
@@ -622,7 +630,7 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
     if (!cap?.requiresApproval) {
       if (sharedGateIds.has(edge.from)) {
         for (const parent of incomingByNode.get(edge.from) ?? []) {
-          finalEdges.push({ ...parent, id: `${parent.id}_${edge.id}`, to: edge.to, toInput: edge.toInput });
+          finalEdges.push({ ...parent, id: allocateEdgeId(), to: edge.to, toInput: edge.toInput });
         }
       } else {
         finalEdges.push(edge);
@@ -649,7 +657,7 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
       const used = ensureUsed(target.id);
       const ports = defaultPortsForEdge(source, target, used, requestedOut);
       used.add(ports.toInput);
-      finalEdges.push({ id: `e${edgeSeq++}_in`, from: source.id, to: target.id, ...ports });
+      finalEdges.push({ id: allocateEdgeId("_in"), from: source.id, to: target.id, ...ports });
     };
     const gate = nodeMap.get(gateId)!;
     if (parents.length > 1) {
@@ -664,7 +672,7 @@ export function compileWorkflowGraph(input: WorkflowGraphInput): CompiledWorkflo
       addInput(nodeMap.get(parents[0].from)!, gate, parents[0].fromOutput);
     }
     finalEdges.push({
-      id: dedicated[0]?.id ?? `e${edgeSeq++}_out`,
+      id: dedicated[0]?.id ?? allocateEdgeId("_out"),
       from: gateId, fromOutput: "approved", to: toNode.id, toInput: "approved",
     });
   }

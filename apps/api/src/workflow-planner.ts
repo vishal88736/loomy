@@ -56,18 +56,25 @@ export function extractNotionPage(text: string): string | undefined {
 
 /** Keep explicit identifiers tied to a single operation. Do not apply one target to multiple steps. */
 export function applyNamedInputs(text: string, nodes: WorkflowNode[]) {
-  const intent = workflowIntent(text);
+  const { intent, queries } = workflowSearches(text);
   const byField = new Map<string, WorkflowNode[]>();
+  const changes = new Map<string, Record<string, string>>();
   for (const node of nodes) {
     if (node.kind !== "action" || !node.capability) continue;
     for (const field of operationFields(node.capability)) {
+      if (field === "query" && node.app) {
+        const query = queries.get(node.app);
+        if (query && node.config.query !== query && !nodes.some(other => other !== node && other.capability === node.capability)) {
+          changes.set(node.id, { ...changes.get(node.id), query });
+        }
+        continue;
+      }
       if (!/(?:Id|^channel|^range|^threadTs|^spaceName)$/.test(field)) continue;
       const list = byField.get(field) ?? [];
       list.push(node);
       byField.set(field, list);
     }
   }
-  const changes = new Map<string, Record<string, string>>();
   for (const [field, targets] of byField) {
     if (targets.length !== 1) continue;
     const target = targets[0];
@@ -93,6 +100,8 @@ const quotedPayload = /"((?:\\.|[^"\\])*)"|(?:^|[\s(])'((?:\\.|[^'\\]|'(?=\w))*)
 
 /** Read the first bounded search term using the same quote boundaries as the scheduler. */
 export function extractDriveQuery(text: string): string {
+  const { queries } = workflowSearches(text);
+  if (queries.size) return queries.get("google-drive") ?? "";
   for (const match of text.matchAll(quotedPayload)) {
     const query = (match[1] ?? match[2]).replace(/\\(["'\\])/g, "$1").trim();
     if (query.length >= 2 && query.length <= 100) return query;
@@ -189,9 +198,33 @@ export function mentionedApps(text: string) {
   return appPatterns.filter(({ pattern }) => pattern.test(request)).map(({ app }) => app);
 }
 
+/** Keep search terms local to their named source, outside scheduling and destination parsing. */
+function workflowSearches(text: string) {
+  const queries = new Map<AppId, string | undefined>();
+  // Mask quoted text at its original offset so a message body cannot introduce a second search.
+  const quoted = new Map<number, string>();
+  const masked = text.replace(quotedPayload, (whole, double, single, offset) => {
+    const start = whole.search(/["']/);
+    quoted.set(offset + start, (double ?? single).replace(/\\(["'\\])/g, "$1").trim());
+    return whole.slice(0, start) + '"'.padEnd(whole.length - start);
+  });
+  const search = /\b((?:search(?:es|ing)?|look(?:s|ing)? in|monitor(?:s|ing)?|check(?:s|ing)?)\s+(?:my\s+)?((?:google[ -])?\w+)\s+for\s+)("|[\w-][\w -]{0,99}?(?=\s*(?:[,.;!?\n]|$|\b(?:and|then|but|without|before|after|each|every|at|to|daily|weekly|hourly)\b)))/gi;
+  const intent = masked.replace(search, (whole, prefix, name, term, offset) => {
+    const app = appPatterns.find(({ pattern }) => pattern.test(name))?.app;
+    if (!app?.capabilities.some(cap => cap.kind === "read" && operationFields(cap.id).includes("query"))) return whole;
+    const literal = quoted.get(offset + prefix.length);
+    if (literal === undefined && (!/^(?:search|look)/i.test(prefix) || /^(?:each|every)\b|^"/i.test(term))) return whole;
+    const query = literal ?? term.trim();
+    if (!query || query.length > 120 || query.includes("{{")) return whole;
+    queries.set(app.id, queries.has(app.id) ? undefined : query);
+    return prefix;
+  }).replace(/" */g, " ").trim();
+  return { intent, queries };
+}
+
 /** Ignore instructions and app names inside a search string or message body. */
 export function workflowIntent(text: string) {
-  return text.replace(quotedPayload, " ").trim();
+  return workflowSearches(text).intent;
 }
 
 export function excludesPlanning(text: string) {
@@ -222,7 +255,7 @@ export function requestedAppScope(text: string, connected: readonly AppId[]) {
 
 /** Separate standing instructions from a one-off action, an explanation or a plain reminder. */
 function isPlanningRequest(text: string) {
-  text = text.replace(quotedPayload, " ");
+  text = workflowIntent(text);
   if (buildRequest.test(text)) return true;
   if (githubRequest.test(text) && issueRequest.test(text) &&
       /\b(?:when(?:ever)?|watch|monitor|upcoming|future|trigger|automatically|every time)\b|\b(?:on new|for new|each|every)\s+(?:new\s+)?(?:git\s*hub\s+)?issues?\b/i.test(text)) return true;
@@ -352,7 +385,7 @@ function parseCadenceCron(scheduleText: string, fallbackDays = "*"): string | nu
 
 /** Bind explicit intervals and simple wall times before accepting a model's schedule suggestion. */
 export function requestedWorkflowSchedule(text: string, fallbackZone = "UTC") {
-  const clean = text.replace(quotedPayload, " ");
+  const clean = workflowIntent(text);
   const timezone = parseZone(clean, fallbackZone);
   const cadence = parseCadenceCron(clean);
   if (cadence === null) return null;
