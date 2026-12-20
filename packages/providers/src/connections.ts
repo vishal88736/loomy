@@ -217,21 +217,38 @@ export class ConnectionService {
     }));
   }
 
+  private pendingGoogle(record: OwnerConnections, id: string) {
+    const account = Object.values(record.accounts).find(item => item.providerAccountId === id);
+    if (!(this.broker instanceof GoogleBroker) || !account || account.connection.status !== "pending" ||
+        !account.attemptExpiresAt || Date.now() >= account.attemptExpiresAt) {
+      throw new ProviderError(409, "Google authorization expired or already handled");
+    }
+    return { account, broker: this.broker, expiresAt: account.attemptExpiresAt };
+  }
+
   /** Accept a callback only for this signed-in owner's current, unexpired attempt. */
   async completeGoogle(ownerId: string, state: string, code: string) {
     return this.transaction(ownerId, async record => {
       const id = "google:" + state;
-      const account = Object.values(record.accounts).find(item => item.providerAccountId === id);
-      if (!(this.broker instanceof GoogleBroker) || !account || account.connection.status !== "pending" ||
-          !account.attemptExpiresAt || Date.now() >= account.attemptExpiresAt || !code) {
-        throw new ProviderError(409, "Google authorization expired or already handled");
-      }
-      await this.broker.completeGoogle(ownerId, id, account.connection.app, code, account.attemptExpiresAt);
+      const { account, broker, expiresAt } = this.pendingGoogle(record, id);
+      if (!code) throw new ProviderError(409, "Google authorization expired or already handled");
+      await broker.completeGoogle(ownerId, id, account.connection.app, code, expiresAt);
       await this.refresh(ownerId, record, account);
       if (account.connection.status !== ("connected" as ConnectionState)) {
-        await this.broker.revoke(ownerId, id, account.connection.app);
+        await broker.revoke(ownerId, id, account.connection.app);
         throw new ProviderError(409, "Reconnect this app.");
       }
+    });
+  }
+
+  /** Close only this signed-in owner's current pending Google attempt after denial. */
+  async cancelGoogle(ownerId: string, state: string) {
+    return this.transaction(ownerId, async record => {
+      const id = "google:" + state;
+      const { account, broker } = this.pendingGoogle(record, id);
+      await broker.revoke(ownerId, id, account.connection.app);
+      this.markRevoked(account);
+      await this.write(ownerId, record);
     });
   }
 

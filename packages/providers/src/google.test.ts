@@ -5,9 +5,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { CatalogEntry } from "@loomy/contracts";
 import { REAL_APPS } from "@loomy/contracts/apps";
 import { ConnectionService } from "./connections.js";
 import { GoogleBroker, googleCallback } from "./google.js";
+import { createProviderRouter } from "./index.js";
 import { FixtureStore } from "./store.js";
 
 test("Google OAuth only grants the requested app to its owner, refreshes and disconnects", async () => {
@@ -85,4 +87,103 @@ test("Slack, GitHub, Notion and legacy Gmail retain Composio, one unavailable ap
     assert.deepEqual((await service.catalog("owner")).map(item=>item.status), ["pending","connected","connected"]);
     await assert.rejects(service.list("owner","slack"),/Composio/);
   } finally {await rm(dir,{recursive:true,force:true});}
+});
+
+test("Google OAuth callback checks owner, redirects once, and updates the catalog", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-callback-"));
+  const store = new FixtureStore(dir);
+  const settings = {client:"testclient",secret:"testsecret",origin:"https://example.org",encryptionKey:Buffer.alloc(32,4)};
+  let challenge = "";
+  let exchanges = 0;
+  const broker = new GoogleBroker("broker", store, settings, async (url, init) => {
+    assert.equal(String(url), "https://oauth2.googleapis.com/token");
+    exchanges++;
+    const body = new URLSearchParams(String(init?.body));
+    assert.equal(body.get("grant_type"), "authorization_code");
+    assert.equal(body.get("code"), "auth-code");
+    assert.equal(createHash("sha256").update(body.get("code_verifier")!).digest("base64url"), challenge);
+    assert.equal(body.get("redirect_uri"), settings.origin + googleCallback);
+    return Response.json({access_token:"access",refresh_token:"refresh",expires_in:3600,scope:"https://www.googleapis.com/auth/drive.readonly"});
+  });
+  const service = new ConnectionService(store, broker);
+  const router = createProviderRouter({dataDir: dir, toolProvider: "composio", connections: service});
+  try {
+    const created = await router.handle("owner", new Request(settings.origin + "/api/loomy/connections/connect", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({app: "google-drive"}),
+    }));
+    assert.equal(created?.status, 201);
+    const connection = await created!.json() as {id: string; connectLink: string};
+    const params = new URL(connection.connectLink).searchParams;
+    challenge = params.get("code_challenge")!;
+    const callback = settings.origin + googleCallback + "?state=" + params.get("state")! + "&code=auth-code";
+
+    assert.equal((await router.handle("other", new Request(callback)))?.status, 409);
+    assert.equal(exchanges, 0);
+
+    const accepted = await router.handle("owner", new Request(callback));
+    assert.equal(accepted?.status, 303);
+    assert.equal(accepted?.headers.get("location"), "/bots");
+
+    assert.equal((await router.handle("owner", new Request(callback)))?.status, 409);
+    assert.equal(exchanges, 1);
+
+    const catalogRes = await router.handle("owner", new Request(settings.origin + "/api/loomy/catalog"));
+    assert.equal(catalogRes?.status, 200);
+    const catalog = await catalogRes!.json() as CatalogEntry[];
+    const drive = catalog.find(item => item.id === "google-drive");
+    assert.equal(drive?.enabled, true);
+    assert.deepEqual(drive?.connections.map(item => item.status), ["connected"]);
+  } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
+test("Google access_denied requires owner, closes only that pending attempt, and allows immediate retry", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-cancel-"));
+  const store = new FixtureStore(dir);
+  const settings = {client:"testclient",secret:"testsecret",origin:"https://example.org",encryptionKey:Buffer.alloc(32,5)};
+  let calls = 0;
+  const broker = new GoogleBroker("broker", store, settings, async () => {
+    calls++;
+    throw new Error("unexpected provider call");
+  });
+  const service = new ConnectionService(store, broker);
+  const router = createProviderRouter({dataDir: dir, toolProvider: "composio", connections: service});
+  const connect = async (owner: string, app: string) => {
+    const res = await router.handle(owner, new Request(settings.origin + "/api/loomy/connections/connect", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({app}),
+    }));
+    assert.equal(res?.status, 201);
+    return await res!.json() as {id: string; status: string; connectLink: string};
+  };
+  try {
+    const first = await connect("owner", "google-drive");
+    const otherApp = await connect("owner", "google-forms");
+    const state = new URL(first.connectLink).searchParams.get("state")!;
+    const denied = settings.origin + googleCallback + "?state=" + state + "&error=access_denied";
+
+    assert.equal((await router.handle("other", new Request(denied)))?.status, 409);
+    assert.equal((await service.get("owner", first.id)).status, "pending");
+
+    assert.equal((await router.handle("owner", new Request(denied)))?.status, 400);
+    assert.equal((await service.get("owner", first.id)).status, "revoked");
+    assert.equal((await service.get("owner", otherApp.id)).status, "pending");
+    assert.equal(await broker.status("owner", "google:" + state, "google-drive"), "revoked");
+    assert.equal((await router.handle("owner", new Request(denied)))?.status, 409);
+    assert.equal((await router.handle("owner", new Request(settings.origin + googleCallback + "?state=" + state + "&code=late")))?.status, 409);
+
+    const retry = await connect("owner", "google-drive");
+    assert.notEqual(retry.id, first.id);
+    assert.equal(retry.status, "pending");
+    const retryState = new URL(retry.connectLink).searchParams.get("state")!;
+    assert.notEqual(retryState, state);
+    assert.equal((await service.get("owner", first.id)).status, "revoked");
+    assert.equal((await service.get("owner", otherApp.id)).status, "pending");
+    assert.equal((await router.handle("owner", new Request(settings.origin + googleCallback + "?state=" + retryState + "&error=access_denied&code=late")))?.status, 400);
+    assert.equal((await service.get("owner", retry.id)).status, "revoked");
+    assert.equal((await service.get("owner", otherApp.id)).status, "pending");
+    assert.equal(calls, 0);
+  } finally { await rm(dir, {recursive: true, force: true}); }
 });

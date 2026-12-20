@@ -55,13 +55,13 @@ export function createHandlerOptions(toolProvider?: string) {
   return toolProvider ?? process.env.LOOMY_TOOL_PROVIDER ?? "fixture";
 }
 
-export function createProviderRouter(options: {dataDir?: string; browserProvider?: string; toolProvider?: string} = {}) {
+export function createProviderRouter(options: {dataDir?: string; browserProvider?: string; toolProvider?: string; connections?: ConnectionService} = {}) {
   const store = new FixtureStore(options.dataDir ?? process.env.LOOMY_PROVIDER_DATA_DIR ?? join(process.cwd(), ".rivet", "provider-data"));
   const browserProvider = options.browserProvider ?? process.env.LOOMY_BROWSER_PROVIDER ?? "local";
   const toolProvider = createHandlerOptions(options.toolProvider);
   const browser = browserProvider === "agentcore" ? createAgentCoreBrowser(store) : new BrowserService(store);
-  const connections = toolProvider === "fixture" ? new ConnectionService(store) :
-    toolProvider === "composio" ? configuredGmailConnections() : undefined;
+  const connections = options.connections ?? (toolProvider === "fixture" ? new ConnectionService(store) :
+    toolProvider === "composio" ? configuredGmailConnections() : undefined);
   const photos = connections?.photos;
 
   async function catalog(ownerId: string): Promise<CatalogEntry[]> {
@@ -154,7 +154,15 @@ export function createProviderRouter(options: {dataDir?: string; browserProvider
           const query = new URL(req.url).searchParams;
           const state = query.get("state") ?? "";
           const code = query.get("code") ?? "";
-          if (!/^[A-Za-z0-9_-]{43}$/.test(state) || !code || code.length > 4096) {
+          const error = query.get("error");
+          if (!/^[A-Za-z0-9_-]{43}$/.test(state)) {
+            return json({ error: "Google authorization cancelled or invalid. Return to Loomy to retry." }, 400);
+          }
+          if (error === "access_denied") {
+            await connections.cancelGoogle(ownerId, state);
+            return json({ error: "Google authorization cancelled or invalid. Return to Loomy to retry." }, 400);
+          }
+          if (error || !code || code.length > 4096) {
             return json({ error: "Google authorization cancelled or invalid. Return to Loomy to retry." }, 400);
           }
           await connections.completeGoogle(ownerId, state, code);
