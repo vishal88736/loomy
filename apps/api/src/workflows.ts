@@ -65,7 +65,7 @@ export async function missingAppsForNodes(nodes: WorkflowNode[], connections: Co
   if (!connections || needed.length === 0) return needed;
   const list = options?.cached
     ? await connections.listCached(ownerId)
-    : await connections.list(ownerId);
+    : (await Promise.all(needed.map(app => connections.list(ownerId, app)))).flat();
   const connected = new Set(list.filter((c) => c.status === "connected").map((c) => c.app));
   return needed.filter((app) => !connected.has(app));
 }
@@ -246,6 +246,10 @@ export async function draftAndEmitWorkflow(params: {
   const latest = listWorkflows(state, botId)?.at(-1);
   const plan = planWorkflowFromChat(prompt, latest);
   if (!plan) return null;
+  if (plan.kind === "update" && latest?.workflow.status === "active") {
+    const missing = await missingAppsForNodes(plan.draft.nodes, connections, ownerId);
+    if (missing.length) throw new WorkflowConflictError(409, "Connect " + missing.join(", ") + " before updating this active workflow.");
+  }
   const saved = plan.kind === "create"
     ? createWorkflow(state, botId, plan.draft)
     : updateWorkflow(state, botId, plan.workflowId, plan.expectedVersion, plan.draft);
@@ -432,7 +436,7 @@ async function advanceWorkflowSteps(params: {
           step.input = resolved.payload;
           state.approvals.push({ id: staged.id, runId, summary: staged.summary, preview, status: "pending" });
           emit(state, runId, { type: "approval", approval: { id: staged.id, runId, summary: staged.summary, preview, status: "pending" } });
-          wfRun.status = "waiting";
+          parkForApproval(wfRun, deadline);
           if (hostRun) setStatus(state, hostRun, "waiting");
           await save();
           break;
@@ -452,7 +456,7 @@ async function advanceWorkflowSteps(params: {
       step.approvalId = approvalId;
       state.approvals.push({ id: approvalId, runId, summary: `Approve workflow step: ${node.label}`, preview: summaryText, status: "pending" });
       emit(state, runId, { type: "approval", approval: { id: approvalId, runId, summary: `Approve workflow step: ${node.label}`, preview: summaryText, status: "pending" } });
-      wfRun.status = "waiting";
+      parkForApproval(wfRun, deadline);
       if (hostRun) setStatus(state, hostRun, "waiting");
       await save();
       break;
@@ -543,6 +547,43 @@ async function advanceWorkflowSteps(params: {
   emit(state, runId, { type: "workflow", workflow: await hydrateConnections(snapshotFor(state, workflow, version.version), connections, ownerId) });
   await save();
   return wfRun;
+}
+
+/** Human response time has a separate budget. Never grant extra execution time on resume. */
+function parkForApproval(run: WorkflowRun, deadline: number) {
+  run.approvalStartedAt = Date.now();
+  run.deadlineAt = new Date(deadline).toISOString();
+  run.status = "waiting";
+}
+
+/** Older checkpoints retain their original deadline after an upgrade. */
+export function approvalDeadlineAt(run: WorkflowRun) {
+  return run.approvalStartedAt === undefined ? resolveRunDeadline(run, 60_000) : run.approvalStartedAt + 15 * 60_000;
+}
+
+/** Release blocked chat turns when nobody responds, without ever dispatching a write. */
+export async function expireWorkflowApprovals(state: OwnerState, connections: ConnectionService | undefined, ownerId: string, deciding: Record<string, true>) {
+  for (const run of state.workflowRuns ?? []) {
+    if (run.status !== "waiting" || deciding[run.runId] || approvalDeadlineAt(run) > Date.now()) continue;
+    const host = state.runs.find(item => item.id === run.runId);
+    const gate = run.steps.find(s => s.status === "waiting_approval");
+    if (!gate || !host || host.status !== "waiting") continue;
+    const approval = state.approvals.find(a => a.id === gate.approvalId && a.runId === host.id);
+    gate.status = "failed";
+    gate.error = "Workflow approval expired. Run the workflow again to request approval.";
+    run.status = "failed";
+    run.finishedAt = gate.finishedAt = new Date().toISOString();
+    for (const step of run.steps) if (step.status === "pending") step.status = "skipped";
+    if (approval) {
+      approval.status = "stale";
+      emit(state, host.id, {type:"approval", approval:{...approval}});
+    }
+    emit(state, host.id, {type:"error", message:gate.error});
+    setStatus(state, host, "failed");
+    const snapshot = getWorkflow(state, host.botId, run.workflowId, run.version);
+    if (snapshot) emit(state, host.id, {type:"workflow", workflow:snapshot});
+    if (approval) await connections?.markApprovalStale(ownerId, approval.id, host.id).catch(() => {});
+  }
 }
 
 /** Preserve the original run deadline across async waits and runner restarts. */
@@ -755,11 +796,18 @@ export async function decideWorkflowGate(params: {
   if (wf.currentVersion !== wfRun.version) {
     return failGate("stale", staleVersionMessage(wf.currentVersion), gate.nodeId);
   }
-  const runDeadline = resolveRunDeadline(wfRun, maxRuntimeMs);
-  if (Date.now() > runDeadline) {
+  const approvalDeadline = approvalDeadlineAt(wfRun);
+  const now = Date.now();
+  const runDeadline = resolveRunDeadline(wfRun, maxRuntimeMs) + Math.max(0, now - (wfRun.approvalStartedAt ?? now));
+  if (now >= approvalDeadline || now >= runDeadline) {
+    if (connections) await connections.markApprovalStale(ownerId, approvalId, wfRun.runId).catch(() => {});
     return failGate("failed", "Workflow expired before approval could execute.", gate.nodeId);
   }
 
+  const resumeClock = () => {
+    wfRun.deadlineAt = new Date(runDeadline).toISOString();
+    delete wfRun.approvalStartedAt;
+  };
   if (targetNode && targetStep && targetNode.app && targetNode.capability) {
     if (!connections || !gate.connectionId || !gate.payloadHash || !gate.destination) {
       return failGate("stale", "Approval binding is incomplete or provider is unavailable.", gate.nodeId);
@@ -778,6 +826,7 @@ export async function decideWorkflowGate(params: {
     }
 
     const payload = (gate.input ?? {}) as Record<string, unknown>;
+    resumeClock();
     targetStep.startedAt = new Date().toISOString();
     targetStep.input = payload;
     targetStep.attempt += 1;
@@ -844,6 +893,7 @@ export async function decideWorkflowGate(params: {
       return failGate("uncertain", "Write outcome uncertain; verify destination before retrying.", targetNode.id);
     }
   } else {
+    resumeClock();
     gate.status = "completed";
     gate.output = { approved: true };
     gate.finishedAt = new Date().toISOString();

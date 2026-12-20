@@ -241,12 +241,14 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
           }
         }
         if (sub === "schedules") {
+          const scheduled = (result: Awaited<ReturnType<typeof owner.createSchedule>>, code = 200) =>
+            result && "conflict" in result ? json({ error: result.conflict }, 409) : respond(result, code);
           if (path.length === 3) {
             if (method === "GET") return respond(await owner.schedules(botId));
-            if (method === "POST") return respond(await owner.createSchedule(botId, await body(request, scheduleInput)), 201);
+            if (method === "POST") return scheduled(await owner.createSchedule(botId, await body(request, scheduleInput)), 201);
           }
           if (path.length === 4) {
-            if (method === "PATCH") return respond(await owner.updateSchedule(botId, id, await body(request, scheduleInput.partial())));
+            if (method === "PATCH") return scheduled(await owner.updateSchedule(botId, id, await body(request, scheduleInput.partial())));
             if (method === "DELETE") return await owner.deleteSchedule(botId,id) ? new Response(null, {status:204}) : notFound();
           }
         }

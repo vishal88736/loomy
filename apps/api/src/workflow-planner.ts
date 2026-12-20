@@ -4,11 +4,25 @@ import { validateWorkflowGraph } from "@loomy/contracts/workflow";
 import { describeSchedule, describeTimeZone } from "@loomy/contracts/schedule";
 import { validateTimezone } from "./state.js";
 
-const timeRe = /\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i;
+const timeRe = /\b(?:(\d{1,2})(?::(\d{2}))?\s*(am|pm)|(\d{1,2}):(\d{2}))\b/i;
+const days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+
+/** Keep explicit weekdays and recurrence edits instead of silently scheduling daily. */
+function recurrence(text: string, fallback: string) {
+  if (/\bweekdays?\b/i.test(text)) return "1-5";
+  if (/\bweekends?\b/i.test(text)) return "0,6";
+  if (/\b(daily|every day)\b/i.test(text)) return "*";
+  const named = [...text.toLowerCase().matchAll(/\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday)s?\b/g)];
+  return [...new Set(named.map(m => days.indexOf(m[1])))].join(",") || fallback;
+}
 
 function parseTime(text: string): { hour: number; minute: number } | undefined {
   const m = timeRe.exec(text);
   if (!m) return undefined;
+  if (m[4]) {
+    const hour = Number(m[4]), minute = Number(m[5]);
+    return hour <= 23 && minute <= 59 ? { hour, minute } : undefined;
+  }
   const rawHour = Number(m[1]);
   const minute = Number(m[2] ?? "0");
   const period = m[3].toLowerCase();
@@ -16,14 +30,14 @@ function parseTime(text: string): { hour: number; minute: number } | undefined {
   return { hour: (rawHour % 12) + (period === "pm" ? 12 : 0), minute };
 }
 
-function parseZone(text: string): string {
+function parseZone(text: string, fallback = "Asia/Kolkata"): string {
   if (/asia\/kolkata|india(?:n standard)?|\bist\b/i.test(text)) return "Asia/Kolkata";
   if (/\butc\b/i.test(text)) return "UTC";
   const match = /\b([A-Za-z_]+\/[A-Za-z_+-]+)\b/.exec(text);
   if (match) {
     try { validateTimezone(match[1]); return match[1]; } catch { /* ignore */ }
   }
-  return "Asia/Kolkata";
+  return fallback;
 }
 
 function extractSlackChannel(text: string): string | undefined {
@@ -114,8 +128,8 @@ export function planWorkflowFromChat(
     const t = parseTime(text);
     if (!t) return undefined;
     const prevCron = (latest.version.cron ?? "0 9 * * 1-5").split(/\s+/);
-    const nextCron = `${t.minute} ${t.hour} ${prevCron[2] ?? "*"} ${prevCron[3] ?? "*"} ${prevCron[4] ?? "1-5"}`;
-    const tz = latest.version.timezone ?? "Asia/Kolkata";
+    const nextCron = `${t.minute} ${t.hour} ${prevCron[2] ?? "*"} ${prevCron[3] ?? "*"} ${recurrence(text, prevCron[4] ?? "1-5")}`;
+    const tz = parseZone(text, latest.version.timezone);
     const friendly = `${describeSchedule(nextCron)} (${describeTimeZone(tz)})`;
     const nodes = latest.version.nodes.map((node) =>
       node.kind === "trigger"
@@ -193,8 +207,10 @@ export function planWorkflowFromChat(
   const hasDrive = /\bdrive\b|\bfiles?\b/i.test(text);
   const hasOutput = /\bslack\b|\bnotion\b/i.test(text);
   if (hasCalendar && hasDrive && hasOutput) {
-    const t = parseTime(text) ?? { hour: 9, minute: 0 };
-    const weekdays = /weekday/i.test(text) ? "1-5" : "*";
+    const parsed = parseTime(text);
+    if (!parsed && timeRe.test(text)) return undefined;
+    const t = parsed ?? { hour: 9, minute: 0 };
+    const weekdays = recurrence(text, "*");
     const cron = `${t.minute} ${t.hour} * * ${weekdays}`;
     const timezone = parseZone(text);
     const friendly = `${describeSchedule(cron)} (${describeTimeZone(timezone)})`;
@@ -227,8 +243,8 @@ export function planWorkflowFromChat(
       : "";
     return {
       kind: "create",
-      draft: { name: "Weekday meeting brief", cron, timezone, nodes, edges },
-      reply: `Created workflow draft **Weekday meeting brief** (v1) scheduled for ${friendly}. Calendar events and Drive search both feed Summary, gated by Approval before ${useNotion ? "Notion" : "Slack"}.${missingText}`,
+      draft: { name: weekdays === "1-5" ? "Weekday meeting brief" : "Meeting brief", cron, timezone, nodes, edges },
+      reply: `Created workflow draft **${weekdays === "1-5" ? "Weekday meeting brief" : "Meeting brief"}** (v1) scheduled for ${friendly}. Calendar events and Drive search both feed Summary, gated by Approval before ${useNotion ? "Notion" : "Slack"}.${missingText}`,
     };
   }
   return undefined;

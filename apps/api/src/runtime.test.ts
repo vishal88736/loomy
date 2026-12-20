@@ -598,7 +598,12 @@ test("F03: activating, updating, pausing, resuming, and archiving workflows mana
     nodes: draft.version.nodes,
     edges: draft.version.edges,
   }));
+  const link = { prompt: "Scheduled brief", cron: "0 10 * * 1-5", timezone: "UTC", workflowId: draft.workflow.id };
+  for (const payload of [link, { ...link, workflowVersion: 99 }, { ...link, workflowVersion: 2 }, { ...link, workflowId: "missing", workflowVersion: 1 }]) {
+    expect((await request(`${path}/schedules`, "POST", payload)).status).toBe(409);
+  }
   const updatedSchedules = await parsed<Schedule[]>(await request(`${path}/schedules`));
+  expect((await request(`${path}/schedules/${updatedSchedules[0].id}`, "PATCH", { workflowVersion: 99 })).status).toBe(409);
   expect(updatedSchedules).toHaveLength(1);
   expect(updatedSchedules[0]).toMatchObject({
     enabled: true, cron: "0 10 * * 1-5", timezone: "UTC", workflowVersion: 2,

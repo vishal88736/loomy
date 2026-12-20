@@ -144,6 +144,7 @@ export type WorkflowRun = {
   steps: StepRun[];
   createdAt: string;
   deadlineAt?: string;
+  approvalStartedAt?: number;
   finishedAt?: string;
 };
 

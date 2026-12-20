@@ -7,13 +7,13 @@ import type { Approval, QuestionAnswer, Bot, BrowserSession, Artifact, ChatCurso
 import { defaultAvatar, type BotAvatar } from "@loomy/contracts/avatar";
 import { answerQuestion, botScreen, decideApproval, dispatchOccurrence, emit, enqueue, newOwnerState, readHistory, readEvents, resolveReply, setStatus, terminal } from "./state.js";
 
-import { createSchedule, updateSchedule, deleteSchedule, listSchedules, reconcileSchedules, scheduleCommand, demoSchedule, scheduleInput, syncWorkflowSchedule } from "./schedules.js";
+import { scheduleResult, createSchedule, updateSchedule, deleteSchedule, listSchedules, reconcileSchedules, scheduleCommand, demoSchedule, scheduleInput, syncWorkflowSchedule } from "./schedules.js";
 import type { z } from "zod";
 import { hasAllowance, usageMeter, usageSnapshot, limitMessage, noPlanMessage, settleUsage, type UsageBuffer } from "./usage.js";
 import { classifyTurnError, runPiTurn, recoverUsage } from "./pi.js";
 import { configuredConnections, configuredGmailConnections, executeCapability, invokeAdapter, ProviderError } from "@loomy/providers";
 import { resolveOwnerConnection, stageBoundWrite } from "./tools.js";
-import { createWorkflow, decideWorkflowGate, draftAndEmitWorkflow, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, missingAppsForNodes, planWorkflowFromChat, setWorkflowStatus, syncStaleProviderApprovals, updateWorkflow, WorkflowConflictError } from "./workflows.js";
+import { approvalDeadlineAt, expireWorkflowApprovals, createWorkflow, decideWorkflowGate, draftAndEmitWorkflow, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, missingAppsForNodes, planWorkflowFromChat, setWorkflowStatus, syncStaleProviderApprovals, updateWorkflow, WorkflowConflictError } from "./workflows.js";
 import type { AppId, CapabilityId, WorkflowDraftBody, WorkflowDraftInput, WorkflowStatus } from "@loomy/contracts";
 
 const configuredEngine = (): "fixture" | "sarvam" | "bedrock" =>
@@ -173,6 +173,9 @@ export const owner = actor({
     }
     await armPush(c);
     await reconcileSchedules(c);
+    for (const run of c.state.workflowRuns ?? []) {
+      if (run.status === "waiting") await c.schedule.after(Math.max(10, approvalDeadlineAt(run) - Date.now() + 1), "pump");
+    }
     if (c.state.runs.some((run) => run.status === "queued")) {
       await c.schedule.after(100, "pump");
     }
@@ -327,6 +330,7 @@ export const owner = actor({
             save: () => c.saveState({ immediate: true }),
           });
           if (!decided) return null;
+          if (decided?.workflowRun.status === "waiting") await c.schedule.after(Math.max(10, approvalDeadlineAt(wfRun) - Date.now() + 1), "pump");
           await armPush(c);
           await c.schedule.after(10, "pump");
           return c.state.approvals.find(item => item.id === id) ?? null;
@@ -427,8 +431,8 @@ export const owner = actor({
       return approval;
     },
     schedules: (c, botId: string) => listSchedules(c, botId),
-    createSchedule: (c, botId: string, input: ScheduleInput) => createSchedule(c, botId, input),
-    updateSchedule: (c, botId: string, id: string, input: Partial<ScheduleInput>) => updateSchedule(c, botId, id, input),
+    createSchedule: (c, botId: string, input: ScheduleInput) => scheduleResult(createSchedule(c, botId, input)),
+    updateSchedule: (c, botId: string, id: string, input: Partial<ScheduleInput>) => scheduleResult(updateSchedule(c, botId, id, input)),
     deleteSchedule: (c, botId: string, id: string) => deleteSchedule(c, botId, id),
     workflows: async (c, botId: string, includeArchived = false) => {
       const list = listWorkflows(c.state, botId, includeArchived);
@@ -542,6 +546,7 @@ export const owner = actor({
           approved,
           save: () => c.saveState({ immediate: true }),
         });
+        if (result?.workflowRun.status === "waiting") await c.schedule.after(Math.max(10, approvalDeadlineAt(wfRun) - Date.now() + 1), "pump");
         await armPush(c);
         await c.schedule.after(10, "pump");
         return result;
@@ -561,6 +566,7 @@ export const owner = actor({
       return receipt;
     },
     pump: async (c) => {
+      await expireWorkflowApprovals(c.state, configuredConnections(), c.key[0], c.vars.decidingRuns);
       const run = c.state.runs.find((candidate) => candidate.status === "queued" && !c.vars.activeBots[candidate.botId] &&
         !c.state.runs.some((other) => other.botId === candidate.botId && ["running", "waiting"].includes(other.status)));
       if (!run) return;
@@ -591,7 +597,10 @@ export const owner = actor({
             occurrenceId: trigger.occurrenceId,
             save: () => c.saveState({ immediate: true }),
           });
-          if (wfRun.status === "waiting") return;
+          if (wfRun.status === "waiting") {
+            await c.schedule.after(Math.max(10, approvalDeadlineAt(wfRun) - Date.now() + 1), "pump");
+            return;
+          }
           if (wfRun.status === "completed") {
             emit(c.state, run.id, { type: "text", text: `Workflow completed (v${wfRun.version}).` });
             setStatus(c.state, run, "completed");
@@ -670,6 +679,7 @@ export const owner = actor({
           }
           // Keep rejected prompts out of Pi history. Recovery may only need to replay a saved answer.
           if (c.state.baseByRun[run.id] === undefined && !meter.available()) {
+            c.log.warn({msg:"Run blocked before model call",runId:run.id,code:"quota",planActive:meter.limit !== 0});
             emit(c.state, run.id, {type:"error", code:"quota", message:meter.limit === 0 ? noPlanMessage : limitMessage});
             setStatus(c.state, run, "failed");
             return;

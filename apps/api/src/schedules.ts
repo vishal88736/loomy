@@ -25,12 +25,44 @@ export const scheduleInput = z.object({
 type ScheduleInput = z.infer<typeof scheduleInput>;
 type Scheduler = { state: OwnerState; cron: ActorCron };
 
+class ScheduleConflict extends Error {}
+
+/** Validate the final link before registering any native job, including changes from chat. */
+function checkLink(c: Scheduler, schedule: Schedule) {
+  const { workflowId, workflowVersion, enabled, botId, id } = schedule;
+  if (!workflowId && workflowVersion === undefined) return;
+  const workflow = c.state.workflows?.find(w => w.id === workflowId && w.botId === botId);
+  if (!workflow || !workflowId || !c.state.workflowVersions?.[workflowId]?.some(v => v.version === workflowVersion)) {
+    throw new ScheduleConflict("Select an existing workflow and version for this bot.");
+  }
+  if (enabled && workflow.status !== "active") throw new ScheduleConflict("Activate the workflow before enabling its schedule.");
+  if (enabled && c.state.schedules.some(s => s.id !== id && s.enabled && s.botId === botId && s.workflowId === workflowId)) {
+    throw new ScheduleConflict("This workflow already has an active schedule.");
+  }
+}
+
+/** Preserve validation conflicts across the actor RPC boundary. */
+export async function scheduleResult(task: Promise<Schedule | null>) {
+  try { return await task; }
+  catch (error) {
+    if (error instanceof ScheduleConflict) return { conflict: error.message };
+    throw error;
+  }
+}
+
 /** Rivet owns next occurrence, DST, overlap behavior and the wake-up. */
 export async function createSchedule(c: Scheduler, botId: string, input: ScheduleInput) {
   if (!c.state.bots.some((bot) => bot.id === botId)) return null;
   const schedule: Schedule = { ...scheduleInput.parse(input), botId, id: randomUUID(), enabled: input.enabled ?? true };
-  if (schedule.enabled) await register(c, schedule);
+  checkLink(c, schedule);
+  // Reserve the workflow link before yielding to the native scheduler.
   c.state.schedules.push(schedule);
+  try {
+    if (schedule.enabled) await register(c, schedule);
+  } catch (error) {
+    c.state.schedules = c.state.schedules.filter(item => item.id !== schedule.id);
+    throw error;
+  }
   return withNextOccurrence(c, schedule);
 }
 
@@ -102,12 +134,7 @@ export async function updateSchedule(c: Scheduler, botId: string, id: string, in
   const schedule = c.state.schedules.find((item) => item.botId === botId && item.id === id);
   if (!schedule) return null;
   const updated = { ...schedule, ...scheduleInput.partial().parse(input) };
-  if (schedule.workflowId && updated.enabled) {
-    const wf = c.state.workflows?.find((item) => item.id === schedule.workflowId && item.botId === botId);
-    if (!wf || wf.status !== "active") {
-      throw new Error("Activate the workflow before enabling its schedule.");
-    }
-  }
+  if (updated.enabled || input.workflowId !== undefined || input.workflowVersion !== undefined) checkLink(c, updated);
   if (updated.enabled) {
     if (!schedule.enabled || updated.cron !== schedule.cron || updated.timezone !== schedule.timezone) await register(c, updated);
   } else if (schedule.enabled) await c.cron.delete(schedule.id);

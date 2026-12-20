@@ -6,7 +6,7 @@ import { parseWorkflowDraftInput, parseWorkflowUpdateInput, validateWorkflowGrap
 import type { WorkflowDraftBody, WorkflowVersion } from "@loomy/contracts";
 import { ConnectionService, FixtureStore, ProviderError } from "@loomy/providers";
 import { dispatchOccurrence, newOwnerState } from "./state.js";
-import { createWorkflow, dayWindowInTimezone, decideWorkflowGate, executeWorkflowRun, getWorkflow, listWorkflows, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
+import { expireWorkflowApprovals, draftAndEmitWorkflow, createWorkflow, dayWindowInTimezone, decideWorkflowGate, executeWorkflowRun, getWorkflow, listWorkflows, planWorkflowFromChat, setWorkflowStatus, updateWorkflow, WorkflowConflictError } from "./workflows.js";
 
 function exampleWorkflow(): WorkflowVersion {
   return {
@@ -1230,4 +1230,50 @@ describe("F02 persisted checkpoint recovery and reconciliation", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("workflow planner preserves named days, 24-hour times and explicit timezone edits", () => {
+  const state = newOwnerState();
+  state.bots.push({id:"b",name:"Test",instructions:"",createdAt:""});
+  const prompt = 'Every Friday at 15:30 UTC, read Calendar, search Drive for "notes" and post to Slack C01234ABC';
+  const plan = planWorkflowFromChat(prompt)!;
+  expect(plan.draft).toMatchObject({ cron:"30 15 * * 5", timezone:"UTC" });
+  const snapshot = createWorkflow(state, "b", plan.draft)!;
+  expect(planWorkflowFromChat("Move to Monday at 00:05 America/New_York", snapshot)?.draft)
+    .toMatchObject({cron:"5 0 * * 1",timezone:"America/New_York"});
+  expect(planWorkflowFromChat(prompt.replace("15:30","25:30"))).toBeUndefined();
+});
+
+test("active workflow chat edits reject disconnected apps and approval waits have a separate budget", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-approval-time-"));
+  const original = Date.now;
+  let clock = original();
+  Date.now = () => clock;
+  try {
+    const connections = new ConnectionService(new FixtureStore(dir));
+    for (const app of ["google-calendar", "google-drive", "slack"] as const) await connections.connect("user", app);
+    const state = newOwnerState();
+    state.bots.push({id:"b",name:"Test",instructions:"",createdAt:""});
+    const workflowId = createWorkflow(state, "b", exampleWorkflow())!.workflow.id;
+    setWorkflowStatus(state, "b", workflowId, "active");
+    const options = {state,connections,ownerId:"user",botId:"b",workflowId,save:async()=>{}};
+    await expect(draftAndEmitWorkflow({...options,runId:"edit",prompt:"replace Slack with a Notion page demo-page-9"})).rejects.toMatchObject({status:409});
+    expect(getWorkflow(state,"b",workflowId)?.workflow.currentVersion).toBe(1);
+    for (const delay of [61_000, 901_000]) {
+      const runId = String(delay);
+      state.runs.push({id:runId,botId:"b",status:"running",prompt:"run",createdAt:new Date(clock).toISOString()});
+      const wf = await executeWorkflowRun({...options,runId,occurrenceId:runId});
+      expect(wf.status).toBe("waiting");
+      const approvalId = wf.steps.find(s => s.approvalId)!.approvalId!;
+      clock += delay;
+      await expireWorkflowApprovals(state,connections,"user",{});
+      const result = await decideWorkflowGate({...options,workflowRunId:wf.id,approvalId,approved:true});
+      if (delay === 61_000) expect(result?.workflowRun.status).toBe("completed");
+      else {
+        expect(result).toBeNull();
+        expect(state.runs.at(-1)?.status).toBe("failed");
+        expect(state.approvals.at(-1)?.status).toBe("stale");
+      }
+    }
+  } finally { Date.now = original; await rm(dir,{recursive:true,force:true}); }
 });
