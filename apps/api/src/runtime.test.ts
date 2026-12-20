@@ -830,3 +830,55 @@ test("F01: chat edit invalidates pending approval across both chat and workflow 
   expect(destination.notionBlocks).toEqual([gate.input]);
   await expect(reader.requireAccount("fixture-bob", gate.connectionId)).rejects.toMatchObject({ status: 404 });
 });
+
+test("pending approval expires, fails host, completes queued chat, and rejects late POST", async () => {
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "Approval Timeout", instructions: "" }, "fixture-bob"));
+  const path = `bots/${bot.id}`;
+  for (const app of ["google-calendar", "google-drive", "notion"]) {
+    await parsed(await request("connections/connect", "POST", { app }, "fixture-bob"));
+  }
+  const createRun = await parsed<Run>(await request(`${path}/runs`, "POST", {
+    prompt: 'Every weekday at 9 AM Asia/Kolkata, get today\'s Calendar meetings, find "meeting notes" files in Drive, summarize them, and ask me before writing to Notion page demo-page-9.',
+  }, "fixture-bob"));
+  const createEv = await events(await request(`${path}/runs/${createRun.id}/events`, "GET", undefined, "fixture-bob"));
+  const wfEv = createEv.find((e) => e.type === "workflow");
+  if (wfEv?.type !== "workflow") throw new Error("Missing workflow event");
+  const wfId = wfEv.workflow.workflow.id;
+
+  const wfRunHost = await parsed<Run>(await request(`${path}/workflows/${wfId}/run`, "POST", { version: 1 }, "fixture-bob"));
+  const bob = client.owner.getOrCreate(["fixture-bob"]);
+  await expect.poll(async () => (await bob.events(bot.id, wfRunHost.id, 0))?.run.status, { timeout: 5000 }).toBe("waiting");
+  const snap = await bob.getWorkflow(bot.id, wfId, 1);
+  const approvalEv = (await bob.events(bot.id, wfRunHost.id, 0))?.events.find((e) => e.type === "approval");
+  if (approvalEv?.type !== "approval" || !snap?.latestRun) throw new Error("Missing approval or workflow run");
+
+  const queuedFollowUp = await parsed<Run>(await request(`${path}/runs`, "POST", { prompt: "Queued follow-up" }, "fixture-bob"));
+
+  expect((await bob.events(bot.id, queuedFollowUp.id, 0))?.run.status).toBe("queued");
+
+  // Simulate the scheduled wake after the 15-minute approval window.
+  const realNow = Date.now.bind(Date);
+  const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 16 * 60 * 1000);
+  try {
+    await bob.pump();
+  } finally {
+    nowSpy.mockRestore();
+  }
+
+  await expect.poll(async () => (await bob.events(bot.id, wfRunHost.id, 0))?.run.status, { timeout: 5000 }).toBe("failed");
+  const hostJournal = await bob.events(bot.id, wfRunHost.id, 0);
+  expect(hostJournal?.events).toContainEqual(expect.objectContaining({ type: "error", message: expect.stringMatching(/approval expired/i) }));
+  const lastApproval = [...(hostJournal?.events ?? [])].reverse().find((e) => e.type === "approval");
+  expect(lastApproval?.type === "approval" ? lastApproval.approval.status : "").toBe("stale");
+
+  await expect.poll(async () => (await bob.events(bot.id, queuedFollowUp.id, 0))?.run.status, { timeout: 5000 }).toBe("completed");
+
+  const lateRes = await request(`${path}/runs/${wfRunHost.id}/approvals/${approvalEv.approval.id}`, "POST", { approved: true }, "fixture-bob");
+  expect(lateRes.status).toBe(404);
+
+  const approvalGate = (await bob.getWorkflow(bot.id, wfId, 1))?.latestRun?.steps.find((step) => step.nodeId === "approval");
+  if (!approvalGate?.connectionId) throw new Error("Missing approval connection");
+  const reader = new ConnectionService(new FixtureStore(storage));
+  const untouched = await reader.requireAccount("fixture-bob", approvalGate.connectionId);
+  expect(untouched.notionBlocks ?? []).toEqual([]);
+}, 15_000);
