@@ -184,10 +184,26 @@ export function classifyTurnError(error: unknown, meter?: { blocked?: boolean; l
   if (/sqlite|storage|database|enospc|ebusy|locked/i.test(text)) {
     return { code: "storage_failure", message: "Conversation storage failed while saving this turn. Please try again." };
   }
-  if (/quota|weekly allowance|active plan/i.test(text)) {
+  if (/quota/i.test(text)) {
+    return { code: "provider_rate_limit", message: "The model provider reached its service quota. Please try again later." };
+  }
+  if (/weekly allowance|active plan/i.test(text)) {
     return { code: "quota", message: meter?.limit === 0 ? noPlanMessage : limitMessage };
   }
   return { code: "provider_error", message: "The model turn could not complete. Please try again." };
+}
+
+/** Pi can resolve a failed submission instead of throwing. Only expose allowlisted diagnostics. */
+export function unansweredTurn(reason: string, detail: unknown, meter: Pick<Meter, "blocked" | "limit">): PiFailure {
+  const failed = { kind: "failure", outcome: "failed" } as const;
+  if (meter.blocked) return { ...failed, ...classifyTurnError("", meter) };
+  if (["interrupted", "restart_limit", "aborted"].includes(reason)) {
+    return { kind: "failure", outcome: "interrupted", code: "interrupted", message: "Run interrupted during durable provider recovery." };
+  }
+  if (reason === "turn_limit") {
+    return { ...failed, code: "provider_error", message: "The assistant reached its tool limit. Try a smaller task and check completed actions before retrying." };
+  }
+  return { ...failed, ...classifyTurnError(reason === "model_error" && typeof detail === "string" ? detail : "", meter) };
 }
 
 /** Reject silent empty completed turns unless a question or approval is parked for the user. */
@@ -307,8 +323,11 @@ export async function runPiTurn(hooks:PiHooks):Promise<PiOutcome | UserQuestion 
       await watch.stop();
       if(hooks.cancelled())return "cancelled";
       if(settled.status!=="done"||settled.type!=="input"){
-        if (settled.status==="unanswered"&&["interrupted","restart_limit","aborted"].includes(settled.reason)) {
-          return { kind: "failure", outcome: "interrupted", code: "interrupted", message: "Run interrupted during durable provider recovery." };
+        if (settled.status === "unanswered") {
+          const failure = unansweredTurn(settled.reason, settled.detail, hooks.meter);
+          const reason = ["model_error", "turn_limit", "interrupted", "restart_limit", "aborted"].includes(settled.reason) ? settled.reason : "other";
+          console.warn("Pi turn ended without an answer", { reason, code: failure.code });
+          return failure;
         }
         return { kind: "failure", outcome: "failed", code: "provider_error", message: "The model turn did not complete. Please try again." };
       }

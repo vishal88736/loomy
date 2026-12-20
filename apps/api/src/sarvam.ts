@@ -5,6 +5,8 @@ import { createModels, createProvider, type Model } from "@earendil-works/pi-ai"
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 
 export type Meter = {
+  blocked?: boolean;
+  limit?: number | null;
   check(): void;
   reconcile: boolean;
   record(receipt: Omit<UsageReceipt, "botId">): void;

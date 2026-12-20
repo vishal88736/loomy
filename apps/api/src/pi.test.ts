@@ -6,7 +6,7 @@ import { Harness, createRegistry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { flash, sarvamModels } from "./sarvam.js";
 import { test, expect } from "vitest";
-import { classifyTurnError, ensureVisibleOutput, projectText, turnTimeoutMs } from "./pi.js";
+import { unansweredTurn, classifyTurnError, ensureVisibleOutput, projectText, turnTimeoutMs } from "./pi.js";
 
 test("stream projection omits prior turns, reasoning, tool content and failed attempts",()=>{
   const assistant=(text:string,stopReason="stop")=>({role:"assistant",stopReason,content:[{type:"text",text},{type:"thinking",thinking:"private"}]});
@@ -77,4 +77,13 @@ test("turn error classification strips secrets and bounds timeout and empty outp
   expect(turnTimeoutMs("5")).toBe(120_000);
   expect(turnTimeoutMs("999999")).toBe(170_000);
   expect(turnTimeoutMs("1500")).toBe(1500);
+});
+
+test("resolved Pi failures distinguish provider limits from local allowance and redact details", () => {
+  const meter = { blocked: false, limit: 250000 };
+  expect(unansweredTurn("model_error", "ServiceQuotaExceeded", meter).code).toBe("provider_rate_limit");
+  expect(unansweredTurn("model_error", "AccessDeniedException", meter).code).toBe("provider_auth");
+  expect(unansweredTurn("turn_limit", "private", meter).message).toContain("tool limit");
+  expect(unansweredTurn("model_error", "private", meter).message).not.toContain("private");
+  expect(unansweredTurn("model_error", "provider timeout", {...meter, blocked: true}).code).toBe("quota");
 });
