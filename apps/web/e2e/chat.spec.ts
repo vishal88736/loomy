@@ -1589,3 +1589,32 @@ test("F09: Google Photos Picker automatically completes after transient failure 
   await page.waitForTimeout(500);
   expect(pollHits.filter((id) => id === "sess-unmount-1").length).toBe(pollsAtUnmount);
 });
+
+test("app actions expose read, create and edit with a dedicated approval for each mutation", async ({ page }) => {
+  await signIn(page);
+  await createBot(page, "App operations");
+  await connectMeetingApps(page);
+  await send(page, 'Every Friday at 9 AM UTC, summarize Calendar meetings and "notes" files in Drive for Notion page first-page-1.');
+  const card = page.getByTestId("workflow-card").first();
+  const add = card.getByLabel("Add app action");
+  await expect(add.locator("optgroup")).toHaveCount(15);
+  await add.selectOption("drive.create");
+  await card.getByLabel("Name", { exact: true }).fill("Plan");
+  await add.selectOption("drive.update");
+  await card.getByLabel("File Id", { exact: true }).fill("file_123");
+  await card.getByLabel("Name", { exact: true }).fill("Revised plan");
+  await add.selectOption("drive.search");
+  await card.getByLabel("Drive query").fill("Plan");
+  const request = page.waitForRequest(req => req.method() === "PATCH" && req.url().includes("/workflows/"));
+  await card.getByRole("button", { name: "Save", exact: true }).click();
+  const { nodes, edges } = (await request).postDataJSON();
+  const gates = new Set<string>();
+  for (const capability of ["drive.create", "drive.update"]) {
+    const target = nodes.find((n: { capability?: string }) => n.capability === capability);
+    const link = edges.find((e: { to: string }) => e.to === target.id);
+    expect(nodes).toContainEqual(expect.objectContaining({ id: link.from, kind: "approval" }));
+    gates.add(link.from);
+  }
+  expect(gates.size).toBe(2);
+  await expect(card).toHaveAttribute("data-workflow-version", "2");
+});

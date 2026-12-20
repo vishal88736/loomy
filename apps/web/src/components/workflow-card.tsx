@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import Image from "next/image";
 import { AlertTriangle, CheckCircle2, Clock, Link2, List, Network, Pause, Play, Plus, Save, Trash2, ZoomIn, ZoomOut } from "lucide-react";
 import type { AppId, Run, StepStatus, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
+import { CAPABILITY_BY_ID, REAL_APPS, isCapabilityId, type CapabilityId } from "@loomy/contracts/apps";
 import { validateWorkflowGraph, portsForNode } from "@loomy/contracts/workflow";
 import { type ApiClient, botPath, message, patch, post } from "@/lib/api";
 import { Button } from "./ui/button";
@@ -17,6 +18,20 @@ const svgName: Partial<Record<AppId, string>> = {
   "google-calendar": "googlecalendar",
   slack: "slack",
   notion: "notion",
+};
+
+/** Configuration for the original tools. Newer operations declare inputs in the catalog. */
+const nodeFields: Partial<Record<CapabilityId, readonly string[]>> = {
+  "gmail.draft.create": ["subject", "body"], "drive.search": ["query"],
+  "docs.read": ["documentId"], "docs.create": ["title"],
+  "sheets.read": ["spreadsheetId", "range"], "sheets.append": ["spreadsheetId", "range", "values"],
+  "slides.read": ["presentationId"], "slides.create": ["title"],
+  "calendar.list": ["timeMin", "timeMax"], "calendar.create": ["calendarId", "summary", "start", "end"],
+  "photos.get_selection": ["sessionId"], "tasks.list": ["taskListId"], "tasks.create": ["taskListId", "title", "notes"],
+  "contacts.search": ["query"], "forms.read": ["formId"], "forms.summarize": ["formId"],
+  "chat.message.create": ["spaceName", "text"], "slack.thread.read": ["channel", "threadTs"],
+  "slack.message.post": ["channel", "text"], "github.issues.list": ["repo"],
+  "github.issue.create": ["repo", "title", "body"], "notion.pages.search": ["query"], "notion.blocks.append": ["pageId", "text"],
 };
 
 const NODE_W = 126;
@@ -83,6 +98,30 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     setError(undefined);
   }
 
+  /** Start an independent branch from the trigger, with a private gate for each mutation. */
+  function addOperation(value: string) {
+    const trigger = nodes.find(n => n.kind === "trigger");
+    const cap = isCapabilityId(value) && CAPABILITY_BY_ID.get(value);
+    if (!trigger || !cap) return;
+    const id = crypto.randomUUID();
+    const gate = "approve-" + id;
+    const additions: WorkflowNode[] = [];
+    const links: WorkflowEdge[] = [{ id: "start-" + id, from: trigger.id, fromOutput: "tick", to: cap.requiresApproval ? gate : id, toInput: "trigger" }];
+    if (cap.requiresApproval) {
+      additions.push({ id: gate, kind: "approval", label: "Approve " + cap.label, config: {} });
+      links.push({ id: "gate-" + id, from: gate, fromOutput: "approved", to: id, toInput: "approved" });
+    }
+    additions.push({ id, kind: "action", app: cap.app, capability: cap.id, label: cap.label, config: {} });
+    setNodes([...nodes, ...additions]);
+    setEdges([...edges, ...links]);
+    setSelectedId(id);
+    setNotice(undefined);
+    setError(undefined);
+  }
+
+  const operation = selected?.capability && CAPABILITY_BY_ID.get(selected.capability);
+  const fields = operation?.fields ?? (selected?.capability && nodeFields[selected.capability]) ?? [];
+
   function addEdge() {
     if (!selected || !connectTo || connectTo === selected.id) return;
     if (edges.some((e) => e.from === selected.id && e.to === connectTo)) return;
@@ -102,7 +141,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     }
     const candidate: WorkflowEdge[] = [
       ...edges,
-      { id: `e-${Date.now()}`, from: selected.id, fromOutput: match.fromOutput, to: connectTo, toInput: match.toInput, dataType: match.dataType },
+      { id: `e-${crypto.randomUUID()}`, from: selected.id, fromOutput: match.fromOutput, to: connectTo, toInput: match.toInput, dataType: match.dataType },
     ];
     const check = validateWorkflowGraph({ nodes, edges: candidate, cron: snap.version.cron, timezone: snap.version.timezone });
     if (!check.ok) {
@@ -206,6 +245,13 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
       </div>
     </header>
 
+    <select className="mt-2 h-8 max-w-full rounded-md border bg-background px-2 text-xs" aria-label="Add app action" value="" disabled={busy} onChange={event => addOperation(event.target.value)}>
+      <option value="">+ Add app action</option>
+      {REAL_APPS.map(app => <optgroup key={app.id} label={app.displayName}>
+        {app.capabilities.map(cap => <option key={cap.id} value={cap.id}>{cap.label}{cap.requiresApproval ? " · approval" : ""}</option>)}
+      </optgroup>)}
+    </select>
+
     {(missingConns.length > 0 || missingInputs.length > 0) && (
       <div className="mt-2 space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/10 p-2 text-xs text-amber-800 dark:text-amber-200">
         {missingConns.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Missing app connection(s): {missingConns.join(", ")}. Connect them in Apps before running.</p>}
@@ -289,24 +335,43 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
             <span className="text-muted-foreground">Label</span>
             <Input aria-label="Node label" className="h-8 text-xs" value={selected.label} onChange={(e) => updateNode(selected.id, { label: e.target.value })} />
           </label>
-          {selected.capability === "drive.search" && (
-            <label className="flex flex-1 items-center gap-1.5 min-w-44">
-              <span className="text-muted-foreground">Query</span>
-              <Input aria-label="Drive query" className="h-8 text-xs" value={String(selected.config.query ?? "")} onChange={(e) => updateNode(selected.id, { config: { ...selected.config, query: e.target.value } })} />
-            </label>
-          )}
-          {selected.capability === "slack.message.post" && (
-            <label className="flex flex-1 items-center gap-1.5 min-w-44">
-              <span className="text-muted-foreground">Channel</span>
-              <Input aria-label="Slack channel" placeholder="C01234ABC" className="h-8 text-xs" value={String(selected.config.channel ?? "")} onChange={(e) => updateNode(selected.id, { config: { ...selected.config, channel: e.target.value } })} />
-            </label>
-          )}
-          {selected.capability === "notion.blocks.append" && (
-            <label className="flex flex-1 items-center gap-1.5 min-w-44">
-              <span className="text-muted-foreground">Page ID</span>
-              <Input aria-label="Notion page ID" className="h-8 text-xs" value={String(selected.config.pageId ?? "")} onChange={(e) => updateNode(selected.id, { config: { ...selected.config, pageId: e.target.value } })} />
-            </label>
-          )}
+          {operation && <select aria-label="App operation" className="h-8 max-w-full rounded-md border bg-background px-2" value={operation.id} onChange={event => {
+            const value = event.target.value;
+            const cap = isCapabilityId(value) && CAPABILITY_BY_ID.get(value);
+            if (!cap || cap.kind !== operation.kind) return;
+            updateNode(selected.id, { app: cap.app, capability: cap.id, label: cap.label, config: {} });
+          }}>
+            {REAL_APPS.map(app => <optgroup key={app.id} label={app.displayName}>
+              {app.capabilities.filter(cap => cap.kind === operation.kind).map(cap => <option key={cap.id} value={cap.id}>{cap.label}</option>)}
+            </optgroup>)}
+          </select>}
+          {fields.map(field => {
+            const title = field.replace(/([A-Z])/g, " $1").replace(/^./, ch => ch.toUpperCase());
+            const label = field === "pageId" ? "Notion page ID" : field === "channel" ? "Slack channel" :
+              field === "query" && selected.app === "google-drive" ? "Drive query" : title;
+            const value = selected.config[field];
+            return <label key={field} className="flex min-w-44 flex-1 items-center gap-1.5">
+              <span className="text-muted-foreground">{label}</span>
+              <Input aria-label={label} className="h-8 min-w-0 text-xs" placeholder={field === "values" ? "Comma-separated values" : field === "accessType" ? "TRUSTED or RESTRICTED" : undefined}
+                value={Array.isArray(value) ? value.join(",") : String(value ?? "")}
+                onChange={event => {
+                  const config = { ...selected.config };
+                  const raw = event.target.value;
+                  if (!raw) delete config[field];
+                  else config[field] = field === "values" ? raw.split(",") : raw;
+                  updateNode(selected.id, { config });
+                }} />
+            </label>;
+          })}
+          {operation && <Button type="button" variant="outline" size="xs" onClick={() => {
+            const removed = new Set([selected.id]);
+            for (const edge of edges) {
+              if (edge.to === selected.id && nodeMap.get(edge.from)?.node.kind === "approval" && edges.filter(e => e.from === edge.from).length === 1) removed.add(edge.from);
+            }
+            setEdges(edges.filter(edge => !removed.has(edge.from) && !removed.has(edge.to)));
+            setNodes(nodes.filter(node => !removed.has(node.id)));
+            setSelectedId(nodes.find(n => n.kind === "trigger")?.id ?? "");
+          }}>Remove action</Button>}
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Link2 className="size-3.5 text-muted-foreground" />
