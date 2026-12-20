@@ -3,7 +3,7 @@
 Last updated: `2026-12-20`
 Production origin: `https://d20wvis3736tfa.cloudfront.net`
 Baseline deployed SHA at start of audit: `85e5f07fc85a4def25a7a0e21dd26c67f6b53894`
-Current deployed SHA: pending push/deploy monitoring (update after rollout)
+Verified production code SHA: `7c2a4b8fc420aff8c36fe4327ed38d0079fdc78a` (GitHub Actions run `50608908961` passed, S3 status `50608908961-1 7c2a4b8fc420aff8c36fe4327ed38d0079fdc78a passed`, smoke checks passed)
 
 > Mocked and fixture tests are **never** counted as live verification. Unchecked rows remain pending or blocked until exercised against live providers with explicit approval gates and provider-side read-back.
 
@@ -64,7 +64,7 @@ Current deployed SHA: pending push/deploy monitoring (update after rollout)
 Status key: `LIVE PASS` = verified directly against the real provider; `BLOCKED` = waiting for manual Google OAuth setup/consent, Composio auth config/connection, Workspace account, or approved dedicated test resource.
 
 Current Composio v3.1 inventory (`2026-12-20`):
-- Enabled auth configs: `gmail`, `googledrive`, `notion` (`slack` and `github` have no auth configs or connected accounts yet; both support Composio-managed `OAUTH2`).
+- Enabled managed OAuth2 auth configs (5): `gmail` (`ac_GGQ9V1lPqS9R`), `googledrive` (`ac_S8osoFwQ5Lt_`), `notion` (`ac_DeHucrJd3lFl`), `slack` (`ac_H-danZR1wFqJ`, created `2026-12-20`), `github` (`ac_j5UmQaKxV-qY`, created `2026-12-20`).
 - Connected accounts (5):
   - `15751b4c` (`rajutatuskar2006@gmail.com`): `gmail` `ACTIVE`, `notion` `ACTIVE`, `notion` `REVOKED`, `googledrive` `EXPIRED`.
   - `60c622ae` (`agrawalvishal804@gmail.com`): `gmail` `EXPIRED`.
@@ -72,10 +72,10 @@ Current Composio v3.1 inventory (`2026-12-20`):
 
 | App | Operation | Live status | Evidence / Blocker |
 | --- | --- | --- | --- |
-| Gmail | `gmail.read` | PARTIAL (`LIVE PASS` read-only proxy; UI/app E2E pending) | Composio v3.1 proxy `messages?labelIds=INBOX&maxResults=5` -> `200` (5 msgs) + message metadata -> `200` (`has_subject_hdr=True`, `has_snippet=True`) on `15751b4c` ACTIVE account. Cross-owner proxy -> `400 ExternalProxy_UserIdMismatch`; cross-owner status list -> `0` items; expired `60c622ae` -> `422 TOOL_AUTH_BadConnectedAccountState`. |
+| Gmail | `gmail.read` | PARTIAL (`LIVE PASS` in `loomy-api-1`; UI E2E pending) | Production `ComposioClient.read` inside `loomy-api-1` (`7c2a4b8`) returned `5` inbox messages with subjects (`PROD_GMAIL_READ_OK: 5 true`). Cross-owner proxy -> `400 ExternalProxy_UserIdMismatch`; cross-owner status list -> `0` items; expired `60c622ae` -> mapped live to `409 Gmail access is unavailable. Reconnect Gmail...`. |
 | Gmail | `gmail.draft.create` | BLOCKED | Needs dedicated test account authorization & approved write in Loomy UI + read-back. |
 | Gmail | `gmail.draft.update` | BLOCKED | Needs approved unsent draft ID + read-back. |
-| Google Drive | `drive.search` | BLOCKED | Legacy Composio account is `EXPIRED` (`422 TOOL_AUTH_BadConnectedAccountState`). Direct Google OAuth pending Console redirect URI + consent. |
+| Google Drive | `drive.search` | BLOCKED | Legacy Composio account is `EXPIRED` — verified live inside `loomy-api-1` (`7c2a4b8`) that `ComposioClient.proxy` maps it to `409 Google Drive access is unavailable. Reconnect Google Drive...`. Direct Google OAuth pending Console redirect URI + consent. |
 | Google Drive | `drive.create` | BLOCKED | Pending direct Google OAuth + approved write + read-back. |
 | Google Drive | `drive.update` | BLOCKED | Pending direct Google OAuth + approved write + read-back. |
 | Google Docs | `docs.read` | BLOCKED | Pending direct Google OAuth + consent. |
@@ -110,13 +110,13 @@ Current Composio v3.1 inventory (`2026-12-20`):
 | Google Chat | `chat.spaces.list` | BLOCKED | Pending direct Google OAuth + Workspace Chat API membership + consent. |
 | Google Chat | `chat.message.create` | BLOCKED | Pending direct Google OAuth + Workspace Chat API membership + approved write + read-back. |
 | Google Chat | `chat.message.update` | BLOCKED | Pending direct Google OAuth + Workspace Chat API membership + approved write + read-back. |
-| Slack | `slack.thread.read` | BLOCKED | No Slack auth config or connected account in Composio yet (`composio_managed: ["OAUTH2"]` supported). |
-| Slack | `slack.message.post` | BLOCKED | Needs Slack auth config/connection + dedicated channel + approved write + read-back. |
-| Slack | `slack.message.update` | BLOCKED | Needs Slack auth config/connection + app message `ts` + approved write + read-back. |
-| GitHub | `github.issues.list` | BLOCKED | No GitHub auth config or connected account in Composio yet (`composio_managed: ["OAUTH2"]` supported). |
-| GitHub | `github.issue.create` | BLOCKED | Needs GitHub auth config/connection + dedicated test repo + approved write + read-back. |
-| GitHub | `github.issue.update` | BLOCKED | Needs GitHub auth config/connection + test issue + approved write + read-back. (Header format fix `9bb2bf8` resolves Composio v3.1 `400`.) |
-| Notion | `notion.pages.search` | PARTIAL (`LIVE PASS` read-only proxy; UI/app E2E pending) | Composio v3.1 proxy `POST /v1/search` with `type: "header"` (`9bb2bf8`) -> `200`, proxy `200`, 5 pages on `15751b4c` ACTIVE account. Cross-owner proxy -> `400 ExternalProxy_UserIdMismatch`; revoked account -> `422 TOOL_AUTH_BadConnectedAccountState`. |
+| Slack | `slack.thread.read` | BLOCKED | Managed OAuth2 auth config enabled (`ac_H-danZR1wFqJ`); needs interactive Slack user connection. |
+| Slack | `slack.message.post` | BLOCKED | Needs interactive Slack connection + dedicated channel + approved write + read-back. |
+| Slack | `slack.message.update` | BLOCKED | Needs interactive Slack connection + app message `ts` + approved write + read-back. |
+| GitHub | `github.issues.list` | BLOCKED | Managed OAuth2 auth config enabled (`ac_j5UmQaKxV-qY`); needs interactive GitHub user connection. |
+| GitHub | `github.issue.create` | BLOCKED | Needs interactive GitHub connection + dedicated test repo + approved write + read-back. |
+| GitHub | `github.issue.update` | BLOCKED | Needs interactive GitHub connection + test issue + approved write + read-back. (Header format fix `9bb2bf8` deployed.) |
+| Notion | `notion.pages.search` | PARTIAL (`LIVE PASS` in `loomy-api-1`; UI E2E pending) | Production `ComposioClient.proxy` inside `loomy-api-1` (`7c2a4b8`) returned `2` pages (`PROD_NOTION_SEARCH_OK: true 2`). Cross-owner proxy -> `400 ExternalProxy_UserIdMismatch`; revoked account -> mapped live to `409 Notion access is unavailable. Reconnect Notion...`. |
 | Notion | `notion.blocks.append` | BLOCKED | Needs dedicated test page + approved write + read-back (after deploying `9bb2bf8`). |
 | Notion | `notion.block.update` | BLOCKED | Needs test paragraph block ID + approved write + read-back (after deploying `9bb2bf8`). |
 
@@ -124,18 +124,18 @@ Denial and revocation checks pending interactive UI sign-in for all 15 apps (Com
 
 ## 5. Final production verification
 
-- [x] **Sarvam voice-to-text API reachable**: Direct `POST https://api.sarvam.ai/v2/dictate` with `SARVAM_DICTATION_API_KEY` and 1s silent Ogg/Opus clip -> `HTTP 200`, `degraded: null`, `usage: { audio_duration_s: 1.0, words: 0 }`. (Interactive microphone test in browser UI still pending.)
-- [x] **Tavily web search API reachable**: Direct `POST https://api.tavily.com/search` with `TAVILY_API_KEY` -> `HTTP 200`, 2 results. (Signed-in chat tool call still pending.)
-- [x] **Bedrock chat model reachable**: `aws bedrock-runtime converse --model-id apac.amazon.nova-lite-v1:0` in `ap-south-1` -> OK (`inputTokens: 5, outputTokens: 2, totalTokens: 7`).
+- [x] **Sarvam voice-to-text module verified live in `loomy-api-1`**: Exact production `dictate()` (`apps/api/src/dictation.ts`) called with 1s silent Ogg/Opus clip -> `{"text":"","seconds":1}`. (Interactive spoken microphone test in browser UI still pending.)
+- [x] **Tavily web search module verified live in `loomy-api-1`**: Exact production `webSearchExtension` (`apps/api/src/web-search.ts`, Bearer header) returned 4,310 bytes with `https://` source URLs. (Signed-in chat `web_search` tool call still pending.)
+- [x] **Bedrock chat stream verified live in `loomy-api-1`**: Exact production `bedrockModels().streamSimple()` (`apac.amazon.nova-lite-v1:0` via EC2 `HostRole`) returned `stop OK` (`input: 5, output: 2, totalTokens: 7`).
   - [ ] Signed-in browser chat + SSE reconnect recovery test (needs interactive Google sign-in).
 - [x] **Both accounts have 250,000 weekly tokens**: DynamoDB `loomy-pilot-users` scan confirmed `agrawalvishal804@gmail.com` (`weeklyTokenLimit: 250000`, `status: active`) and `rajutatuskar2006@gmail.com` (`weeklyTokenLimit: 250000`, `status: active`). Note: `/run/loomy/deploy.env` sets `LOOMY_DEFAULT_FREE_TOKENS=25000` and `LOOMY_WEEKLY_TOKEN_LIMIT=25000` as the default for newly created users.
 - [x] **Production HTTP smoke check**: `SMOKE_AUTH_MODE=cognito-google bash deploy/smoke-production.sh https://d20wvis3736tfa.cloudfront.net` passed (HTTPS, redirect, `/api/health`, sign-in, unauthenticated 401 checks).
 - [x] **EC2 container health & logs**: `loomy-web-1`, `loomy-api-1`, `loomy-caddy-1`, `loomy-rivet-1` healthy; zero `error`/`fail`/`warn`/`usage`/`push`/`callback`/`google` lines in last 24h of `loomy-api-1` logs.
 - [ ] **Multi-node workflow execution with real data**: Blocked pending interactive sign-in and live connected app grants.
-- [ ] **Scheduled workflow execution (live production cron)**: Blocked pending interactive sign-in and live connected app grants.
+- [ ] **Scheduled workflow execution (live production cron)**: CI native cron test (`LOOMY_TEST_NATIVE_CRON=1`) passed in run `50608908961`; live production scheduled workflow with real app tokens blocked pending interactive sign-in and grants.
 - [ ] **Confirm actual destination changes after approval**: Blocked pending dedicated test resources and interactive approvals.
-- [ ] **End-to-end cross-account isolation in browser UI**: API-level Composio isolation passed (`400 ExternalProxy_UserIdMismatch`, `0` items on cross-owner list); signed-in two-account UI verification still pending.
-- [ ] **Browser automation & recording playback**: `loomy_pilot-lTDTt7dmFV` is `READY` with S3 recording enabled. Existing S3 batch `01MA98SMM9RV5Q2MRDRN0JXZ65/batch_1797755033868.ndjson.gz` (300 events, `2026-12-20T08:23:53Z`–`08:23:58Z`) contains only rrweb type `6` plugin events (no visual DOM types `0–4`, which `visualRecordingEvents` intentionally filters out). Needs a longer signed-in live browser session verifying DOM frames and UI replay playback.
+- [ ] **End-to-end cross-account isolation in browser UI**: API-level Composio isolation (`400 ExternalProxy_UserIdMismatch`, `0` items on cross-owner list) and AgentCore owner isolation (404 on session, Live View, screenshot, and recording replay) passed live; signed-in two-account UI verification still pending.
+- [x] **AgentCore Browser automation, profile persistence, Live View & S3 recording replay (`loomy-api-1`)**: Ran `LOOMY_AGENTCORE_SMOKE=1 tsx src/agentcore-live.smoke.ts` inside `loomy-api-1` using `loomy-pilot-HostRole` (`10.32s`, exit `0`). Passed: session start/lock, cross-owner `404`, Playwright CDP navigation, takeover, signed 60s Live View URL, pause check during takeover, hand-back, private S3 PNG screenshot, second session restoring synthetic cookie from saved profile, private S3 rrweb recording batch containing visual DOM snapshot (`type === 2`), and synthetic profile cleanup (only existing user profile `loomy_8f406251210e5c998c55aa5f5b7c8736-ISpOTWeZun` remains). Note: running from local `root` `aws login` credentials returned `404 Required resources not found for session` on `browser-streams/.../automation` in both `ap-south-1` and `us-east-1`; always run AgentCore live smoke via the scoped EC2 role. Interactive DCV takeover & UI replay playback still pending signed-in browser test.
 
 ## 6. Local verification suite (`2026-12-20`)
 
