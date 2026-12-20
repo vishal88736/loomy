@@ -133,12 +133,24 @@ export async function syncWorkflowSchedule(c: Scheduler, snapshot: import("@loom
 export async function updateSchedule(c: Scheduler, botId: string, id: string, input: Partial<ScheduleInput>) {
   const schedule = c.state.schedules.find((item) => item.botId === botId && item.id === id);
   if (!schedule) return null;
+  const previous = { ...schedule };
   const updated = { ...schedule, ...scheduleInput.partial().parse(input) };
   if (updated.enabled || input.workflowId !== undefined || input.workflowVersion !== undefined) checkLink(c, updated);
   if (updated.enabled) {
-    if (!schedule.enabled || updated.cron !== schedule.cron || updated.timezone !== schedule.timezone) await register(c, updated);
-  } else if (schedule.enabled) await c.cron.delete(schedule.id);
-  Object.assign(schedule, updated);
+    // Reserve the workflow link before yielding to the native scheduler.
+    Object.assign(schedule, updated);
+    try {
+      if (!previous.enabled || updated.cron !== previous.cron || updated.timezone !== previous.timezone) await register(c, updated);
+    } catch (error) {
+      Object.assign(schedule, previous);
+      if (!("workflowId" in previous)) delete schedule.workflowId;
+      if (!("workflowVersion" in previous)) delete schedule.workflowVersion;
+      throw error;
+    }
+  } else {
+    if (previous.enabled) await c.cron.delete(schedule.id);
+    Object.assign(schedule, updated);
+  }
   return withNextOccurrence(c, schedule);
 }
 

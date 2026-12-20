@@ -50,10 +50,16 @@ function extractNotionPage(text: string): string | undefined {
   return m?.[1];
 }
 
+// A single quote inside a word is an apostrophe, not a payload boundary.
+const quotedPayload = /"((?:\\.|[^"\\])*)"|(?:^|[\s(])'((?:\\.|[^'\\]|'(?=\w))*)'(?=\s|[.,;:!?)]|$)/g;
+
+/** Read the first bounded search term using the same quote boundaries as the scheduler. */
 function extractDriveQuery(text: string): string {
-  // Match paired double quotes or whitespace-delimited single quotes so apostrophes (e.g. "today's") are ignored.
-  const quoted = /"([^"]{2,100})"|(?:^|\s)'([^']{2,100})'(?=\s|[.,;!?]|$)/.exec(text);
-  return (quoted?.[1] ?? quoted?.[2] ?? "").trim();
+  for (const match of text.matchAll(quotedPayload)) {
+    const query = (match[1] ?? match[2]).replace(/\\(["'\\])/g, "$1").trim();
+    if (query.length >= 2 && query.length <= 100) return query;
+  }
+  return "";
 }
 
 function formatLocalParts(utcMs: number, timeZone: string) {
@@ -122,14 +128,15 @@ export function planWorkflowFromChat(
   | { kind: "update"; workflowId: string; expectedVersion: number; draft: WorkflowDraftBody; reply: string }
   | undefined {
   const text = prompt.trim();
+  const scheduleText = text.replace(quotedPayload, " ");
 
   // Follow-up edit 1: "move this to 10 AM" / "change time to 10:30 AM"
-  if (latest && /\b(?:move|change|reschedule)\b.*\bto\b/i.test(text) && timeRe.test(text)) {
-    const t = parseTime(text);
+  if (latest && /\b(?:move|change|reschedule)\b.*\bto\b/i.test(scheduleText) && timeRe.test(scheduleText)) {
+    const t = parseTime(scheduleText);
     if (!t) return undefined;
     const prevCron = (latest.version.cron ?? "0 9 * * 1-5").split(/\s+/);
-    const nextCron = `${t.minute} ${t.hour} ${prevCron[2] ?? "*"} ${prevCron[3] ?? "*"} ${recurrence(text, prevCron[4] ?? "1-5")}`;
-    const tz = parseZone(text, latest.version.timezone);
+    const nextCron = `${t.minute} ${t.hour} ${prevCron[2] ?? "*"} ${prevCron[3] ?? "*"} ${recurrence(scheduleText, prevCron[4] ?? "1-5")}`;
+    const tz = parseZone(scheduleText, latest.version.timezone);
     const friendly = `${describeSchedule(nextCron)} (${describeTimeZone(tz)})`;
     const nodes = latest.version.nodes.map((node) =>
       node.kind === "trigger"
@@ -207,12 +214,12 @@ export function planWorkflowFromChat(
   const hasDrive = /\bdrive\b|\bfiles?\b/i.test(text);
   const hasOutput = /\bslack\b|\bnotion\b/i.test(text);
   if (hasCalendar && hasDrive && hasOutput) {
-    const parsed = parseTime(text);
-    if (!parsed && timeRe.test(text)) return undefined;
+    const parsed = parseTime(scheduleText);
+    if (!parsed && timeRe.test(scheduleText)) return undefined;
     const t = parsed ?? { hour: 9, minute: 0 };
-    const weekdays = recurrence(text, "*");
+    const weekdays = recurrence(scheduleText, "*");
     const cron = `${t.minute} ${t.hour} * * ${weekdays}`;
-    const timezone = parseZone(text);
+    const timezone = parseZone(scheduleText);
     const friendly = `${describeSchedule(cron)} (${describeTimeZone(timezone)})`;
     const query = extractDriveQuery(text);
     const useNotion = /\bnotion\b/i.test(text) && !/\bslack\b/i.test(text);
