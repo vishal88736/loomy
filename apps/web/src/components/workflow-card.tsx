@@ -261,7 +261,6 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   const missingConns = snap.missingConnections ?? [];
   const statusByApp = snap.connectionStatuses ?? {};
   const revokedApps = [...new Set(nodes.map((n) => n.app).filter((a): a is AppId => Boolean(a && statusByApp[a] === "revoked")))];
-  const disconnectedApps = missingConns.filter((app) => !revokedApps.includes(app));
   const workspaceApps = [...new Set(nodes.map((n) => n.app).filter((a): a is AppId => Boolean(a && APP_BY_ID.get(a)?.workspaceOnly)))];
   const missingInputs = validation.ok ? validation.missingInputs : [];
   if (removal.deleted) return null;
@@ -311,23 +310,33 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     </select>
 
     {issueTrigger && <p className="mt-2 text-xs text-muted-foreground">Only issues opened after activation are included. Each write needs your approval.</p>}
-    {(revokedApps.length > 0 || disconnectedApps.length > 0 || workspaceApps.length > 0 || missingInputs.length > 0) && (
+    {(missingConns.length > 0 || revokedApps.length > 0 || workspaceApps.length > 0 || missingInputs.length > 0) && (
       <div className="mt-2 space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/10 p-2 text-xs text-amber-800 dark:text-amber-200">
-        {revokedApps.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Reconnect revoked app(s): {revokedApps.map((app) => APP_BY_ID.get(app)?.displayName ?? app).join(", ")}.</p>}
-        {disconnectedApps.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Missing app connection(s): {disconnectedApps.join(", ")}. Connect them in Apps before running.</p>}
-        {workspaceApps.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Workspace-only app(s): {workspaceApps.map((app) => APP_BY_ID.get(app)?.displayName ?? app).join(", ")} (requires Google Workspace).</p>}
-        {missingInputs.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
+        {(missingConns.length > 0 || revokedApps.length > 0) && (
+          <p className="flex items-center gap-1.5">
             <AlertTriangle className="size-3.5 shrink-0" />
-            <span>Needed before activation: {missingInputs.join("; ")}</span>
-            {nodes.filter((n) => missingInputs.some((msg) => msg.includes(`"${n.label}"`) || (isIssueTrigger(n) && /repository/i.test(msg)))).map((n) => (
-              <button key={n.id} type="button" onClick={() => setSelectedId(n.id)}
-                className="rounded-full border border-amber-500/40 bg-background/80 px-2 py-0.5 text-[11px] font-medium hover:bg-background">
-                Edit {n.label}
-              </button>
-            ))}
-          </div>
+            <span>
+              Missing app connection(s): {(missingConns.length > 0 ? missingConns : revokedApps).join(", ")}. Connect them in Apps before running.
+              {revokedApps.length > 0 ? ` Reconnect revoked: ${revokedApps.map((app) => APP_BY_ID.get(app)?.displayName ?? app).join(", ")}.` : ""}
+            </span>
+          </p>
         )}
+        {workspaceApps.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Workspace-only app(s): {workspaceApps.map((app) => APP_BY_ID.get(app)?.displayName ?? app).join(", ")} (requires Google Workspace).</p>}
+        {missingInputs.map((msg, idx) => {
+          const target = nodes.find((n) => msg.includes(`"${n.label}"`) || (isIssueTrigger(n) && /repository/i.test(msg)));
+          return (
+            <div key={`${idx}-${msg}`} className="flex flex-wrap items-center gap-1.5">
+              <AlertTriangle className="size-3.5 shrink-0" />
+              <span>Needed before activation: {msg}</span>
+              {target && (
+                <button type="button" onClick={() => setSelectedId(target.id)} title={`Select ${target.label}`}
+                  className="rounded-full border border-amber-500/40 bg-background/80 px-2 py-0.5 text-[11px] font-medium hover:bg-background">
+                  Edit
+                </button>
+              )}
+            </div>
+          );
+        })}
       </div>
     )}
 
