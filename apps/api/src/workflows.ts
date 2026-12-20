@@ -2,13 +2,14 @@
 import { randomUUID } from "node:crypto";
 import { CronExpressionParser } from "cron-parser";
 import type { AppId, Workflow, WorkflowDraftBody, WorkflowDraftInput, WorkflowEdge, WorkflowNode, WorkflowRun, WorkflowSnapshot, WorkflowStatus, WorkflowVersion, StepRun } from "@loomy/contracts";
-import { validateWorkflowGraph, WORKFLOW_INPUT_LIMITS } from "@loomy/contracts/workflow";
+import { syncIssueWatch } from "./workflow-issues.js";
+import { isIssueTrigger, validateWorkflowGraph, WORKFLOW_INPUT_LIMITS } from "@loomy/contracts/workflow";
 import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import { executeCapability, invokeAdapter, ProviderError, type ConnectionService } from "@loomy/providers";
-import { resolveOwnerConnection, stageBoundWrite } from "./tools.js";
+import { documentReceipt, resolveOwnerConnection, stageBoundWrite } from "./tools.js";
 import { emit, type OwnerState, setStatus, validateTimezone } from "./state.js";
 import { dayWindowInTimezone, planWorkflowFromChat } from "./workflow-planner.js";
-import { extractPortValue, formatApprovalPreview, resolveWriteRequest, summarizeUpstream } from "./workflow-ports.js";
+import { resolveWorkflowConfig, extractPortValue, formatApprovalPreview, resolveWriteRequest, summarizeUpstream } from "./workflow-ports.js";
 
 export { dayWindowInTimezone, planWorkflowFromChat };
 
@@ -125,6 +126,7 @@ export function createWorkflow(
   };
   state.workflows!.push(workflow);
   state.workflowVersions![id] = [version];
+  syncIssueWatch(state, workflow, version);
   return snapshotFor(state, workflow);
 }
 
@@ -208,6 +210,7 @@ export function updateWorkflow(
   };
   (state.workflowVersions![workflowId] ??= []).push(version);
   workflow.currentVersion = nextVersion;
+  syncIssueWatch(state, workflow, version);
   workflow.updatedAt = version.createdAt;
   invalidateSupersededApprovals(state, workflow, nextVersion);
   return snapshotFor(state, workflow);
@@ -228,6 +231,7 @@ export function setWorkflowStatus(
     if (!check.ok) throw new WorkflowConflictError(400, check.errors.join(" "));
   }
   workflow.status = status;
+  syncIssueWatch(state, workflow, snapshotFor(state, workflow).version);
   workflow.updatedAt = new Date().toISOString();
   return snapshotFor(state, workflow);
 }
@@ -351,7 +355,17 @@ async function advanceWorkflowSteps(params: {
     await save();
 
     if (node.kind === "trigger") {
-      step.output = { occurrenceId: wfRun.occurrenceId, cron: version.cron, timezone: version.timezone };
+      const issue = state.workflowTriggers?.[runId]?.issue;
+      if (isIssueTrigger(node) && (!issue || issue.repo !== node.config.repo ||
+          state.issueWatches?.[workflow.id]?.version !== version.version || workflow.status !== "active")) {
+        step.status = "failed";
+        step.error = "A new issue from the active repository is required. No action was taken.";
+        wfRun.status = "failed";
+        markDependentsSkipped(wfRun.steps, version.edges, nodeId);
+        await save();
+        break;
+      }
+      step.output = issue ?? { occurrenceId: wfRun.occurrenceId, cron: version.cron, timezone: version.timezone };
       step.status = "completed";
       step.finishedAt = new Date().toISOString();
       await save();
@@ -388,8 +402,9 @@ async function advanceWorkflowSteps(params: {
           break;
         }
         try {
+          const config = resolveWorkflowConfig(targetNode, stepMap);
+          const resolved = resolveWriteRequest({ ...targetNode, config }, summaryText);
           const active = await resolveOwnerConnection(connections, ownerId, targetNode.app);
-          const resolved = resolveWriteRequest(targetNode, summaryText);
           const operationId = `${wfRun.occurrenceId}:${wfRun.workflowId}:v${wfRun.version}:${targetNode.id}`;
           const preview = formatApprovalPreview(targetNode.app, resolved.destination, active.id, resolved.payload);
           const summary = `Approve ${CAPABILITY_BY_ID.get(targetNode.capability)?.label ?? targetNode.label} (${resolved.destination})`;
@@ -442,7 +457,7 @@ async function advanceWorkflowSteps(params: {
           break;
         } catch (error) {
           step.status = error instanceof ProviderError && error.status === 409 ? "stale" : "failed";
-          step.error = error instanceof ProviderError ? error.message : "Could not stage approval.";
+          step.error = targetNode.label + ": " + (error instanceof ProviderError ? error.message : "Could not stage approval.");
           wfRun.status = step.status === "stale" ? "interrupted" : "failed";
           markDependentsSkipped(wfRun.steps, version.edges, nodeId);
           await save();
@@ -482,7 +497,7 @@ async function advanceWorkflowSteps(params: {
       }
       try {
         // Resolve dynamic typed inputs (timezone day window for Calendar; upstream query/events for Drive).
-        const actionArgs: Record<string, unknown> = { ...node.config };
+        const actionArgs = resolveWorkflowConfig(node, stepMap);
         if (node.capability === "calendar.list" && (!actionArgs.timeMin || !actionArgs.timeMax)) {
           Object.assign(actionArgs, dayWindowInTimezone(version.timezone ?? "UTC"));
         }
@@ -530,7 +545,7 @@ async function advanceWorkflowSteps(params: {
         await save();
       } catch (error) {
         step.status = "failed";
-        step.error = error instanceof ProviderError ? error.message : "Step execution failed.";
+        step.error = node.label + ": " + (error instanceof ProviderError ? error.message : "Step execution failed.");
         step.finishedAt = new Date().toISOString();
         wfRun.status = "failed";
         markDependentsSkipped(wfRun.steps, version.edges, nodeId);
@@ -792,10 +807,19 @@ export async function decideWorkflowGate(params: {
     return { status, workflowRun: wfRun };
   };
 
-  // Enforce superseded-version check and the original run deadline before and after async validation.
-  if (wf.currentVersion !== wfRun.version) {
-    return failGate("stale", staleVersionMessage(wf.currentVersion), gate.nodeId);
-  }
+  // Pausing a watch ends its activation. A later resume must not authorize an older issue.
+  const staleReason = () => {
+    if (wf.currentVersion !== wfRun.version) return staleVersionMessage(wf.currentVersion);
+    if (!version.nodes.some(isIssueTrigger)) return;
+    const issue = state.workflowTriggers?.[wfRun.runId]?.issue;
+    const watch = state.issueWatches?.[wf.id];
+    if (wf.status !== "active" || !issue || !watch || watch.version !== wfRun.version ||
+        Date.parse(issue.createdAt) <= watch.startedAt) {
+      return "This issue belongs to a previous activation. No action was taken.";
+    }
+  };
+  const stale = staleReason();
+  if (stale) return failGate("stale", stale, gate.nodeId);
   const approvalDeadline = approvalDeadlineAt(wfRun);
   const now = Date.now();
   const runDeadline = resolveRunDeadline(wfRun, maxRuntimeMs) + Math.max(0, now - (wfRun.approvalStartedAt ?? now));
@@ -815,9 +839,8 @@ export async function decideWorkflowGate(params: {
 
     // Ensure the account still matches the exact connection identity approved by the user.
     const active = (await connections.list(ownerId, targetNode.app)).find((item) => item.id === gate.connectionId && item.status === "connected");
-    if (wf.currentVersion !== wfRun.version) {
-      return failGate("stale", staleVersionMessage(wf.currentVersion), gate.nodeId);
-    }
+    const changed = staleReason();
+    if (changed) return failGate("stale", changed, gate.nodeId);
     if (Date.now() > runDeadline) {
       return failGate("failed", "Workflow expired while validating account status.", gate.nodeId);
     }
@@ -862,7 +885,7 @@ export async function decideWorkflowGate(params: {
         },
       },
       () => {
-        if (wf.currentVersion !== wfRun.version) blockReason = "stale";
+        if (staleReason()) blockReason = "stale";
         else if (Date.now() > runDeadline) blockReason = "expired";
         return blockReason;
       },
@@ -872,7 +895,7 @@ export async function decideWorkflowGate(params: {
       return failGate("failed", "Workflow expired immediately before provider dispatch.", targetNode.id);
     }
     if (blockReason === "stale") {
-      return failGate("stale", staleVersionMessage(wf.currentVersion), targetNode.id);
+      return failGate("stale", staleReason() ?? "Workflow changed before dispatch.", targetNode.id);
     }
 
     approval.status = decision.status;
@@ -920,7 +943,8 @@ export async function decideWorkflowGate(params: {
 
   if (hostRun && updated.status !== "waiting") {
     if (updated.status === "completed") {
-      emit(state, wfRun.runId, { type: "text", text: "Workflow completed." });
+      const receipts = updated.steps.map(step => documentReceipt(nodeMap.get(step.nodeId)?.capability, step.output)).join("");
+      emit(state, wfRun.runId, { type: "text", text: "Workflow completed." + receipts });
       setStatus(state, hostRun, "completed");
     } else if (updated.status === "cancelled") {
       setStatus(state, hostRun, "cancelled");

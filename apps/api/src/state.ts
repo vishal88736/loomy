@@ -38,7 +38,8 @@ export type OwnerState = {
   workflowVersions?: Record<string, import("@loomy/contracts").WorkflowVersion[]>;
   workflowRuns?: import("@loomy/contracts").WorkflowRun[];
   /** Links admitted bot runs triggered manually or by cron to a pinned workflow version. */
-  workflowTriggers?: Record<string, { workflowId: string; version: number; occurrenceId: string }>;
+  workflowTriggers?: Record<string, { workflowId: string; version: number; occurrenceId: string; issue?: import("@loomy/contracts/workflow").IssueEvent }>;
+  issueWatches?: Record<string, { startedAt: number; checkedAt: number; version: number }>;
   nextEventId: number;
   /** Fixed harness per bot; bases make streamed replay relative to the admitted turn. */
   botEngines: Record<string,"fixture" | "sarvam" | "bedrock">;
@@ -169,12 +170,21 @@ export function readHistory(state: OwnerState, botId: string, cursor?: ChatCurso
   if (!forward) runs.reverse();
   const events = new Map<string, RunEvent[]>(runs.map(run => [run.id, []]));
   for (const event of state.events) events.get(event.runId)?.push(event);
-  return { runs: runs.map(run => ({ ...run, events: visibleRunEvents(events.get(run.id)!) })), before, previousCreatedAt };
+  return { runs: runs.map(run => ({ ...run, events: presentedEvents(state, events.get(run.id)!) })), before, previousCreatedAt };
+}
+
+/** Preserve the graph and run that were shown, but display the current activation status after reload. */
+function presentedEvents(state: OwnerState, events: RunEvent[]) {
+  return visibleRunEvents(events).map(event => {
+    if (event.type !== "workflow") return event;
+    const workflow = state.workflows?.find(item => item.id === event.workflow.workflow.id);
+    return workflow ? { ...event, workflow: { ...event.workflow, workflow: { ...workflow } } } : event;
+  });
 }
 
 export function readEvents(state: OwnerState, botId: string, runId: string, cursor: number) {
   const run = state.runs.find((item) => item.id === runId && item.botId === botId);
-  return run ? { run, events: visibleRunEvents(state.events.filter((event) => event.runId === runId)).filter(event => event.id > cursor) } : null;
+  return run ? { run, events: presentedEvents(state, state.events.filter((event) => event.runId === runId)).filter(event => event.id > cursor) } : null;
 }
 
 /** Pending approvals cannot be decided twice or after their turn ends. */

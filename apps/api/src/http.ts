@@ -282,14 +282,15 @@ export function createHandler(client: Client<typeof registry>, provider?: Provid
           }
           if (path.length === 5) {
             if (action === "pause" && method === "POST") return unwrap(await owner.setWorkflowStatus(botId, id, "paused"));
-            if (action === "resume" && method === "POST") return unwrap(await owner.setWorkflowStatus(botId, id, "active"));
             if (action === "archive" && method === "POST") return unwrap(await owner.setWorkflowStatus(botId, id, "archived"));
-            if (action === "run" && method === "POST") {
+            if ((action === "run" || action === "resume") && method === "POST") {
               const raw = await request.text();
               const input = raw.trim()
                 ? z.object({ version: z.number().int().min(1).optional() }).strict().parse(JSON.parse(raw))
                 : {};
-              return respond(await owner.runWorkflow(botId, id, input.version), 202);
+              if (action === "resume") return unwrap(await owner.setWorkflowStatus(botId, id, "active", input.version));
+              const run = await owner.runWorkflow(botId, id, input.version);
+              return run && "conflict" in run ? json({ error: run.conflict }, 409) : respond(run, 202);
             }
           }
           if (path.length === 7 && action === "runs" && path[6] && method === "POST") {

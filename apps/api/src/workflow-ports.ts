@@ -1,16 +1,46 @@
 /** Port value extraction, upstream summarization, write request resolution, and approval preview formatting. */
-import type { AppId, WorkflowNode } from "@loomy/contracts";
+import { outputReference } from "@loomy/contracts/workflow";
+import { ProviderError } from "@loomy/providers";
+import type { AppId, WorkflowNode, StepRun } from "@loomy/contracts";
 import { APP_BY_ID, CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import { catalogWrite, validateDestination } from "./tools.js";
+
+/** Resolve a single pass over original fields. Provider text stays data even if it contains a template. */
+export function resolveWorkflowConfig(node: WorkflowNode, steps: Map<string, StepRun>) {
+  const resolve = (input: unknown): unknown => {
+    if (typeof input !== "string" || !input.includes("{{")) return input;
+    let length = input.length;
+    const output = input.replace(outputReference, (expression, path: string) => {
+      const [source, ...keys] = path.split(".");
+      const upstream = steps.get(source);
+      let value = upstream?.status === "completed" ? upstream.output : undefined;
+      for (const key of keys) {
+        value = value && typeof value === "object" && Object.hasOwn(value, key)
+          ? (value as Record<string, unknown>)[key] : undefined;
+      }
+      if (!["string", "number", "boolean"].includes(typeof value) || !String(value).trim()) {
+        throw new ProviderError(400, "No value for " + path + ". Check the earlier step and field mapping.");
+      }
+      length += String(value).length - expression.length;
+      if (length > 4000) throw new ProviderError(400, "Mapped field is too long. Select a shorter output.");
+      return String(value);
+    });
+    return output;
+  };
+  return Object.fromEntries(Object.entries(node.config).map(([key, value]) =>
+    [key, Array.isArray(value) ? value.map(resolve) : resolve(value)],
+  ));
+}
 
 /** Read one named output port value from an upstream workflow step output. */
 export function extractPortValue(node: WorkflowNode | undefined, rawOutput: unknown, port: string): unknown {
   if (rawOutput === null || typeof rawOutput !== "object" || Array.isArray(rawOutput)) return rawOutput;
   const record = rawOutput as Record<string, unknown>;
-  if (port in record) return record[port];
+  if (port === "result") return rawOutput;
+  if (Object.hasOwn(record, port)) return record[port];
   if (node?.kind === "trigger" && port === "tick") return rawOutput;
   if (node?.kind === "approval" && port === "approved") return Boolean(record.approved);
-  if (port === "result" || port === "items" || port === "input") return rawOutput;
+  if (port === "items" || port === "input") return rawOutput;
   return undefined;
 }
 

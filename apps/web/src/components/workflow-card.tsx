@@ -4,8 +4,8 @@ import { useMemo, useState } from "react";
 import Image from "next/image";
 import { AlertTriangle, CheckCircle2, Clock, Link2, List, Network, Pause, Play, Plus, Save, Trash2, ZoomIn, ZoomOut } from "lucide-react";
 import type { AppId, Run, StepStatus, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
-import { CAPABILITY_BY_ID, REAL_APPS, isCapabilityId, type CapabilityId } from "@loomy/contracts/apps";
-import { validateWorkflowGraph, portsForNode } from "@loomy/contracts/workflow";
+import { CAPABILITY_BY_ID, REAL_APPS, isCapabilityId } from "@loomy/contracts/apps";
+import { validateWorkflowGraph, portsForNode, operationFields, isIssueTrigger } from "@loomy/contracts/workflow";
 import { type ApiClient, botPath, message, patch, post } from "@/lib/api";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -18,20 +18,6 @@ const svgName: Partial<Record<AppId, string>> = {
   "google-calendar": "googlecalendar",
   slack: "slack",
   notion: "notion",
-};
-
-/** Configuration for the original tools. Newer operations declare inputs in the catalog. */
-const nodeFields: Partial<Record<CapabilityId, readonly string[]>> = {
-  "gmail.draft.create": ["subject", "body"], "drive.search": ["query"],
-  "docs.read": ["documentId"], "docs.create": ["title"],
-  "sheets.read": ["spreadsheetId", "range"], "sheets.append": ["spreadsheetId", "range", "values"],
-  "slides.read": ["presentationId"], "slides.create": ["title"],
-  "calendar.list": ["timeMin", "timeMax"], "calendar.create": ["calendarId", "summary", "start", "end"],
-  "photos.get_selection": ["sessionId"], "tasks.list": ["taskListId"], "tasks.create": ["taskListId", "title", "notes"],
-  "contacts.search": ["query"], "forms.read": ["formId"], "forms.summarize": ["formId"],
-  "chat.message.create": ["spaceName", "text"], "slack.thread.read": ["channel", "threadTs"],
-  "slack.message.post": ["channel", "text"], "github.issues.list": ["repo"],
-  "github.issue.create": ["repo", "title", "body"], "notion.pages.search": ["query"], "notion.blocks.append": ["pageId", "text"],
 };
 
 const NODE_W = 126;
@@ -87,6 +73,8 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   const selected = nodes.find((n) => n.id === selectedId);
   const dirty = JSON.stringify(nodes) !== JSON.stringify(snap.version.nodes) || JSON.stringify(edges) !== JSON.stringify(snap.version.edges);
   const executedVersion = snap.latestRun?.version ?? snap.version.version;
+  const issueTrigger = nodes.some(isIssueTrigger);
+  const activate = snap.workflow.status === "draft" && issueTrigger;
   const basePath = `${botPath(botId)}/workflows/${encodeURIComponent(snap.workflow.id)}`;
 
   const canvasW = Math.max(760, ...nodes.map((n, i) => nodePosition(n, i).x + NODE_W + 16));
@@ -119,8 +107,8 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     setError(undefined);
   }
 
-  const operation = selected?.capability && CAPABILITY_BY_ID.get(selected.capability);
-  const fields = operation?.fields ?? (selected?.capability && nodeFields[selected.capability]) ?? [];
+  const operation = selected?.kind === "action" && selected.capability && CAPABILITY_BY_ID.get(selected.capability);
+  const fields = selected && isIssueTrigger(selected) ? ["repo"] : operation ? operationFields(operation.id) : [];
 
   function addEdge() {
     if (!selected || !connectTo || connectTo === selected.id) return;
@@ -182,7 +170,9 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
   async function togglePause() {
     setBusy(true); setError(undefined); setNotice(undefined);
     try {
-      const next = await api.json<WorkflowSnapshot>(`${basePath}/${snap.workflow.status === "paused" ? "resume" : "pause"}`, post());
+      const resume = activate || snap.workflow.status === "paused";
+      const next = await api.json<WorkflowSnapshot>(`${basePath}/${resume ? "resume" : "pause"}`,
+        resume && issueTrigger ? post({ version: snap.version.version }) : post());
       // Pause and resume return the latest graph. Keep the displayed draft and its base together,
       // while refreshing hydrated alerts when the displayed version matches the returned version.
       setSnap((prev) => ({
@@ -202,7 +192,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
     setBusy(true); setError(undefined); setNotice(undefined);
     try {
       const run = await api.json<Run>(`${basePath}/run`, post({ version: snap.version.version }));
-      setNotice(`Workflow run queued (v${snap.version.version}).`);
+      setNotice(run.status === "completed" ? "Check complete." : `Workflow run queued (v${snap.version.version}).`);
       onRunStarted?.(run);
     } catch (cause) { setError(message(cause)); }
     finally { setBusy(false); }
@@ -238,10 +228,10 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
           <Button type="button" size="xs" variant="ghost" aria-label="Zoom in workflow" onClick={() => setZoom((z) => Math.min(1.4, Number((z + 0.1).toFixed(1))))}><ZoomIn className="size-3.5" /></Button>
         </span>}
         <Button type="button" size="xs" variant="outline" disabled={busy || !dirty} onClick={() => void save()}><Save className="size-3.5" /> Save</Button>
-        <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => void togglePause()}>
-          {snap.workflow.status === "paused" ? <><Play className="size-3.5" /> Resume</> : <><Pause className="size-3.5" /> Pause</>}
+        <Button type="button" size="xs" variant="outline" disabled={busy || (activate && (dirty || !validation.ok || !!missingInputs.length))} onClick={() => void togglePause()}>
+          {activate ? <><Play className="size-3.5" /> Activate</> : snap.workflow.status === "paused" ? <><Play className="size-3.5" /> Resume</> : <><Pause className="size-3.5" /> Pause</>}
         </Button>
-        <Button type="button" size="xs" disabled={busy || dirty} onClick={() => void runNow()}><Play className="size-3.5" /> Run</Button>
+        <Button type="button" size="xs" disabled={busy || dirty || (issueTrigger && snap.workflow.status !== "active")} onClick={() => void runNow()}><Play className="size-3.5" /> {issueTrigger ? "Check now" : "Run"}</Button>
       </div>
     </header>
 
@@ -252,6 +242,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
       </optgroup>)}
     </select>
 
+    {issueTrigger && <p className="mt-2 text-xs text-muted-foreground">Only issues opened after activation are included. Each write needs your approval.</p>}
     {(missingConns.length > 0 || missingInputs.length > 0) && (
       <div className="mt-2 space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/10 p-2 text-xs text-amber-800 dark:text-amber-200">
         {missingConns.length > 0 && <p className="flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" /> Missing app connection(s): {missingConns.join(", ")}. Connect them in Apps before running.</p>}
@@ -347,7 +338,7 @@ export function WorkflowCard({ api, botId, initial, onRunStarted }: {
           </select>}
           {fields.map(field => {
             const title = field.replace(/([A-Z])/g, " $1").replace(/^./, ch => ch.toUpperCase());
-            const label = field === "pageId" ? "Notion page ID" : field === "channel" ? "Slack channel" :
+            const label = field === "repo" ? "GitHub repository" : field === "pageId" ? "Notion page ID" : field === "channel" ? "Slack channel" :
               field === "query" && selected.app === "google-drive" ? "Drive query" : title;
             const value = selected.config[field];
             return <label key={field} className="flex min-w-44 flex-1 items-center gap-1.5">

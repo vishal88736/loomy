@@ -1277,3 +1277,47 @@ test("active workflow chat edits reject disconnected apps and approval waits hav
     }
   } finally { Date.now = original; await rm(dir,{recursive:true,force:true}); }
 });
+
+test("catalog actions pass results to the next step and bind the resolved write to approval", async () => {
+  const { buildWorkflowDraft } = await import("./workflow-builder.js");
+  const draft = buildWorkflowDraft({
+    name: "Drive results to Docs",
+    steps: [
+      { capability: "drive.search", inputs: [{ field: "query", value: "Review" }] },
+      { capability: "docs.create", inputs: [
+        { field: "title", value: "Notes on {{step1.files.0.name}}" },
+        { field: "text", value: "# File\n{{step1.files.0.webViewLink}}" },
+      ] },
+      { capability: "docs.read", inputs: [{ field: "documentId", value: "{{step2.documentId}}" }] },
+    ],
+  });
+  const dir = await mkdtemp(join(tmpdir(), "loomy-handoff-"));
+  const service = new ConnectionService(new FixtureStore(dir));
+  try {
+    const state = newOwnerState();
+    state.bots.push({ id: "b", instructions: "", name: "Bot", createdAt: "" });
+    for (const app of ["google-drive", "google-docs"] as const) await service.connect("a", app);
+    const snap = createWorkflow(state, "b", draft)!;
+    const params = { state, connections: service, ownerId: "a", botId: "b", workflowId: snap.workflow.id, save: async () => {} };
+    const run = await executeWorkflowRun({ ...params, runId: "run1", occurrenceId: "one" });
+    expect(run.status).toBe("waiting");
+    const gate = run.steps.find(s => s.status === "waiting_approval")!;
+    expect(gate.input).toEqual({ title: "Notes on Project brief (Review)", text: "# File\nhttps://drive.google.com/file/d/demo-file-1/view" });
+    expect(state.approvals[0].preview).toContain("demo-file-1");
+    await decideWorkflowGate({ ...params, workflowRunId: run.id, approvalId: gate.approvalId!, approved: true });
+    expect(run.status).toBe("completed");
+    expect(run.steps.at(-1)?.input).toMatchObject({ documentId: "demo-doc-created" });
+
+    const output = draft.nodes.find(n => n.id === "step2")!;
+    output.config.title = "{{step3.text}}";
+    expect(validateWorkflowGraph(draft).ok).toBe(false);
+    output.config.title = "{{step1.__proto__.constructor}}";
+    expect(validateWorkflowGraph(draft).ok).toBe(false);
+    output.config.title = "{{step1.files.7.name}}";
+    const bad = createWorkflow(state, "b", draft)!;
+    const invalid = await executeWorkflowRun({ ...params, workflowId: bad.workflow.id, runId: "run2", occurrenceId: "two" });
+    expect(invalid.status).toBe("failed");
+    expect(invalid.steps.find(step => step.error)?.error).toMatch(/step1.files.7.name/);
+    expect(state.approvals).toHaveLength(1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

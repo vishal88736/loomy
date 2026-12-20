@@ -2,9 +2,9 @@
 import type { AppId, CapabilityId, PhotoPickerPollingConfig } from "@loomy/contracts";
 import { CAPABILITY_BY_ID, validatePhotoPickerUri } from "@loomy/contracts/apps";
 import type { ConnectionService, StoredAccount } from "./connections.js";
-import { fileActions } from "./file-actions.js";
+import { createDocument, fileActions } from "./file-actions.js";
 import { workspaceActions } from "./workspace-actions.js";
-import { collaborationActions } from "./collaboration-actions.js";
+import { collaborationActions, listNewIssues } from "./collaboration-actions.js";
 import { ProviderError } from "./store.js";
 
 import { ID_RE, RANGE_RE, SLACK_CH_RE, requireRepository, SPACE_RE, assertMatch, asText } from "./adapter-input.js";
@@ -129,15 +129,7 @@ export async function invokeAdapter(
       return { documentId: docId, ...extractDocText(res) };
     }
 
-    case "docs.create": {
-      const title = asText(args.title, "document title", 200);
-      if (!isLive) return { documentId: "demo-doc-created", title, demo: true };
-      const created = await proxy<{ documentId?: string; title?: string }>(
-        "google-docs", "https://docs.googleapis.com/v1/documents", "POST", { title },
-      );
-      if (!created.documentId) throw new ProviderError(503, "Google Docs did not confirm creation");
-      return { documentId: created.documentId, title: created.title ?? title };
-    }
+    case "docs.create": return createDocument(args, isLive, proxy);
 
     case "sheets.read": {
       const sheetId = assertMatch(args.spreadsheetId, ID_RE, "spreadsheetId");
@@ -425,6 +417,9 @@ export async function invokeAdapter(
 
     case "github.issues.list": {
       const repo = requireRepository(args.repo);
+      if (typeof args.after === "number" && typeof args.through === "number") {
+        return { repo, issues: isLive ? await listNewIssues(proxy, repo, args.after, args.through) : [] };
+      }
       if (!isLive) return { repo, issues: [{ number: 1, title: "Demo issue", html_url: `https://github.com/${repo}/issues/1` }] };
       const res = await proxy<{ number?: number; title?: string; state?: string; html_url?: string }[]>(
         "github", `https://api.github.com/repos/${repo}/issues?state=open&per_page=15`, "GET",

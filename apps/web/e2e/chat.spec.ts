@@ -1213,11 +1213,11 @@ test("multi-app catalog search, two simultaneous accounts, revoke and disabled r
   await expect(panel.getByRole("button", { name: "Connect Gmail" })).toHaveCount(0);
 });
 
-/** Connect the fixture accounts used by meeting briefs through the Apps dialog. */
-async function connectMeetingApps(page: Page) {
+/** Connect fixture accounts through the same Apps dialog used in the product. */
+async function connectApps(page: Page, labels: string[]) {
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   const apps = page.getByRole("dialog", { name: "Connect apps" });
-  for (const label of ["Google Calendar", "Google Drive", "Notion"]) {
+  for (const label of labels) {
     await apps.getByRole("searchbox", { name: "Search apps" }).fill(label);
     const btn = apps.getByRole("button", { name: `Connect ${label}` });
     if (await btn.count()) {
@@ -1227,6 +1227,40 @@ async function connectMeetingApps(page: Page) {
   }
   await apps.getByRole("button", { name: "Close connections" }).click();
 }
+
+async function connectMeetingApps(page: Page) {
+  await connectApps(page, ["Google Calendar", "Google Drive", "Notion"]);
+}
+
+test("new GitHub issues can be planned across messages, activated and checked without a one-off write", async ({ page }) => {
+  await signIn(page);
+  await createBot(page, "Issue notes");
+  await connectApps(page, ["GitHub", "Google Docs"]);
+  const replies = page.getByTestId("assistant-reply");
+  await send(page, "Create a new workflow that creates a Google Doc with headings.");
+  await expect(replies.last()).toContainText("trigger");
+  await send(page, "connect to github");
+  await expect(replies.nth(1)).toContainText("GitHub event");
+  await send(page, "github to doc");
+  await expect(replies.nth(2)).toContainText("GitHub event");
+  await send(page, "upcoming issue not present issue");
+  const cards = page.getByTestId("workflow-card");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first().getByRole("button", { name: "Activate" })).toBeDisabled();
+  await send(page, "https://github.com/acme/loomy");
+  await expect(cards).toHaveCount(2);
+  const card = cards.last();
+  await expect(card.getByLabel("GitHub repository")).toHaveValue("acme/loomy");
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
+  await card.getByRole("button", { name: "Activate" }).click();
+  await expect(card.getByRole("status")).toContainText("Workflow active");
+  await capture(card, "issue-active.png");
+  await page.reload();
+  await expect(card.getByRole("button", { name: "Check now" })).toBeEnabled();
+  await card.getByRole("button", { name: "Check now" }).click();
+  await expect(replies.last()).toContainText("No new GitHub issues");
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
+});
 
 test("F08: a stale tab pins the first of two workflows and cannot overwrite a newer edit", async ({ page }) => {
   await signIn(page);
@@ -1342,9 +1376,14 @@ async function verifyMeetingBrief(page: Page, mobile: boolean) {
     await firstCard.getByRole("button", { name: "Zoom in workflow" }).click();
     await expect(firstCard.getByText("110%")).toBeVisible();
     await firstCard.getByRole("button", { name: /Slack post/ }).click();
-    await firstCard.getByLabel("Connect to node").selectOption("calendar");
+    // A trigger has no input ports. Calendar accepts mapped inputs from preceding actions.
+    await firstCard.getByLabel("Connect to node").selectOption("trigger");
     await firstCard.getByRole("button", { name: "Connect", exact: true }).click();
     await expect(firstCard.getByRole("alert")).toContainText(/No compatible free input port/i);
+
+    await firstCard.getByLabel("Connect to node").selectOption("calendar");
+    await firstCard.getByRole("button", { name: "Connect", exact: true }).click();
+    await expect(firstCard.getByRole("alert")).toContainText(/cycle/i);
 
     // Type-compatible back-edge Slack post -> Summary must fail specifically with a cycle error.
     await firstCard.getByLabel("Connect to node").selectOption("summary");

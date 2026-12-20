@@ -1,6 +1,8 @@
 /** Deterministic natural-language workflow planner and timezone day-window calculation. */
 import type { WorkflowDraftBody, WorkflowEdge, WorkflowNode, WorkflowSnapshot } from "@loomy/contracts";
-import { validateWorkflowGraph } from "@loomy/contracts/workflow";
+import { buildWorkflowDraft } from "./workflow-builder.js";
+import { isGitHubRepository } from "@loomy/contracts/apps";
+import { isIssueTrigger, validateWorkflowGraph } from "@loomy/contracts/workflow";
 import { describeSchedule, describeTimeZone } from "@loomy/contracts/schedule";
 import { validateTimezone } from "./state.js";
 
@@ -119,6 +121,50 @@ export function dayWindowInTimezone(timeZone: string, now = new Date()): { timeM
   };
 }
 
+const buildRequest = /\b(?:create|make|start|draft|build|design|set\s*up|configure|plan|connect|want|need)\b[\s\S]{0,70}?\b(?:work\s*flows?|automation)\b|^\s*(?:work\s*flow|automate)\b/i;
+const docsRequest = /\b(?:google\s*)?docs?\b|\b(?:google\s+)?documents?\b/i;
+const githubRequest = /\bgit\s*hub\b/i;
+const issueRequest = /\bis{1,3}ues?\b/i;
+const futureIssue = /\b(?:when(?:ever)?|trigger|upcoming|future|watch|monitor)\b|\b(?:new|each|every)\s+(?:git\s*hub\s+)?is{1,3}ues?\b|\bis{1,3}ues?\s+(?:(?:is|are|gets?)\s+)?(?:created|opened|raised|added)\b/i;
+const aboutOnly = /^(?:how|what|why|explain|describe|don't|do not|cancel|stop|show me how|can you explain)\b/i;
+const workflowContext = /\b(?:git\s*hub|docs?|documents?|is{1,3}ues?|trigger|headings?|repository|repo|workflow|gmail|calendar|sheets|slack|notion|drive|photos|slides|forms|tasks|contacts|meet|google chat)\b/i;
+
+/** Only use explicitly supplied GitHub URLs or owner/name pairs, never examples or timezone strings. */
+function repositoryIn(text: string) {
+  const match = /(?:^|[\s(\x60])(?:https?:\/\/github\.com\/)?([\w-]+\/[\w.-]+)(?=$|[\s/),!?\x60])/i.exec(text);
+  const value = match?.[1].replace(/(?:\.git|\.)$/i, "");
+  if (!isGitHubRepository(value)) return;
+  try { validateTimezone(value); return; } catch { return value; }
+}
+
+/** Keep short trigger clarifications with the user's unfinished request, never model or app output. */
+export function workflowRequest(prompt: string, previous: string[] = []) {
+  const text = prompt.trim();
+  if (aboutOnly.test(text)) return;
+  if (buildRequest.test(text) || (githubRequest.test(text) && docsRequest.test(text) && issueRequest.test(text) && futureIssue.test(text))) {
+    return text;
+  }
+  if (text.length > 480 || (!workflowContext.test(text) && !repositoryIn(text))) return;
+  if (/^(?:please\s+)?(?:create|open|edit|post|send|delete)\b/i.test(text)) return;
+  const prior: string[] = [];
+  for (const item of previous.slice(-5).reverse()) {
+    if (buildRequest.test(item)) return [item, ...prior, text].join("\n");
+    if (!workflowContext.test(item) || aboutOnly.test(item) || item.length > 480) break;
+    prior.unshift(item);
+  }
+}
+
+/** Keep incomplete workflow setup in chat without issuing a one-off app command. */
+export function workflowClarification(text: string) {
+  if (!docsRequest.test(text)) return;
+  if (githubRequest.test(text) && !futureIssue.test(text) && !/\b(?:existing|current|closed|updated|assigned|daily|weekly)\b/i.test(text)) {
+    return "Which GitHub event should start the Google Doc workflow? I can watch for new issues. Include the repository link.";
+  }
+  if (!githubRequest.test(text) && !/\b(?:every|daily|weekly|manual|gmail|slack|notion|sheets|forms|drive|calendar)\b/i.test(text)) {
+    return "What should trigger the Google Doc workflow? For example, a new GitHub issue or a specific schedule. No document has been created.";
+  }
+}
+
 /** Deterministic planner translating the canonical workflow prompt and follow-up edits into validated graphs. */
 export function planWorkflowFromChat(
   prompt: string,
@@ -128,7 +174,33 @@ export function planWorkflowFromChat(
   | { kind: "update"; workflowId: string; expectedVersion: number; draft: WorkflowDraftBody; reply: string }
   | undefined {
   const text = prompt.trim();
+  if (aboutOnly.test(text)) return;
   const scheduleText = text.replace(quotedPayload, " ");
+
+  const repo = repositoryIn(text);
+  const trigger = latest?.version.nodes.find(isIssueTrigger);
+  const repositoryReply = repo && /^(?:(?:use|repo(?:sitory)?(?: is)?)\s+)?(?:https?:\/\/github\.com\/)?[\w-]+\/[\w.-]+\/?[.!]?$/i.test(text);
+  if (repositoryReply && latest && trigger && latest.workflow.status === "draft") {
+    const { name, cron, timezone, nodes, edges } = latest.version;
+    return {
+      kind: "update", workflowId: latest.workflow.id, expectedVersion: latest.workflow.currentVersion,
+      draft: { name, cron, timezone, nodes: nodes.map(node => node.id === trigger.id ? { ...node, config: { ...node.config, repo } } : node), edges },
+      reply: "Set the draft to watch **" + repo + "**. Activate it to start checking for new issues.",
+    };
+  }
+  if (githubRequest.test(text) && issueRequest.test(text) && docsRequest.test(text) && futureIssue.test(text) &&
+      !/\b(?:open issues only|(?:edit|append to|update) (?:an? |the )?(?:existing )?(?:google )?doc|(?:create|open|file) (?:an? )?(?:new )?(?:github )?issue\b|slack|notion|sheets|gmail)\b/i.test(text)) {
+    const draft = buildWorkflowDraft({
+      name: "New GitHub issue → Google Doc", githubRepository: repo ?? "",
+      steps: [{ capability: "docs.create", inputs: [
+        { field: "title", value: "Issue #{{trigger.number}} — {{trigger.title}}" },
+        { field: "text", value: "# Issue\n{{trigger.title}}\n\n# Description\n{{trigger.body}}\n\n# Source\n{{trigger.url}}" },
+      ] }],
+    });
+    return { kind: "create", draft, reply: "Drafted a workflow for **new GitHub issues only**. " +
+      (repo ? "The repository is **" + repo + "**. " : "Which repository should I watch? Paste its GitHub URL here. ") +
+      "Once activated, it checks every 15 minutes and asks for approval before creating each Google Doc with headings." };
+  }
 
   // Follow-up edit 1: "move this to 10 AM" / "change time to 10:30 AM"
   if (latest && /\b(?:move|change|reschedule)\b.*\bto\b/i.test(scheduleText) && timeRe.test(scheduleText)) {
@@ -153,7 +225,7 @@ export function planWorkflowFromChat(
   }
 
   // Follow-up edit 2: "replace Slack with a Notion page"
-  if (latest && /\breplace\s+slack\s+with\b.*\bnotion\b/i.test(text)) {
+  if (latest?.version.nodes.some(node => node.app === "slack") && /\breplace\s+slack\s+with\b.*\bnotion\b/i.test(text)) {
     const pageId = extractNotionPage(text);
     const nodes = latest.version.nodes.map((node) =>
       node.app === "slack"

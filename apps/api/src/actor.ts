@@ -1,3 +1,7 @@
+import { checkIssueTrigger } from "./workflow-issues.js";
+import { isIssueTrigger } from "@loomy/contracts/workflow";
+import { buildWorkflowDraft } from "./workflow-builder.js";
+import { workflowClarification, workflowRequest } from "./workflow-planner.js";
 import { CAPABILITY_BY_ID } from "@loomy/contracts/apps";
 import { armPush, deliverPush, deviceFor, newPushState, removeDevice, subscribe, type subscriptionInput } from "./push.js";
 import { randomUUID } from "node:crypto";
@@ -13,7 +17,7 @@ import type { z } from "zod";
 import { hasAllowance, usageMeter, usageSnapshot, limitMessage, noPlanMessage, settleUsage, type UsageBuffer } from "./usage.js";
 import { classifyTurnError, runPiTurn, recoverUsage } from "./pi.js";
 import { configuredConnections, configuredGmailConnections, executeCapability, invokeAdapter, ProviderError } from "@loomy/providers";
-import { resolveOwnerConnection, stageBoundWrite } from "./tools.js";
+import { documentReceipt, resolveOwnerConnection, stageBoundWrite } from "./tools.js";
 import { approvalDeadlineAt, expireWorkflowApprovals, createWorkflow, decideWorkflowGate, draftAndEmitWorkflow, executeWorkflowRun, getWorkflow, hydrateConnections, listWorkflows, missingAppsForNodes, planWorkflowFromChat, setWorkflowStatus, syncStaleProviderApprovals, updateWorkflow, WorkflowConflictError } from "./workflows.js";
 import type { AppId, CapabilityId, WorkflowDraftBody, WorkflowDraftInput, WorkflowStatus } from "@loomy/contracts";
 
@@ -346,12 +350,17 @@ export const owner = actor({
         if (!pending || !broker) return null;
         c.vars.decidingRuns[runId] = true;
         try {
+          let receipt = "";
           const result = await broker.respondApproval(
             c.key[0],
             id,
             approved ? "approve" : "deny",
             runId,
-            (stored, account) => invokeAdapter(broker, c.key[0], account, stored.capability, meta.payload),
+            async (stored, account) => {
+              const output = await invokeAdapter(broker, c.key[0], account, stored.capability, meta.payload);
+              receipt = documentReceipt(stored.capability, output);
+              return output;
+            },
             {
               connectionId: meta.connectionId,
               payloadHash: meta.payloadHash,
@@ -363,7 +372,7 @@ export const owner = actor({
           emit(c.state, run.id, { type: "approval", approval: { ...pending } });
           switch (result.status) {
             case "approved":
-              emit(c.state, run.id, { type: "text", text: `\nApproved ${meta.app} action completed.` });
+              emit(c.state, run.id, { type: "text", text: `\nApproved ${meta.app} action completed.` + receipt });
               setStatus(c.state, run, "completed");
               break;
             case "denied":
@@ -470,20 +479,33 @@ export const owner = actor({
       try {
         const hydrated = await applyWorkflowUpdate(c as never, botId, workflowId, expectedVersion, input);
         if (!hydrated) return null;
+        // The editor saves in place. Refresh the last editable draft without rewriting run receipts.
+        const card = [...c.state.events].reverse().find(event => event.type === "workflow" &&
+          event.workflow.workflow.id === workflowId && !c.state.workflowTriggers?.[event.runId]);
+        if (card?.type === "workflow" && card.workflow.version.version === expectedVersion) {
+          card.workflow = hydrated;
+          await c.saveState({ immediate: true });
+        }
         return { ok: true as const, value: hydrated };
       } catch (error) {
         if (error instanceof WorkflowConflictError) return { ok: false as const, status: error.status, error: error.message };
         throw error;
       }
     },
-    setWorkflowStatus: async (c, botId: string, workflowId: string, status: WorkflowStatus) => {
+    setWorkflowStatus: async (c, botId: string, workflowId: string, status: WorkflowStatus, expectedVersion?: number) => {
       try {
         const existing = getWorkflow(c.state, botId, workflowId);
         if (!existing) return null;
         if (status === "active") {
+          if (expectedVersion !== undefined && expectedVersion !== existing.workflow.currentVersion) {
+            throw new WorkflowConflictError(409, "Activate the latest workflow version.");
+          }
           const missing = await missingAppsForNodes(existing.version.nodes, configuredConnections(), c.key[0]);
           if (missing.length) {
             return { ok: false as const, status: 409, error: `Connect ${missing.join(", ")} before activating this workflow.` };
+          }
+          if (getWorkflow(c.state, botId, workflowId)?.workflow.currentVersion !== existing.workflow.currentVersion) {
+            throw new WorkflowConflictError(409, "Workflow changed during activation. Review the latest version.");
           }
         }
         const snap = setWorkflowStatus(c.state, botId, workflowId, status);
@@ -521,6 +543,25 @@ export const owner = actor({
     runWorkflow: async (c, botId: string, workflowId: string, version?: number, occurrenceId?: string) => {
       const snap = getWorkflow(c.state, botId, workflowId, version);
       if (!snap) return null;
+      if (snap.version.nodes.some(isIssueTrigger)) {
+        try {
+          const admitted = await checkIssueTrigger({ state: c.state, connections: configuredConnections(), ownerId: c.key[0],
+            botId, workflowId, version: snap.version.version });
+          if (!getWorkflow(c.state, botId, workflowId)) return null;
+          if (!admitted.length) {
+            const checked = enqueue(c.state, botId, "Check for new GitHub issues");
+            emit(c.state, checked.id, { type: "text", text: "No new GitHub issues found. No actions were run." });
+            setStatus(c.state, checked, "completed");
+            await c.saveState({ immediate: true });
+            return checked;
+          }
+          await c.saveState({ immediate: true });
+          await c.schedule.after(10, "pump");
+          return admitted[0];
+        } catch (error) {
+          return { conflict: error instanceof ProviderError ? error.message : "Could not check GitHub. Check the repository and connection." };
+        }
+      }
       const run = enqueue(c.state, botId, `Run workflow: ${snap.version.name} (v${snap.version.version})`);
       (c.state.workflowTriggers ??= {})[run.id] = {
         workflowId,
@@ -558,6 +599,37 @@ export const owner = actor({
     fire: async (c, id: string) => {
       // Use native scheduled occurrence rather than wall-clock time of delivery.
       if (!c.scheduledFire || c.scheduledFire.name !== id) return null;
+      const schedule = c.state.schedules.find(item => item.id === id && item.enabled);
+      if (schedule?.workflowId && schedule.workflowVersion !== undefined) {
+        const { workflowId, workflowVersion, botId } = schedule;
+        const snapshot = getWorkflow(c.state, botId, workflowId, workflowVersion);
+        if (snapshot?.version.nodes.some(isIssueTrigger)) {
+          let admitted;
+          try {
+            admitted = await checkIssueTrigger({
+              state: c.state, connections: configuredConnections(), ownerId: c.key[0],
+              botId, workflowId, version: workflowVersion, scheduleId: id,
+            });
+          } catch (error) {
+            c.log.warn({ msg: "Workflow trigger failed", workflowId, app: "github", status: error instanceof ProviderError ? error.status : "unknown" });
+            const linked = c.state.schedules.find(item => item.id === id && item.enabled && item.workflowVersion === workflowVersion);
+            // Surface a failed check once. Never consume the cursor or manufacture an issue on outage.
+            if (linked && !c.state.runs.some(item => item.id === linked.lastRunId && item.status === "failed")) {
+              const failed = enqueue(c.state, botId, "Check for new GitHub issues");
+              linked.lastRunId = failed.id;
+              emit(c.state, failed.id, { type: "error", code: "provider_error",
+                message: error instanceof ProviderError ? error.message : "GitHub check failed. Check the repository and connection." });
+              setStatus(c.state, failed, "failed");
+              await c.saveState({ immediate: true });
+              await armPush(c);
+            }
+            return null;
+          }
+          await c.saveState({ immediate: true });
+          if (admitted.length) await c.schedule.after(10, "pump");
+          return null;
+        }
+      }
       const receipt = dispatchOccurrence(c.state, id, c.scheduledFire.scheduledAt);
       if (receipt) {
         c.log.info({msg:"Schedule occurrence received",runId:receipt.runId,scheduleId:id});
@@ -569,7 +641,8 @@ export const owner = actor({
     pump: async (c) => {
       await expireWorkflowApprovals(c.state, configuredConnections(), c.key[0], c.vars.decidingRuns);
       const run = c.state.runs.find((candidate) => candidate.status === "queued" && !c.vars.activeBots[candidate.botId] &&
-        !c.state.runs.some((other) => other.botId === candidate.botId && ["running", "waiting"].includes(other.status)));
+        !c.state.runs.some((other) => other.botId === candidate.botId && (other.status === "running" ||
+          (other.status === "waiting" && (!c.state.workflowTriggers?.[other.id]?.issue || c.vars.decidingRuns[other.id])))));
       if (!run) return;
       let meter: ReturnType<typeof usageMeter> | undefined;
       const startedAt = Date.now();
@@ -608,7 +681,9 @@ export const owner = actor({
           } else if (wfRun.status === "cancelled") {
             setStatus(c.state, run, "cancelled");
           } else {
-            const firstErr = wfRun.steps.find(step => step.error)?.error ?? "Workflow failed.";
+            const failedStep = wfRun.steps.find(step => step.error);
+            c.log.warn({ msg: "Workflow run failed", workflowId: wfRun.workflowId, runId: run.id, status: wfRun.status, stepStatus: failedStep?.status });
+            const firstErr = failedStep?.error ?? "Workflow failed.";
             emit(c.state, run.id, { type: "error", code: "provider_error", message: firstErr });
             setStatus(c.state, run, wfRun.status === "interrupted" ? "interrupted" : "failed");
           }
@@ -618,25 +693,48 @@ export const owner = actor({
         for (const event of c.state.events) {
           if (event.runId === run.id && event.type === "answer") answers.set(event.questionId, event.answer);
         }
-        const drafted = engine === "fixture" && !answers.size && !run.imageIds?.length
-          ? await draftAndEmitWorkflow({
-              state: c.state,
-              connections: configuredConnections(),
-              ownerId: c.key[0],
-              botId: run.botId,
-              runId: run.id,
-              prompt: run.prompt,
-              save: () => c.saveState({ immediate: true }),
-            })
-          : null;
-        if (drafted) {
-          await syncWorkflowSchedule(c, drafted.workflow);
-          await c.saveState({ immediate: true });
-          emit(c.state, run.id, { type: "text", text: drafted.reply });
-          setStatus(c.state, run, "completed");
-          return;
+        // Plan from user messages before handing a turn to any model. Never reinterpret a resumed submission.
+        const priorPrompts: string[] = [];
+        for (let i = c.state.runs.findIndex(item => item.id === run.id) - 1; i >= 0 && priorPrompts.length < 5; --i) {
+          const prior = c.state.runs[i];
+          if (prior.botId !== run.botId) continue;
+          if (prior.status === "cancelled" || c.state.workflowTriggers?.[prior.id] ||
+              c.state.events.some(event => event.runId === prior.id && event.type === "workflow")) break;
+          priorPrompts.unshift(prior.prompt);
         }
-        const schedule = answers.size || run.imageIds?.length ? undefined : await scheduleCommand(c, run.botId, run.prompt) ?? (engine === "fixture" ? await demoSchedule(c, run.botId, run.prompt) : undefined);
+        const planning = workflowRequest(run.prompt, priorPrompts);
+        const existingDraft = () => c.state.events.find(event => event.runId === run.id && event.type === "workflow");
+        const direct = !answers.size && !run.imageIds?.length && c.state.baseByRun[run.id] === undefined &&
+          !/^\/(?:ask|approve|schedule)\b/.test(run.prompt);
+        if (direct) {
+          const draftEvent = existingDraft();
+          if (draftEvent?.type === "workflow") {
+            await syncWorkflowSchedule(c, draftEvent.workflow);
+            emit(c.state, run.id, { type: "text", text: "Workflow saved." });
+            setStatus(c.state, run, "completed");
+            return;
+          }
+          const draft = await draftAndEmitWorkflow({
+            state: c.state, connections: configuredConnections(), ownerId: c.key[0], botId: run.botId, runId: run.id,
+            prompt: planning ?? run.prompt, save: () => c.saveState({ immediate: true }),
+          });
+          if (run.status !== "running") return;
+          if (draft) {
+            await syncWorkflowSchedule(c, draft.workflow);
+            await c.saveState({ immediate: true });
+            emit(c.state, run.id, { type: "text", text: draft.reply });
+            setStatus(c.state, run, "completed");
+            return;
+          }
+          const clarify = planning && (workflowClarification(planning) ??
+            (engine === "fixture" ? "Which apps and actions should this workflow use, and what should trigger it?" : undefined));
+          if (clarify) {
+            emit(c.state, run.id, { type: "text", text: clarify });
+            setStatus(c.state, run, "completed");
+            return;
+          }
+        }
+        const schedule = planning || answers.size || run.imageIds?.length ? undefined : await scheduleCommand(c, run.botId, run.prompt) ?? (engine === "fixture" ? await demoSchedule(c, run.botId, run.prompt) : undefined);
         if (run.status !== "running") return;
         if (schedule !== undefined) {
           emit(c.state, run.id, {type:"text",text:schedule});
@@ -666,7 +764,7 @@ export const owner = actor({
               if (timer) clearTimeout(timer);
             }
           };
-          const connectedApps = await discoverApps();
+          const connectedApps = planning ? [] : await discoverApps();
           meter = usageMeter(c.state, c.vars.usageBuffer, run.id, bot.id);
           if (c.state.baseByRun[run.id] !== undefined) {
             // Restore already billed tool rounds before a resumed turn requests another call.
@@ -689,28 +787,46 @@ export const owner = actor({
             engine, meter, answers, ownerId, db:c.db, bot:{...bot}, run:{...run},
             base:c.state.baseByRun[run.id],
             emitted:readEvents(c.state, bot.id, run.id, 0)!.events.filter(event => event.type === "text").map(event => event.text).join(""),
-            hasPendingApproval: () => findDraft()?.status === "pending",
+            hasPendingApproval: () => findDraft()?.status === "pending" || !!existingDraft(),
             storeBase:async base=>{
               c.state.baseByRun[run.id]=base;
               c.state.usagePending[run.id] = {botId:bot.id, base, attempt:0};
               await c.saveState({immediate:true});
             },
             append:async text=>{
-              if(run.status!=="running")return;
+              // During planning, only a saved graph or a structured clarification is authoritative.
+              if(run.status!=="running" || planning)return;
               emit(c.state,run.id,{type:"text",text});
               await c.saveState({immediate:true});
             },
             cancelled:()=>run.status==="cancelled",
             schedule:async command=>{
+              if(planning) return "Workflow drafts cannot change schedules.";
               if(run.status!=="running")return "Run is no longer active";
               const result=await scheduleCommand(c,run.botId,command);
               await c.saveState({immediate:true});
               return result;
             },
             workflows: {
+              planning,
+              build: async recipe => {
+                if (run.status !== "running" || existingDraft()) return "A draft is already saved or the turn is closed.";
+                try {
+                  const draft = buildWorkflowDraft(recipe);
+                  const snapshot = createWorkflow(c.state, run.botId, draft);
+                  if (!snapshot) return "Bot not found.";
+                  const hydrated = await hydrateConnections(snapshot, broker, ownerId);
+                  emit(c.state, run.id, { type: "workflow", workflow: hydrated });
+                  await c.saveState({ immediate: true });
+                  return JSON.stringify({ status: "draft", missingInputs: hydrated.missingInputs, missingConnections: hydrated.missingConnections });
+                } catch {
+                  return "Invalid workflow. Check the required fields, app operations and schedule. No action was run.";
+                }
+              },
               list: async () => JSON.stringify((listWorkflows(c.state, run.botId) ?? []).map(item => ({ id: item.workflow.id, name: item.version.name, version: item.workflow.currentVersion, status: item.workflow.status }))),
               draft: async (requestText: string) => {
                 if (run.status !== "running") return "Run is no longer active.";
+                if (existingDraft()) return "A workflow draft was already saved on this turn.";
                 const drafted = await draftAndEmitWorkflow({
                   state: c.state,
                   connections: configuredConnections(),
@@ -727,7 +843,7 @@ export const owner = actor({
                 return drafted?.reply ?? "Could not parse a workflow graph from that request. Include trigger time, timezone, reads, and destination.";
               },
             },
-            mail: gmail && {
+            mail: !planning && gmail ? {
               read: async () => {
                 if (run.status !== "running") return "Run is no longer active.";
                 try {
@@ -753,7 +869,7 @@ export const owner = actor({
                   return draftPending;
                 } catch (error) { return gmailError(error); }
               },
-            },
+            } : undefined,
             capabilities: broker && connectedApps.length ? {
               enabledApps: connectedApps,
               executeRead: async (app: AppId, capability: CapabilityId, args: Record<string, unknown>) => {
@@ -795,6 +911,20 @@ export const owner = actor({
             emit(c.state, run.id, { type: "approval", approval: { ...draft } });
             setStatus(c.state, run, "waiting");
             return;
+          }
+          if (planning) {
+            const event = existingDraft();
+            if (event?.type === "workflow") {
+              const snapshot = event.workflow;
+              const missing = [...(snapshot.missingInputs ?? []), ...(snapshot.missingConnections ?? [])];
+              const summary = snapshot.workflow.status === "active" ? "Updated the active workflow." : "Saved a workflow draft. Review the steps before running it.";
+              emit(c.state, run.id, { type: "text", text: summary + (missing.length ? " Still needed: " + missing.join(", ") + "." : "") });
+              setStatus(c.state, run, "completed");
+              return;
+            }
+            if (outcome === "completed") {
+              emit(c.state, run.id, { type: "text", text: "No workflow was saved. Which event should start it, and what should each app do?" });
+            }
           }
           if (typeof outcome === "object") {
             const quota = meter.blocked;

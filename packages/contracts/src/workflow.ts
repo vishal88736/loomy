@@ -2,6 +2,70 @@
 import type { AppId, CapabilityId } from "./apps.js";
 import { CAPABILITY_BY_ID, isAppId, isCapabilityId, isGitHubRepository } from "@loomy/contracts/apps";
 
+/** Configuration for the original tools. Newer operations declare inputs in the catalog. */
+const baseFields: Partial<Record<CapabilityId, readonly string[]>> = {
+  "gmail.draft.create": ["subject", "body"], "drive.search": ["query"],
+  "docs.read": ["documentId"], "docs.create": ["title", "text"],
+  "sheets.read": ["spreadsheetId", "range"], "sheets.append": ["spreadsheetId", "range", "values"],
+  "slides.read": ["presentationId"], "slides.create": ["title"],
+  "calendar.list": ["timeMin", "timeMax"], "calendar.create": ["calendarId", "summary", "start", "end"],
+  "photos.get_selection": ["sessionId"], "tasks.list": ["taskListId"], "tasks.create": ["taskListId", "title", "notes"],
+  "contacts.search": ["query"], "forms.read": ["formId"], "forms.summarize": ["formId"],
+  "chat.message.create": ["spaceName", "text"], "slack.thread.read": ["channel", "threadTs"],
+  "slack.message.post": ["channel", "text"], "github.issues.list": ["repo"],
+  "github.issue.create": ["repo", "title", "body"], "notion.pages.search": ["query"], "notion.blocks.append": ["pageId", "text"],
+};
+
+/** One input list for model drafts, the card editor and the executor. */
+export function operationFields(id: CapabilityId): readonly string[] {
+  return CAPABILITY_BY_ID.get(id)?.fields ?? baseFields[id] ?? [];
+}
+
+/** A native schedule can poll for new issues without giving the agent repository write access. */
+export function isIssueTrigger(node: WorkflowNode): boolean {
+  return node.kind === "trigger" && node.config.event === "github.issue.opened";
+}
+
+export type IssueEvent = {
+  repo: string;
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  createdAt: string;
+};
+
+/** Only named scalar outputs are supported. There is no expression evaluation or recursive substitution. */
+export const outputReference = /\{\{\s*([\w-]+(?:\.[\w-]+){1,8})\s*\}\}/g;
+
+function validateReferences(nodes: WorkflowNode[], order: string[], incoming: Map<string, WorkflowEdge[]>) {
+  const ancestors = new Map<string, Set<string>>();
+  for (const id of order) {
+    const parents = new Set<string>();
+    for (const edge of incoming.get(id) ?? []) {
+      parents.add(edge.from);
+      for (const parent of ancestors.get(edge.from) ?? []) parents.add(parent);
+    }
+    ancestors.set(id, parents);
+  }
+  const errors: string[] = [];
+  for (const node of nodes) {
+    const values = Object.values(node.config).flat();
+    for (const value of values) {
+      if (typeof value !== "string" || !value.includes("{{")) continue;
+      const remaining = value.replace(outputReference, (_, path: string) => {
+        const [source, ...fields] = path.split(".");
+        if (!ancestors.get(node.id)?.has(source) || fields.some(field => ["__proto__", "constructor", "prototype"].includes(field))) {
+          errors.push('Use a connected earlier step for "' + node.label + '".');
+        }
+        return "";
+      });
+      if (remaining.includes("{{")) errors.push('Invalid output reference on "' + node.label + '".');
+    }
+  }
+  return errors;
+}
+
 export const WORKFLOW_NODE_KINDS = ["trigger", "action", "summarize", "approval"] as const;
 export const WORKFLOW_DATA_TYPES = ["schedule", "events", "files", "items", "text", "approval", "any"] as const;
 export const WORKFLOW_DRAFT_STATUSES = ["draft", "active"] as const;
@@ -36,7 +100,7 @@ export type NodePorts = { inputs: PortMap; outputs: PortMap };
 /** Canonical input/output port schema for a node kind or capability. */
 export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): NodePorts {
   if (node.kind === "trigger") {
-    return { inputs: {}, outputs: { tick: "schedule" } };
+    return { inputs: {}, outputs: { tick: "schedule", result: "any" } };
   }
   if (node.kind === "summarize") {
     return {
@@ -59,9 +123,9 @@ export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): N
   }
   switch (node.capability) {
     case "calendar.list":
-      return { inputs: { trigger: "schedule" }, outputs: { events: "events", result: "any" } };
+      return { inputs: { trigger: "schedule", input: "any" }, outputs: { events: "events", result: "any" } };
     case "drive.search":
-      return { inputs: { trigger: "schedule", events: "events", query: "text", context: "any" }, outputs: { files: "files", result: "any" } };
+      return { inputs: { trigger: "schedule", events: "events", query: "text", context: "any", input: "any" }, outputs: { files: "files", result: "any" } };
     case "docs.read":
       return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { text: "text", result: "any" } };
     case "sheets.read":
@@ -70,7 +134,7 @@ export function portsForNode(node: Pick<WorkflowNode, "kind" | "capability">): N
     case "forms.summarize":
       return { inputs: { trigger: "schedule", files: "files", input: "any" }, outputs: { items: "items", text: "text", result: "any" } };
     case "photos.pick":
-      return { inputs: { trigger: "schedule" }, outputs: { sessionId: "text", pickerUri: "text", result: "any" } };
+      return { inputs: { trigger: "schedule", input: "any" }, outputs: { sessionId: "text", pickerUri: "text", result: "any" } };
     case "photos.get_selection":
       return { inputs: { trigger: "schedule", sessionId: "text", input: "any" }, outputs: { items: "items", result: "any" } };
     default:
@@ -182,6 +246,13 @@ export function validateWorkflowGraph(
     else nodeById.set(node.id, node);
 
     if (!node.label?.trim()) errors.push(`Node ${node.id} must have a label.`);
+    if (node.kind === "trigger" && node.config.event !== undefined) {
+      if (!isIssueTrigger(node) || node.app !== "github" || node.capability !== "github.issues.list") {
+        errors.push("Unknown event trigger or mismatched app.");
+      }
+      if (!graph.cron || !graph.timezone) errors.push("An issue trigger needs a polling schedule.");
+      if (!isGitHubRepository(node.config.repo)) missingInputs.push("GitHub repository for new issues");
+    }
     if (node.kind === "action") {
       if (!node.capability || !CAPABILITY_BY_ID.has(node.capability)) {
         errors.push(`Action node ${node.id} has an unknown capability.`);
@@ -192,7 +263,14 @@ export function validateWorkflowGraph(
         } else if (node.app !== cap.app) {
           errors.push(`Node ${node.id} capability ${node.capability} does not match app ${node.app}.`);
         }
-        for (const field of cap.fields ?? []) {
+        const required: Partial<Record<CapabilityId, string[]>> = {
+          "docs.read": ["documentId"], "sheets.read": ["spreadsheetId", "range"],
+          "slides.read": ["presentationId"], "contacts.search": ["query"],
+          "forms.read": ["formId"], "forms.summarize": ["formId"], "notion.pages.search": ["query"],
+          "slack.thread.read": ["channel", "threadTs"],
+        };
+        for (const field of cap.fields ?? required[node.capability] ?? []) {
+          if (field === "repo" && node.app === "github") continue;
           const value = node.config[field];
           if (typeof value !== "string" || !value.trim()) missingInputs.push(`${field} for "${node.label}"`);
         }
@@ -342,6 +420,8 @@ export function validateWorkflowGraph(
     return { ok: false, errors: [`Unreachable node(s) from trigger: ${unreachable.join(", ")}`] };
   }
 
+  const references = validateReferences(nodes, order, incoming);
+  if (references.length) return { ok: false, errors: references };
   return { ok: true, order, missingInputs };
 }
 

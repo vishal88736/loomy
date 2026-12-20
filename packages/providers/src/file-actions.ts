@@ -399,3 +399,47 @@ export async function fileActions(
     }
   }
 }
+
+/** Google creates a blank document first. Fill and verify only that newly issued ID, under the same approval. */
+export async function createDocument(args: Record<string, unknown>, isLive: boolean, proxy: AdapterProxy) {
+  const title = asText(args.title, "document title", 200);
+  const source = args.text === undefined ? "" : asText(args.text, "document body", 4000).replace(/\r\n?/g, "\n");
+  const headings: { startIndex: number; endIndex: number; style: string; line: number }[] = [];
+  // Docs ranges count UTF-16 code units, starting immediately after the initial section break.
+  let offset = 1;
+  const text = source.split("\n").map((line, index) => {
+    const match = /^(#{1,6})[ \t]+(.+)$/.exec(line);
+    const content = match?.[2] ?? line;
+    if (match) headings.push({ startIndex: offset, endIndex: offset + content.length, style: "HEADING_" + match[1].length, line: index });
+    offset += content.length + 1;
+    return content;
+  }).join("\n");
+  if (!isLive) return { documentId: "demo-doc-created", title, ...(text ? { text } : {}), demo: true };
+  const base = "https://docs.googleapis.com/v1/documents";
+  const created = await proxy<{ documentId?: string; title?: string }>("google-docs", base, "POST", { title });
+  if (!created?.documentId || !ID_RE.test(created.documentId)) throw new ProviderError(503, "Google Docs did not confirm creation");
+  const { documentId } = created;
+  const receipt = { documentId, title: created.title ?? title, url: "https://docs.google.com/document/d/" + documentId + "/edit" };
+  if (!text) return receipt;
+
+  const url = base + "/" + documentId;
+  const requests = [
+    { insertText: { location: { index: 1 }, text } },
+    ...headings.map(({ startIndex, endIndex, style }) => ({
+      updateParagraphStyle: { range: { startIndex, endIndex }, paragraphStyle: { namedStyleType: style }, fields: "namedStyleType" },
+    })),
+  ];
+  const result = await proxy<{ documentId?: string; replies?: unknown[] }>("google-docs", url + ":batchUpdate", "POST", { requests });
+  if (result?.documentId !== documentId || result.replies?.length !== requests.length) {
+    throw new ProviderError(503, "Google Docs did not confirm the document content.");
+  }
+  type Paragraph = { elements?: { textRun?: { content?: string } }[]; paragraphStyle?: { namedStyleType?: string } };
+  const saved = await proxy<{ documentId?: string; body?: { content?: { paragraph?: Paragraph }[] } }>("google-docs", url, "GET");
+  const paragraphs = saved?.body?.content?.flatMap(row => row.paragraph ? [row.paragraph] : []) ?? [];
+  const actual = paragraphs.flatMap(p => p.elements?.map(e => e.textRun?.content ?? "") ?? []).join("");
+  if (saved?.documentId !== documentId || actual.replace(/\n$/, "") !== text ||
+      headings.some(h => paragraphs[h.line]?.paragraphStyle?.namedStyleType !== h.style)) {
+    throw new ProviderError(503, "Could not verify the document text and headings.");
+  }
+  return { ...receipt, verified: true };
+}

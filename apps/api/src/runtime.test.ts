@@ -882,3 +882,102 @@ test("pending approval expires, fails host, completes queued chat, and rejects l
   const untouched = await reader.requireAccount("fixture-bob", approvalGate.connectionId);
   expect(untouched.notionBlocks ?? []).toEqual([]);
 }, 15_000);
+
+test("Bedrock chat plans future GitHub issues across turns without staging a one-off write", async () => {
+  process.env.LOOMY_MODEL_PROVIDER = "bedrock";
+  const model = vi.spyOn(pi, "runPiTurn").mockImplementation(async hooks => {
+    await hooks.append("Ordinary chat");
+    return "completed";
+  });
+  try {
+    const bot = await parsed<Bot>(await request("bots", "POST", { name: "Plan a workflow" }));
+    const path = "bots/" + bot.id;
+    const send = async (prompt: string) => {
+      const run = await parsed<Run>(await request(path + "/runs", "POST", { prompt }));
+      const journal = await events(await request(path + "/runs/" + run.id + "/events"));
+      expect(journal.at(-1)).toMatchObject({ type: "status", status: "completed" });
+      expect(journal.some(e => e.type === "approval")).toBe(false);
+      return journal.filter(e => e.type === "text").map(e => e.text).join("");
+    };
+    expect(await send("Create a new workflow that creates a Google Doc with headings.")).toMatch(/trigger|start/i);
+    expect(await send("connect to github")).toMatch(/GitHub/i);
+    expect(await send("github to doc")).toMatch(/issue/i);
+    expect(await send("upcoming issue not present issue")).toMatch(/repository/i);
+    const drafts = await parsed<import("@loomy/contracts").WorkflowSnapshot[]>(await request(path + "/workflows"));
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0].workflow.status).toBe("draft");
+    expect(drafts[0].missingInputs?.join(" ")).toMatch(/repository/i);
+    expect(drafts[0].version.nodes.map(n => n.capability)).not.toContain("github.issue.create");
+    expect(await send("https://github.com/acme/loomy")).toMatch(/acme\/loomy/);
+    const saved = await parsed<import("@loomy/contracts").WorkflowSnapshot[]>(await request(path + "/workflows"));
+    expect(saved).toHaveLength(1);
+    expect(saved[0].workflow).toMatchObject({ id: drafts[0].workflow.id, currentVersion: 2, status: "draft" });
+    expect(saved[0].version.nodes.find(n => n.kind === "trigger")?.config.repo).toBe("acme/loomy");
+    expect(saved[0].version.nodes.find(n => n.app === "google-docs")?.capability).toBe("docs.create");
+    expect(await parsed(await request(path + "/schedules"))).toEqual([]);
+    expect(model).not.toHaveBeenCalled();
+    expect(await send("How do GitHub issues work?")).toBe("Ordinary chat");
+    expect(model).toHaveBeenCalledOnce();
+  } finally {
+    model.mockRestore();
+    process.env.LOOMY_MODEL_PROVIDER = "fixture";
+  }
+}, 20_000);
+
+test("a model-planned workflow can use the catalog, but cannot access one-off tools or silently schedule work", async () => {
+  process.env.LOOMY_MODEL_PROVIDER = "bedrock";
+  let planning = false;
+  const model = vi.spyOn(pi, "runPiTurn").mockImplementation(async hooks => {
+    planning = !!hooks.workflows?.planning && !hooks.mail && !hooks.capabilities;
+    if (hooks.run.prompt.includes("no tool")) {
+      await hooks.append("I have created and activated the workflow.");
+      return "completed";
+    }
+    await hooks.schedule('/schedule create {"cron":"* * * * *","timezone":"UTC","prompt":"Not authorized"}');
+    const recipe = { name: "Find a file and post it", steps: [
+      { capability: "drive.search", inputs: [{ field: "query", value: "brief" }] },
+      { capability: "slack.message.post", inputs: [{ field: "channel", value: "C123456" }, { field: "text", value: "{{step1.files.0.name}}" }] },
+    ] };
+    await hooks.workflows!.build(recipe);
+    await hooks.workflows!.build(recipe);
+    await hooks.append("Draft ready.");
+    return "completed";
+  });
+  try {
+    const bot = await parsed<Bot>(await request("bots", "POST", { name: "Structured workflow" }));
+    const path = "bots/" + bot.id;
+    const host = await parsed<Run>(await request(path + "/runs", "POST", { prompt: "Build a workflow to send the first Drive match for brief to Slack C123456" }));
+    const journal = await events(await request(path + "/runs/" + host.id + "/events"));
+    expect(planning).toBe(true);
+    expect(journal.filter(e => e.type === "workflow")).toHaveLength(1);
+    expect(journal.some(e => e.type === "approval")).toBe(false);
+    expect(await parsed(await request(path + "/schedules"))).toEqual([]);
+    expect(await parsed(await request(path + "/workflows"))).toMatchObject([{
+      workflow: { status: "draft" },
+      version: { nodes: [{ kind: "trigger" }, { capability: "drive.search" }, { kind: "approval" }, { capability: "slack.message.post" }] },
+    }]);
+    const skipped = await parsed<Run>(await request(path + "/runs", "POST", { prompt: "Build another workflow with no tool" }));
+    const log = await events(await request(path + "/runs/" + skipped.id + "/events"));
+    expect(log.filter(e => e.type === "text")).toMatchObject([{ text: expect.stringContaining("No workflow was saved") }]);
+    expect(log.some(e => e.type === "workflow")).toBe(false);
+  } finally { model.mockRestore(); process.env.LOOMY_MODEL_PROVIDER = "fixture"; }
+});
+
+test("GitHub workflow checks require activation and a repository and never act on existing issues", async () => {
+  const bot = await parsed<Bot>(await request("bots", "POST", { name: "Future events" }));
+  const path = "bots/" + bot.id;
+  for (const app of ["github", "google-docs"]) await parsed(await request("connections/connect", "POST", { app }));
+  const host = await parsed<Run>(await request(path + "/runs", "POST", { prompt: "Create a workflow to watch new GitHub issues in acme/loomy and create a Google Doc" }));
+  const draft = (await events(await request(path + "/runs/" + host.id + "/events"))).find(e => e.type === "workflow");
+  if (!draft || draft.type !== "workflow") throw new Error("Missing draft");
+  const url = path + "/workflows/" + draft.workflow.workflow.id;
+  expect((await request(url + "/run", "POST", { version: 1 })).status).toBe(409);
+  await parsed(await request(url + "/resume", "POST"));
+  expect(await parsed(await request(path + "/schedules"))).toMatchObject([{ cron: "*/15 * * * *", enabled: true, workflowVersion: 1 }]);
+  const check = await parsed<Run>(await request(url + "/run", "POST", { version: 1 }));
+  const journal = await events(await request(path + "/runs/" + check.id + "/events"));
+  expect(journal.find(e => e.type === "text")).toMatchObject({ text: expect.stringContaining("No new GitHub issues") });
+  expect(journal.some(e => e.type === "approval")).toBe(false);
+  await parsed(await request(url + "/pause", "POST"));
+  expect((await request(url + "/run", "POST", { version: 1 })).status).toBe(409);
+});

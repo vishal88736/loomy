@@ -6,6 +6,14 @@ import type { ActionApproval, AppId, ApprovalBinding, CapabilityId } from "@loom
 import { APP_BY_ID, CAPABILITY_BY_ID, isGitHubRepository } from "@loomy/contracts/apps";
 import { hashPayload, ProviderError, type ConnectionService } from "@loomy/providers";
 
+/** Only link to a provider-confirmed document ID. Never render an arbitrary URL from a tool. */
+export function documentReceipt(capability: CapabilityId | undefined, result: unknown) {
+  if (capability !== "docs.create" || !result || typeof result !== "object" || "demo" in result) return "";
+  const id = "documentId" in result && result.documentId;
+  return typeof id === "string" && /^[a-zA-Z0-9_-]{1,256}$/.test(id)
+    ? "\n\n[Open Google Doc](https://docs.google.com/document/d/" + id + "/edit)" : "";
+}
+
 export type BoundWriteRequest = {
   ownerId: string;
   runId: string;
@@ -193,11 +201,11 @@ export function installCapabilityTools(registry: ReturnType<typeof createRegistr
       }),
       defineTool({
         name: "docs_request_create",
-        description: "Stage an approval-gated Google Doc creation.",
-        parameters: obj({ title: str({ minLength: 1, maxLength: 200 }) }),
+        description: "Propose one Google Doc. Include the requested body in text and prefix headings with # or ##. Use workflow_build for workflows.",
+        parameters: obj({ title: str({ minLength: 1, maxLength: 200 }), text: opt(str({ minLength: 1, maxLength: 4000 })) }),
         replay: "safe",
-        execute: async ({ title }) => ({
-          output: [{ type: "text" as const, text: await bridge.requestWrite("google-docs", "docs.create", "new", { title }, `Create Google Doc: ${title}`, title) }],
+        execute: async ({ title, text }) => ({
+          output: [{ type: "text" as const, text: await bridge.requestWrite("google-docs", "docs.create", "new", { title, ...(text ? { text } : {}) }, `Create Google Doc: ${title}`, text ?? title) }],
         }),
       }),
     );

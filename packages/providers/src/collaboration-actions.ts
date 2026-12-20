@@ -313,3 +313,37 @@ export async function collaborationActions(
     }
   }
 }
+
+/** GitHub's since filter includes edited issues and pull requests. Enforce the creation window locally. */
+export async function listNewIssues(proxy: AdapterProxy, repo: string, after: number, through: number) {
+  if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(through) || through < after) {
+    throw new ProviderError(400, "Invalid GitHub issue window.");
+  }
+  const issues: import("@loomy/contracts/workflow").IssueEvent[] = [];
+  const params = new URLSearchParams({
+    state: "all", sort: "created", direction: "desc", per_page: "100",
+    since: new Date(Math.max(0, after - 1000)).toISOString().replace(/\.\d{3}Z$/, "Z"),
+  });
+  type Row = { number: number; created_at: string; title: string; body?: string | null; pull_request?: unknown };
+  for (let page = 1; page <= 5; page++) {
+    params.set("page", String(page));
+    const rows = await proxy<Row[]>("github", "https://api.github.com/repos/" + repo + "/issues?" + params, "GET");
+    if (!Array.isArray(rows)) throw new ProviderError(503, "GitHub returned an invalid issue list.");
+    for (const item of rows) {
+      const created = Date.parse(item?.created_at);
+      if (!Number.isFinite(created) || !Number.isSafeInteger(item.number) || item.number <= 0 || typeof item.title !== "string") {
+        throw new ProviderError(503, "GitHub returned incomplete issue details.");
+      }
+      if (item.pull_request || created <= after || created > through) continue;
+      issues.push({
+        repo, number: item.number, createdAt: item.created_at,
+        title: item.title.replace(/[\r\n]+/g, " ").slice(0, 160),
+        body: (typeof item.body === "string" && item.body.trim() ? item.body.trim().slice(0, 3000) : "No description provided."),
+        url: "https://github.com/" + repo + "/issues/" + item.number,
+      });
+    }
+    if (rows.length < 100 || Date.parse(rows[rows.length - 1].created_at) <= after) return issues.reverse();
+  }
+  // Never advance a checkpoint when the complete interval could not be read.
+  throw new ProviderError(409, "Too many new GitHub issues to process safely. Check the repository and poll interval.");
+}

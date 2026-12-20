@@ -326,3 +326,33 @@ test("empty provider receipts never confirm Sheets or Notion writes", async () =
     }
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
+
+test("Docs creation writes the approved body with real paragraph headings and verifies the saved document", async () => {
+  const calls: { url: string; method: string; body: unknown }[] = [];
+  const service = new ConnectionService(new FixtureStore(tmpdir()), {
+    proxy: async (_owner, _id, _app, url, method, body) => {
+      calls.push({ url, method, body });
+      if (method === "GET") return { documentId: "doc_123", body: { content: [
+        { paragraph: { paragraphStyle: { namedStyleType: "HEADING_1" }, elements: [{ textRun: { content: "Issue\n" } }] } },
+        { paragraph: { elements: [{ textRun: { content: "🍀 Details\n" } }] } },
+        { paragraph: { paragraphStyle: { namedStyleType: "HEADING_2" }, elements: [{ textRun: { content: "Source\n" } }] } },
+        { paragraph: { elements: [{ textRun: { content: "Link\n" } }] } },
+      ] } } as never;
+      if (url.includes(":batchUpdate")) return { documentId: "doc_123", replies: [{}, {}, {}] } as never;
+      return { documentId: "doc_123" } as never;
+    },
+    startConnection: async () => { throw new Error("unused"); },
+    read: async () => [], status: async () => "connected", revoke: async () => {}, createDraft: async () => {},
+  });
+  const result = await invokeAdapter(service, "owner", {
+    connection: { id: "a", app: "google-docs", status: "connected" }, providerAccountId: "ca_test", drafts: [], pending: [],
+  }, "docs.create", { title: "New issue", text: "# Issue\n🍀 Details\n## Source\nLink" });
+  assert.deepEqual(calls.map(c => c.method), ["POST", "POST", "GET"]);
+  assert.deepEqual(calls[0].body, { title: "New issue" });
+  assert.match(calls[1].url, /doc_123:batchUpdate$/);
+  const { requests } = calls[1].body as { requests: { insertText?: { text: string }; updateParagraphStyle?: { range: { startIndex: number }; paragraphStyle: { namedStyleType: string } } }[] };
+  assert.equal(requests[0].insertText?.text, "Issue\n🍀 Details\nSource\nLink");
+  assert.equal(requests[1].updateParagraphStyle?.paragraphStyle.namedStyleType, "HEADING_1");
+  assert.equal(requests[2].updateParagraphStyle?.range.startIndex, 1 + "Issue\n🍀 Details\n".length);
+  assert.equal((result as { verified: boolean }).verified, true);
+});
