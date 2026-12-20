@@ -26,27 +26,35 @@ Status legend:
 - Note: Loomy exposes `photos_open_picker` and `photos_get_selection` via adapters and registered tools, plus a web Photos Picker handoff/polling/cancel/expiry/selection panel (`apps/web/src/components/photos-picker.tsx`) backed by owner-scoped routes under `/api/loomy/connections/:id/photos/sessions`. Verified locally against fixture and mock REST contracts; live Google Photos Picker API verification remains blocked in R2.
 - References: [Photos Library list guide](https://developers.google.com/photos/library/guides/list) · [Photos Picker get started](https://developers.google.com/photos/picker/guides/get-started).
 
-## Core 15-app operation inventory (C5 / F09)
+## Core 15-app operation inventory
 
-All 15 real apps are registered in `@loomy/contracts/apps`, implemented in `packages/providers/src/adapters.ts`, and wired to typed tools (`apps/api/src/tools.ts`, Gmail in `apps/api/src/pi.ts`) and workflow DAG execution (`apps/api/src/workflows.ts`). Live external verification is **blocked** pending `COMPOSIO_API_KEY`, dedicated test accounts, and OAuth verification.
+New Google grants use [direct consent](../deploy/README.md#direct-google-app-connections). Composio handles Slack, GitHub, Notion and legacy brokered accounts. The toolkit column identifies compatibility with the broker. Grants made before these operations were introduced may need reconnection.
+
+- Drive file creation and rename use `drive.file`. Search results may include files the app cannot rename.
+- Photos uses Picker for selection. The only supported Library requests are [creating an album](https://developers.google.com/photos/library/reference/rest/v1/albums/create) and [changing the title of an app-created album](https://developers.google.com/photos/library/reference/rest/v1/albums/patch). These require `photoslibrary.appendonly` and `photoslibrary.edit.appcreateddata`.
+- Contacts needs `contacts`, Forms needs `forms.body` and Google Chat edits need [chat.messages](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages/patch). Enable the respective APIs and grant consent before running these operations.
+- [Gmail edits](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.drafts/update) replace an unsent draft with the specified recipient, subject and body. No message is sent. [Meet changes](https://developers.google.com/workspace/meet/api/reference/rest/v2/spaces/patch) apply to app-created spaces. Use `TRUSTED` or `RESTRICTED`.
+- Edits target specific resources. Supply identifiers such as a spreadsheet ID and single cell, message timestamp or paragraph block ID. Slides replaces all exact matches. Docs appends text. Notion replaces the paragraph contents. Confirm the target and payload before approving.
+
+The [catalog](../packages/contracts/src/apps.ts) defines 47 operations for 15 apps. Use **Add app action** to create a branch from the workflow trigger. Each write or edit gets its own approval. The **App operation** menu switches between actions of the same kind. Changing the operation clears its fields. The tests use mocked accounts. Live checks require authorized resources and provider consent.
 
 | App | Toolkit | Capabilities & tools | Fixture / Mocked REST | Live status |
 | --- | --- | --- | --- | --- |
-| Gmail | `gmail` | `gmail.read` (`gmail_read_inbox`), `gmail.draft.create` (`gmail_request_draft`, approval) | verified (mocked) | blocked (R2) |
-| Google Drive | `googledrive` | `drive.search` (`drive_search_files`) | verified (mocked) | blocked (R2) |
-| Google Docs | `googledocs` | `docs.read` (`docs_read_document`), `docs.create` (`docs_request_create`, approval) | verified (mocked) | blocked (R2) |
-| Google Sheets | `googlesheets` | `sheets.read` (`sheets_read_range`), `sheets.append` (`sheets_request_append`, approval) | verified (mocked) | blocked (R2) |
-| Google Slides | `googleslides` | `slides.read` (`slides_read_presentation`), `slides.create` (`slides_request_create`, approval) | verified (mocked) | blocked (R2) |
-| Google Calendar | `googlecalendar` | `calendar.list` (`calendar_list_events`), `calendar.create` (`calendar_request_event`, approval) | verified (mocked) | blocked (R2) |
-| Google Meet | `googlemeet` | `meet.create` (`meet_request_space`, approval + read-back) | verified (mocked) | blocked (Workspace + R2) |
-| Google Photos | `googlephotos` | `photos.pick` (`photos_open_picker`), `photos.get_selection` (`photos_get_selection`), web Picker UI (`photos-picker.tsx`) | verified (mocked; handoff, polling, cancel, expiry, selection UI) | blocked (R2) |
-| Google Tasks | `googletasks` | `tasks.list` (`tasks_list`), `tasks.create` (`tasks_request_create`, approval) | verified (mocked) | blocked (R2) |
-| Google Contacts | `googlecontacts` | `contacts.search` (`contacts_search`) | verified (mocked) | blocked (R2) |
-| Google Forms | `googleforms` | `forms.read` (`forms_read`), `forms.summarize` (`forms_summarize`, aggregates answer text) | verified (mocked) | blocked (R2) |
-| Google Chat | `google_chat` | `chat.spaces.list` (`chat_list_spaces`), `chat.message.create` (`chat_request_message`, approval) | verified (mocked) | blocked (Workspace + R2) |
-| Slack | `slack` | `slack.thread.read` (`slack_read_thread`), `slack.message.post` (`slack_request_post`, approval) | verified (mocked) | blocked (R2) |
-| GitHub | `github` | `github.issues.list` (`github_list_issues`), `github.issue.create` (`github_request_issue`, approval) | verified (mocked) | blocked (R2) |
-| Notion | `notion` | `notion.pages.search` (`notion_search_pages`), `notion.blocks.append` (`notion_request_append`, approval) | verified (mocked) | blocked (R2) |
+| Gmail | `gmail` | `gmail.read` (`gmail_read_inbox`), `gmail.draft.create` (`gmail_request_draft`, approval), `gmail.draft.update` (`gmail_draft_update`, approval) | verified (mocked) | blocked (R2) |
+| Google Drive | `googledrive` | `drive.search` (`drive_search_files`), `drive.create` (`drive_create`, approval), `drive.update` (`drive_update`, approval) | verified (mocked) | blocked (R2) |
+| Google Docs | `googledocs` | `docs.read` (`docs_read_document`), `docs.create` (`docs_request_create`, approval), `docs.update` (`docs_update`, approval) | verified (mocked) | blocked (R2) |
+| Google Sheets | `googlesheets` | `sheets.read` (`sheets_read_range`), `sheets.append` (`sheets_request_append`, approval), `sheets.update` (`sheets_update`, approval) | verified (mocked) | blocked (R2) |
+| Google Slides | `googleslides` | `slides.read` (`slides_read_presentation`), `slides.create` (`slides_request_create`, approval), `slides.update` (`slides_update`, approval) | verified (mocked) | blocked (R2) |
+| Google Calendar | `googlecalendar` | `calendar.list` (`calendar_list_events`), `calendar.create` (`calendar_request_event`, approval), `calendar.update` (`calendar_update`, approval) | verified (mocked) | blocked (R2) |
+| Google Meet | `googlemeet` | `meet.create` (`meet_request_space`, approval + read-back), `meet.read` (`meet_read`), `meet.update` (`meet_update`, approval) | verified (mocked) | blocked (Workspace + R2) |
+| Google Photos | `googlephotos` | `photos.pick` (`photos_open_picker`), `photos.get_selection` (`photos_get_selection`), web Picker UI (`photos-picker.tsx`), `photos.album.create` (`photos_album_create`, approval), `photos.album.update` (`photos_album_update`, approval) | verified (mocked; handoff, polling, cancel, expiry, selection UI) | blocked (R2) |
+| Google Tasks | `googletasks` | `tasks.list` (`tasks_list`), `tasks.create` (`tasks_request_create`, approval), `tasks.update` (`tasks_update`, approval) | verified (mocked) | blocked (R2) |
+| Google Contacts | `googlecontacts` | `contacts.search` (`contacts_search`), `contacts.create` (`contacts_create`, approval), `contacts.update` (`contacts_update`, approval) | verified (mocked) | blocked (R2) |
+| Google Forms | `googleforms` | `forms.read` (`forms_read`), `forms.summarize` (`forms_summarize`, aggregates answer text), `forms.create` (`forms_create`, approval), `forms.update` (`forms_update`, approval) | verified (mocked) | blocked (R2) |
+| Google Chat | `google_chat` | `chat.spaces.list` (`chat_list_spaces`), `chat.message.create` (`chat_request_message`, approval), `chat.message.update` (`chat_message_update`, approval) | verified (mocked) | blocked (Workspace + R2) |
+| Slack | `slack` | `slack.thread.read` (`slack_read_thread`), `slack.message.post` (`slack_request_post`, approval), `slack.message.update` (`slack_message_update`, approval) | verified (mocked) | blocked (R2) |
+| GitHub | `github` | `github.issues.list` (`github_list_issues`), `github.issue.create` (`github_request_issue`, approval), `github.issue.update` (`github_issue_update`, approval) | verified (mocked) | blocked (R2) |
+| Notion | `notion` | `notion.pages.search` (`notion_search_pages`), `notion.blocks.append` (`notion_request_append`, approval), `notion.block.update` (`notion_block_update`, approval) | verified (mocked) | blocked (R2) |
 
 ## Workspace-only caveats in C5
 
