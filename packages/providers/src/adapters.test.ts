@@ -292,3 +292,18 @@ test("F09: forms.summarize aggregates actual response answers instead of returni
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("empty provider receipts never confirm Sheets or Notion writes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "loomy-write-"));
+  try {
+    for (const app of ["google-sheets", "notion"] as const) {
+      const write = cases.find(item => item.app === app)!.writeCap!;
+      for (const data of [{}, {results:[], updates:{updatedRows:0}}]) {
+        const broker = new ComposioClient("test", async () => Response.json({status:200, data}));
+        const service = new ConnectionService(new FixtureStore(dir), broker);
+        const account = {connection:{app,id:"conn",status:"connected" as const},providerAccountId:"id",drafts:[],pending:[]};
+        await assert.rejects(invokeAdapter(service,"user",account,write.capability,write.args),status(503));
+      }
+    }
+  } finally { await rm(dir,{recursive:true,force:true}); }
+});

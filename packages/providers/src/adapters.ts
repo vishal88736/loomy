@@ -152,7 +152,8 @@ export async function invokeAdapter(
         "POST",
         { values: [values] },
       );
-      return { spreadsheetId: sheetId, updatedRange: res.updates?.updatedRange ?? range, updatedRows: res.updates?.updatedRows ?? 1 };
+      if (res.updates?.updatedRows !== 1 || !res.updates.updatedRange) throw new ProviderError(503, "Sheets did not confirm the appended row");
+      return { spreadsheetId: sheetId, updatedRange: res.updates.updatedRange, updatedRows: res.updates.updatedRows };
     }
 
     case "slides.read": {
@@ -469,7 +470,8 @@ export async function invokeAdapter(
         },
         { "Notion-Version": "2022-06-28" },
       );
-      return { pageId, appended: (res.results ?? []).length || 1 };
+      if (res.results?.length !== 1 || !res.results[0]?.id) throw new ProviderError(503, "Notion did not confirm the appended block");
+      return { pageId, appended: res.results.length };
     }
   }
 }
