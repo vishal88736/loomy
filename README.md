@@ -1,35 +1,162 @@
 # Loomy
 
-Loomy is an open source Grok Bot / Muse alternative built on [Rivet](https://rivet.dev/) Actors.
+**An open-source personal AI assistant that keeps working in the background — even after you close the app.**
+
+Built on [Rivet](https://rivet.dev/) Actors, Pi Durable, Next.js 16, and AWS.
+
+**Live pilot:** [d20wvis3736tfa.cloudfront.net](https://d20wvis3736tfa.cloudfront.net)
+
+[Features](#features) · [Architecture](#architecture--data-flow) · [AWS Stack](#how-aws-is-used) · [Connected Apps](#connected-apps-15-apps--47-operations) · [Quick Start](#quick-start) · [Testing](#testing--verification) · [Deployment](#deployment--cicd) · [Docs](#documentation)
+
+---
+
+## Overview
+
+Most AI chatbots lose momentum the moment you refresh or close the tab. Loomy runs each user's bots as durable Actors backed by persistent SQLite and object storage, so tasks, streams, schedules, and approvals survive disconnects, sleeps, and restarts.
+
+- **Human-in-the-loop by default:** Every mutating external action requires an explicit approval bound to the exact owner, connection, destination, and payload hash.
+- **Separate sign-in and app consent:** Signing in with Google establishes your Loomy identity only. Google apps use incremental direct OAuth with PKCE; Slack, GitHub, Notion, and legacy accounts use Composio.
+- **Honest verification:** Automated checks cover fixture/mocked REST contracts alongside targeted live production verification recorded in [docs/live-acceptance.md](docs/live-acceptance.md).
+
+---
 
 ## Features
 
-- Create bots with their own instructions, chat history, and schedules.
-- Attach, paste or drop up to 10 JPEG, PNG or WebP images per message (5 MB each). Chat keeps private, resized copies for follow-ups.
-- Read streaming replies with Markdown, including links, lists, tables, and code.
-- Search the public web and get links to sources when Tavily is configured.
-- Ask a bot to schedule work in chat. Pause or resume it from the schedule panel.
-- New Google accounts can use [direct Google consent](deploy/README.md#direct-google-app-connections). Slack, GitHub, Notion and existing brokered accounts continue through Composio.
-- Connect 15 supported app integrations (Gmail, Google Drive, Docs, Sheets, Slides, Calendar, Meet, Photos via Picker and app-created albums, Tasks, Contacts, Forms, Chat, Slack, GitHub, and Notion) when `LOOMY_TOOL_PROVIDER=composio` and `COMPOSIO_API_KEY` are configured on the server, or use demo adapters in fixture mode. All mutating actions require explicit approval in Loomy. Current automated checks cover fixture and mocked REST contracts only (live OAuth/API verification remains pending). See [Google service coverage](docs/google-service-coverage.md) for Workspace requirements, Picker UI status, and excluded APIs (such as Google Keep).
-- Watch a browser session, take control, and view screenshots or replays.
-- Reopen chat to see updates from runs that kept going in the background.
-- Install Loomy as a web app and turn on private notifications per device.
+### Bots & Durable Chat
+- Create multiple bots with custom instructions, isolated transcripts, schedules, and animated avatars (custom shapes, colors, and `flat` / `fluffy` / `glass` materials).
+- Stream Markdown replies (links, lists, tables, code) over SSE with `Last-Event-ID` cursor replay and bounded JSON snapshot fallback on stalled streams.
+- Attach, paste, or drop up to **10 JPEG, PNG, or WebP images** per message (5 MB each), stored privately and resized for follow-ups.
+- Use **voice dictation** (up to 30 seconds) via Sarvam Dictate — editable before sending, audio never persisted.
+- Search the public web with cited source links via **Tavily**.
+- Pause on structured clarifying questions (`ask_user_question`) or approval cards without losing turn state.
 
-## Data flow
+### Visual Multi-Node Workflows
+- Describe recurring automation in plain English (e.g., *"Every weekday at 9 AM Asia/Kolkata, get today's Calendar meetings, find meeting notes files in Drive, summarize them, and ask me before posting to Slack"*).
+- View, zoom, edit, connect, and disconnect typed DAG nodes inline in chat — with cycle detection, missing-connection alerts, and versioned snapshots (`v1`, `v2`, `v3`).
+- Gate every write or edit behind its own approval card displaying upstream outputs and target destination before execution.
+- Switch seamlessly to a keyboard-accessible ordered step list on mobile screens.
+
+### Scheduling & Background Runs
+- Create, pause, resume, update, and inspect recurring timezone-aware schedules through chat and the schedule panel.
+- Execute schedules via native Rivet Actor cron with durable occurrence deduplication so duplicate wake-ups never trigger duplicate runs or writes.
+- Pin scheduled workflows to immutable versions and pause execution cleanly when app authorization is revoked.
+
+### Browser Automation & Takeover
+- Drive real Chromium locally (fixture mode) or **Amazon Bedrock AgentCore Browser** in production (`ap-south-1`).
+- Watch live automation, pause and **take control** (60-second signed DCV Live View URL) to sign in interactively, save the per-owner browser profile, and hand control back.
+- Capture private PNG screenshots and replay owner-scoped native `rrweb` recordings (filtering out console/network plugin events before rendering in an isolated viewer).
+
+### Installable Web App & Web Push
+- Install on desktop or mobile (including iOS 16.4+ Add to Home Screen).
+- Receive generic, content-free push notifications for replies, questions, approvals, scheduled results, and interrupted tasks — clicking opens the relevant bot directly.
+
+---
+
+## Architecture & Data Flow
 
 ![Loomy data flow from CloudFront through Caddy, the API and Rivet to Bedrock, connected apps and storage](docs/chat-data-flow.svg)
 
 [Open full size](docs/chat-data-flow.svg) · [Edit in Excalidraw](docs/chat-data-flow.excalidraw)
 
-CloudFront terminates HTTPS and forwards requests to Caddy over HTTP on port 80. Cognito handles sign-in and DynamoDB stores user records. The API streams run events back to the browser. Rivet manages durable actor state and wakes scheduled work. Bedrock handles chat. Setting `SARVAM_DICTATION_API_KEY` enables voice input independently of the chat model, and `TAVILY_API_KEY` enables web search.
+### Request & Execution Flow
+1. **Edge & Routing:** CloudFront terminates HTTPS and forwards traffic over HTTP port 80 to Caddy, which routes `/api/loomy/*` (including unbuffered SSE streams) to the TypeScript API and everything else to Next.js 16.
+2. **Auth & Quotas:** AWS Cognito handles Google OAuth sign-in and issues JWTs (with optional Supabase or local fixture auth modes). DynamoDB (`loomy-pilot-users`) maps each user to a stable Loomy `ownerId` and weekly token allowance (`unlimited` or numeric cap).
+3. **Durable Execution:** Each user owns a Rivet Actor (`RivetKit 3.1.1`) backed by Actor SQLite, local EBS logs, and private versioned S3 cold storage. Pi Durable (`1.7.0`) orchestrates streaming turns, tools, and approvals inside the Actor.
+4. **Models & Tools:** Amazon Bedrock Nova Lite powers chat via IAM `HostRole` (Sarvam GLM 5.3 Flash is selectable via `LOOMY_MODEL_PROVIDER=sarvam`). `SARVAM_DICTATION_API_KEY` enables voice input independently of the chat model, and `TAVILY_API_KEY` enables cited web search.
+5. **Connected Apps:** Direct Google OAuth (`PKCE S256`, AES-256-GCM encrypted token storage) serves new Google app connections at `/api/loomy/connections/google/callback`. Composio v3.1 serves Slack, GitHub, Notion, and legacy brokered accounts.
+6. **Browser & Recordings:** AgentCore Browser runs isolated Chromium sessions with saved per-owner profiles, signed Live View URLs, private S3 screenshots (`loomy/artifacts/`), and native recordings (`loomy/recordings/`).
 
-Signing in with Google does not grant access to Google apps. New connections need [direct OAuth setup](deploy/README.md#direct-google-app-connections) and separate consent. Live verification still requires registering the callback and connecting a test account. Composio continues to serve Slack, GitHub, Notion and existing brokered accounts.
+See [deploy/compose.production.yaml](deploy/compose.production.yaml), [infra/pilot.yaml](infra/pilot.yaml), and [apps/api/src/server.ts](apps/api/src/server.ts) for the exact runtime configuration.
 
-See the [production services](deploy/compose.production.yaml), [pilot infrastructure](infra/pilot.yaml) and [API configuration](apps/api/src/server.ts).
+---
 
-## Run locally
+## Tech Stack
 
-Use Node.js 24 and pnpm 11.25.0.
+| Layer | Technologies |
+| --- | --- |
+| **Web Frontend** | Next.js 16 (App Router, Turbopack), React 19, TypeScript, Tailwind CSS 4, Streamdown, `open-bot-avatar`, `@rrweb/replay` |
+| **API & Agent Runtime** | Node.js 24, TypeScript, Rivet Actors (`RivetKit 3.1.1`), Pi Durable (`1.7.0`), Zod, `cron-parser`, `web-push` |
+| **Models & AI Services** | Amazon Bedrock Nova Lite (`apac.amazon.nova-lite-v1:0`), Sarvam GLM 5.3 Flash (optional chat), Sarvam Dictate (voice), Tavily (web search) |
+| **Integrations & Browser** | Direct Google OAuth 2.0 (PKCE + AES-256-GCM), Composio v3.1 Proxy, Playwright, Amazon Bedrock AgentCore Browser + DCV Web Client |
+| **Auth & Data** | AWS Cognito + DynamoDB (production), Supabase Auth (optional dev/OAuth), local fixture auth (credential-free dev/CI) |
+| **Infrastructure & CI/CD** | Docker Compose, Caddy, CloudFormation (`infra/pilot.yaml`, `infra/deploy.yaml`), GitHub Actions with OIDC |
+
+---
+
+## How AWS Is Used
+
+Production runs in **`ap-south-1` (Mumbai)** with keyless IAM roles — no static AWS keys in the runtime:
+
+| AWS Service | Role in Loomy |
+| --- | --- |
+| **Amazon Bedrock** | Streaming chat & tool calling (`apac.amazon.nova-lite-v1:0`) via EC2 IAM `HostRole`. |
+| **AgentCore Browser** | Managed Chromium automation, 60s signed DCV Live View, saved profiles, and S3 session recordings. |
+| **Amazon Cognito** | Google OAuth sign-in, hosted domain callback, and JWT verification. |
+| **Amazon DynamoDB** | User registry (`loomy-pilot-users`), stable `ownerId` mapping, and `unlimited` / weekly quota limits. |
+| **CloudFront + EC2 + EBS** | HTTPS edge termination forwarding to Caddy, Docker Compose, and encrypted gp3 EBS state (`/srv/loomy/state`). |
+| **Amazon S3** | Private versioned Rivet object storage, browser screenshots, recordings, and deploy status marker. |
+| **Secrets Manager** | Runtime secret injection rendered into mode-`0600` tmpfs `/run/loomy/deploy.env` on every rollout. |
+| **CloudWatch + SSM + IAM OIDC** | Centralized container logs, remote operations, and keyless GitHub Actions deployment with automatic rollback. |
+
+---
+
+## Connected Apps (15 Apps · 47 Operations)
+
+The shared catalog in [packages/contracts/src/apps.ts](packages/contracts/src/apps.ts) defines **47 operations across 15 integrations**. All write and edit operations require explicit user approval before execution.
+
+| App | Auth Path | Operations | Live Verification Status |
+| --- | --- | --- | --- |
+| **Gmail** | Direct Google OAuth / Composio (legacy) | `gmail.read`, `gmail.draft.create`, `gmail.draft.update` | **Live verified** (read, deny, dedup approve, edit, read-back, expiry `409`, isolation) |
+| **Notion** | Composio v3.1 | `notion.pages.search`, `notion.blocks.append`, `notion.block.update` | **Live verified** (search, deny, dedup approve, edit, read-back, revoked `409`, isolation) |
+| **Google Drive** | Direct Google OAuth | `drive.search`, `drive.create`, `drive.update` | OAuth `302 OK`; live consent & writes pending |
+| **Google Docs** | Direct Google OAuth | `docs.read`, `docs.create`, `docs.update` | OAuth `302 OK`; live consent & writes pending |
+| **Google Sheets** | Direct Google OAuth | `sheets.read`, `sheets.append`, `sheets.update` | OAuth `302 OK`; live consent & writes pending |
+| **Google Slides** | Direct Google OAuth | `slides.read`, `slides.create`, `slides.update` | OAuth `302 OK`; live consent & writes pending |
+| **Google Calendar** | Direct Google OAuth | `calendar.list`, `calendar.create`, `calendar.update` | OAuth `302 OK`; live consent & writes pending |
+| **Google Meet** | Direct Google OAuth *(Workspace)* | `meet.read`, `meet.create`, `meet.update` | OAuth `302 OK`; Workspace consent & writes pending |
+| **Google Photos** | Direct Google OAuth (Picker + app albums) | `photos.pick`, `photos.get_selection`, `photos.album.create`, `photos.album.update` | OAuth `302 OK`; live Picker & album checks pending |
+| **Google Tasks** | Direct Google OAuth | `tasks.list`, `tasks.create`, `tasks.update` | OAuth `302 OK`; live consent & writes pending |
+| **Google Contacts** | Direct Google OAuth | `contacts.search`, `contacts.create`, `contacts.update` | OAuth `302 OK`; live consent & writes pending |
+| **Google Forms** | Direct Google OAuth | `forms.read`, `forms.summarize`, `forms.create`, `forms.update` | OAuth `302 OK`; live consent & writes pending |
+| **Google Chat** | Direct Google OAuth *(Workspace)* | `chat.spaces.list`, `chat.message.create`, `chat.message.update` | OAuth `302 OK`; Workspace consent & writes pending |
+| **Slack** | Composio v3.1 | `slack.thread.read`, `slack.message.post`, `slack.message.update` | Auth config & Connect Link verified; live consent pending |
+| **GitHub** | Composio v3.1 | `github.issues.list`, `github.issue.create`, `github.issue.update` | Auth config & Connect Link verified; live consent pending |
+
+See [docs/google-service-coverage.md](docs/google-service-coverage.md) for Workspace caveats, Google Photos Picker vs. retired Library listing scopes, and excluded Google APIs (e.g., Keep). Full live evidence lives in [docs/live-acceptance.md](docs/live-acceptance.md).
+
+---
+
+## Repository Structure
+
+```text
+loomy/
+├── apps/
+│   ├── api/                 # TypeScript API, Rivet Actors, Pi Durable, workflows, schedules, dictation, push
+│   └── web/                 # Next.js 16 web app, chat/workflow UI, DCV & replay viewers, Playwright E2E
+├── packages/
+│   ├── contracts/           # Shared types, 15-app/47-op catalog, workflow DAG schema & validation
+│   └── providers/           # Direct Google OAuth (PKCE), Composio v3.1 client, 15 adapters, AgentCore/local browser
+├── infra/
+│   ├── pilot.yaml           # CloudFormation: EC2, EBS, S3, Cognito, DynamoDB, CloudFront, AgentCore Browser
+│   └── deploy.yaml          # CloudFormation: GitHub OIDC deploy role, SSM rollout document
+├── deploy/                  # Docker Compose, Caddyfile, env renderer/validator, rollout & smoke scripts
+├── docs/                    # Architecture SVG/Excalidraw, coverage matrix, live acceptance ledger, review captures
+├── src/                     # Retained prototype tests
+├── .env.example             # Environment variable checklist (names and safe defaults only)
+├── PLAN.md                  # Phased implementation plan and design decisions
+└── tokens.css               # Shared design tokens (Brush / Doodle palettes)
+```
+
+---
+
+## Quick Start
+
+### Requirements
+- **Node.js `24.x`** (pinned `24.24.0` in CI)
+- **pnpm `11.25.0`**
+- **Chromium** (system `/usr/bin/chromium` or Playwright's bundled browser)
+
+### 1. Zero-credential local demo (fixture mode)
 
 ```sh
 pnpm install --frozen-lockfile
@@ -37,35 +164,108 @@ pnpm --filter @loomy/providers exec playwright install chromium
 pnpm dev:fixture
 ```
 
-- Open [localhost:3000](http://localhost:3000) and select **Get started**, then pick a test account. This mode uses demo data and needs no API keys.
-- For live development sign-in, export the Supabase settings from [.env.example](.env.example), use a pre-created email/password account, and run `pnpm dev`.
-- To use the live model, set `LOOMY_MODEL_PROVIDER=sarvam` and export `SARVAM_API_KEY`. See the [runtime notes](docs/runtime-gate.md) and [provider setup](packages/providers/README.md).
-- Set `LOOMY_WEEKLY_TOKEN_LIMIT` on the API to a positive integer (default 4,000,000) or `unlimited`. Each account has its own rolling seven-day allowance. Profile → Settings → Usage shows rounded percentages of the weekly allowance. Provider-reported input (including cached context) and output stay server-side. Tracking starts with new calls. Calls already underway can exceed the allowance, and interrupted calls without a usage report cannot be counted.
-- The composer mic records up to 30 seconds. Stop inserts editable text. Cancel before stopping to discard audio locally. In live mode the API forwards the clip to [Sarvam Dictate](https://docs.sarvam.ai/api-reference/dictate/clip) using the server-side dictation key. Loomy does not persist audio or start a chat turn. Fixture mode returns a fixed transcript.
-- Finished dictation counts toward the active bot’s weekly usage even if the draft is never sent. Convert provider-reported seconds to input equivalents using [Sarvam pay-as-you-go rates](https://docs.sarvam.ai/api/getting-started/pricing) of ₹0.50/minute and ₹13.50/million GLM 5.3 Flash input tokens, rounded up once per clip. Failed and degraded clips are free. Review these rates when pricing changes.
-- To check usage against Sarvam, export `SARVAM_API_KEY` and run `LOOMY_USAGE_SMOKE=1 pnpm --filter @loomy/api exec vitest run src/runtime.test.ts -t "live usage"`. This uses temporary fixture accounts and makes a paid model call. It injects a failed receipt and recovery read to verify that the reply arrives and accounting recovers without a second model call.
-- Export the server-side `TAVILY_API_KEY` to enable [public web search](docs/web-search-options.md) for bots.
+Open [http://localhost:3000](http://localhost:3000), click **Get started**, and pick a test account (`Alice` or `Bob`). No API keys or external services are required.
 
-## Install and enable notifications
+### 2. Local Compose smoke stack (no credentials)
 
-Open Loomy over HTTPS or on localhost. Install it from the browser menu, or use **Share → Add to Home Screen** on iPhone or iPad (iOS 16.4 or later). On iOS, launch Loomy from the new icon before signing in. Choose **Profile → Settings → Notifications → Turn on notifications** and allow the prompt. Signing out removes this browser’s subscription. Other devices keep their own subscriptions.
+```sh
+bash deploy/smoke-local.sh
+docker compose -f deploy/compose.yaml down
+```
 
-Alerts open the bot conversation and omit chat content. Loomy sends them for questions, approvals, scheduled results, replies and failed or interrupted tasks. A focused chat can suppress the alert during a short delay. When offline, reopening a conversation shows a reconnect page. Private conversations are never cached by the service worker.
+### 3. Live provider configuration
 
-Fixture mode creates a local signing key under the Rivet storage directory. For other environments, set the API-only `LOOMY_VAPID_PRIVATE_KEY` as described in the [deployment guide](deploy/README.md). Without it, chat and installation still work.
+Copy [.env.example](.env.example) to an untracked `.env` (or store values in AWS Secrets Manager for production). Never commit credentials.
 
-To check end-to-end delivery locally, use `pnpm dev:fixture`, enable notifications, send `/approve Review this draft` and immediately switch away from the chat. Expect a generic approval alert. Open it to review the pending request, then turn notifications off. Keep the browser running when testing Chrome on macOS.
+| Mode / Capability | Variables |
+| --- | --- |
+| **Auth** (`fixture` \| `development` \| `oauth` \| `cognito`) | `LOOMY_AUTH_MODE`, `LOOMY_PUBLIC_ORIGIN`, Cognito or Supabase vars |
+| **Chat model** (`fixture` \| `sarvam` \| `bedrock`) | `LOOMY_MODEL_PROVIDER`, `LOOMY_BEDROCK_MODEL` or `SARVAM_API_KEY` |
+| **Voice dictation** (independent of chat model) | `SARVAM_DICTATION_API_KEY` |
+| **Web search** | `TAVILY_API_KEY` |
+| **Direct Google app OAuth** | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `GOOGLE_OAUTH_TOKEN_KEY` (32-byte base64) |
+| **Slack / GitHub / Notion / legacy Google** | `LOOMY_TOOL_PROVIDER=composio`, `COMPOSIO_API_KEY` |
+| **Browser** (`local` \| `agentcore`) | `LOOMY_BROWSER_PROVIDER`, `AWS_REGION`, `LOOMY_AGENTCORE_BROWSER_IDENTIFIER`, `LOOMY_ARTIFACTS_BUCKET` |
+| **Usage quotas** | `LOOMY_WEEKLY_TOKEN_LIMIT` (positive integer, `0`, or `unlimited`; default `4000000`), `LOOMY_DEFAULT_FREE_TOKENS` |
+| **Web Push** | `LOOMY_VAPID_PRIVATE_KEY` |
 
-## Tech stack
+#### Usage & dictation accounting notes
+- Rolling 7-day allowances are tracked per account across interactive chat, scheduled runs, and dictation (see **Profile → Settings → Usage**). Per-user overrides in DynamoDB (`weeklyTokenLimit`: positive integer, `0`, or `NULL` for unlimited) sync automatically to the owner's Rivet Actor.
+- Completed dictation clips count toward weekly usage using [Sarvam pay-as-you-go rates](https://docs.sarvam.ai/api/getting-started/pricing) (₹0.50/min converted at ₹13.50/M GLM 5.3 Flash input tokens, rounded up once per clip). Failed or degraded clips are not charged.
 
-- **Web** · Next.js, React, TypeScript, Tailwind CSS, and Streamdown
-- **Agent** · Rivet Actors, Pi Durable, Amazon Bedrock Nova Lite (or Sarvam GLM 5.3 Flash)
-- **Sign-in and tools** · AWS Cognito / DynamoDB (or local fixture / Supabase Auth), Playwright, AWS AgentCore Browser, direct Google OAuth and Composio adapters
-- **Deployment** · Docker Compose, Caddy, CloudFront HTTPS, and AWS
+---
 
-## What’s upcoming
+## Testing & Verification
 
-- Deployed checks for OAuth, browser recordings, and recovery after a host restart.
-- Slack and Discord channels.
+Run the full local suite from the repository root:
 
-[Implementation plan](PLAN.md) · [Deployment guide](deploy/README.md)
+```sh
+pnpm typecheck                       # TypeScript checks across all workspace packages
+pnpm lint                            # ESLint across workspaces
+pnpm test                            # Prototype (17), web, providers (26), API unit (103), validate-env (7)
+pnpm test:integration                # Rivet Actor integration & SIGKILL restart recovery tests
+pnpm build                           # Next.js 16 production build
+pnpm test:browser                    # Full Playwright E2E suite (43/43 tests)
+python3 -B deploy/prepare-env.test.py
+bash deploy/rollout.test.sh
+git diff --check
+```
+
+Optional live/env-gated checks:
+- **Native unattended cron:** `LOOMY_TEST_NATIVE_CRON=1 pnpm test:integration` (enabled in CI)
+- **Live AgentCore Browser smoke** (run inside the scoped EC2 `HostRole` container): `LOOMY_AGENTCORE_SMOKE=1 pnpm --filter @loomy/providers exec tsx src/agentcore-live.smoke.ts`
+- **Live Sarvam usage recovery:** `LOOMY_USAGE_SMOKE=1 pnpm --filter @loomy/api exec vitest run src/runtime.test.ts -t "live usage"`
+- **Production public smoke check:** `SMOKE_AUTH_MODE=cognito-google bash deploy/smoke-production.sh https://d20wvis3736tfa.cloudfront.net`
+
+---
+
+## Deployment & CI/CD
+
+Pushes to `main` automatically run [.github/workflows/ci.yml](.github/workflows/ci.yml):
+1. **`test` job:** lint, typecheck, unit tests, `validate-env` tests, production build, integration tests (`LOOMY_TEST_NATIVE_CRON=1`), and all 43 Playwright browser tests.
+2. **`stack` job:** `cfn-lint` (`infra/pilot.yaml`, `infra/deploy.yaml`), `prepare-env.test.py`, `rollout.test.sh`, Compose config checks, Caddy validation, and local Compose smoke.
+3. **`deploy` job:** assumes the scoped GitHub OIDC role (`deploy.yml`), invokes the SSM rollout document on EC2, renders Secrets Manager keys into `/run/loomy/deploy.env`, tags `:previous` rollback images, runs public smoke checks, and automatically rolls back on failure.
+4. **Missed-push recovery:** [.github/workflows/recover-main.yml](.github/workflows/recover-main.yml) checks `main` every 15 minutes and dispatches verification if GitHub missed a push event.
+
+See [deploy/README.md](deploy/README.md) for direct Google OAuth setup, manual bootstrap, backup/restore procedures, and recovery drills.
+
+---
+
+## Install & Enable Notifications (PWA)
+
+1. Open Loomy over HTTPS or `localhost`.
+2. Install from your browser menu (or **Share → Add to Home Screen** on iOS 16.4+, then launch from the new icon before signing in).
+3. Go to **Profile → Settings → Notifications → Turn on notifications**.
+
+Alerts omit message content and open the relevant bot conversation directly. Private chats are never cached by the service worker, and signing out removes only the current browser's subscription.
+
+To generate a VAPID private key for live environments:
+
+```sh
+pnpm --filter @loomy/api exec web-push generate-vapid-keys
+```
+
+Store only the private key as `LOOMY_VAPID_PRIVATE_KEY` in Secrets Manager (fixture mode generates a local key automatically).
+
+---
+
+## Documentation
+
+| Document | Purpose |
+| --- | --- |
+| [PLAN.md](PLAN.md) | Product architecture decisions and implementation phases |
+| [deploy/README.md](deploy/README.md) | Production deployment, direct Google OAuth, disk checks, backups & recovery |
+| [docs/live-acceptance.md](docs/live-acceptance.md) | Live verification ledger, fixes (`9bb2bf8`, `227b3c7`), and remaining interactive checks |
+| [docs/google-service-coverage.md](docs/google-service-coverage.md) | 15-app inventory, Workspace caveats, Photos Picker notes, excluded Google APIs |
+| [docs/backend-review-tasks.md](docs/backend-review-tasks.md) | Targeted backend regression checks |
+| [docs/runtime-gate.md](docs/runtime-gate.md) | RivetKit & Pi Durable runtime selection evidence |
+| [docs/web-search-options.md](docs/web-search-options.md) | Web search evaluation and Tavily integration notes |
+| [packages/providers/README.md](packages/providers/README.md) | Browser, AgentCore, and connected-account adapter runbook |
+
+---
+
+## Roadmap
+
+- Complete interactive OAuth consent and live write/read-back acceptance for the remaining 11 Google apps, Slack, and GitHub.
+- Verify interactive DCV takeover, spoken microphone dictation, and unattended cron wake inside a signed-in production session.
+- Slack and Discord chat channel adapters.
