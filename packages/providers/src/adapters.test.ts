@@ -136,7 +136,7 @@ test("C5: all 15 adapters execute real REST shapes, verify Meet read-back, enfor
         assert.equal(url.pathname, "/api/v3.1/tools/execute/proxy");
         seenUrls.push(`${body.method} ${body.endpoint}`);
         if (entry.app === "notion") {
-          assert.ok(Array.isArray(body.parameters) && body.parameters.some((p: { name: string; value: string }) => p.name === "Notion-Version" && p.value === "2022-06-28"));
+          assert.ok(Array.isArray(body.parameters) && body.parameters.some((p: { name: string; value: string; type?: string; in?: string }) => p.name === "Notion-Version" && p.value === "2022-06-28" && p.type === "header" && !("in" in p)));
         }
         if (revoked) return Response.json({ status: 401, data: { error: "revoked" } });
         if (entry.writeCap && body.endpoint.includes(entry.writeCap.expectUrl) && body.method === entry.writeCap.expectMethod) {

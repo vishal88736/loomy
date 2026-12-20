@@ -180,7 +180,7 @@ export class ComposioClient implements AccountBroker {
       endpoint: parsed.href,
       method,
       ...(body === undefined ? {} : { body }),
-      ...(headers ? { parameters: Object.entries(headers).map(([name, value]) => ({ name, value, in: "header" })) } : {}),
+      ...(headers ? { parameters: Object.entries(headers).map(([name, value]) => ({ name, value, type: "header" })) } : {}),
     };
     const result = await this.request<{ status?: number; data?: T }>("/tools/execute/proxy", "POST", payload);
     const name = APP_BY_ID.get(app)?.displayName ?? "Connected app";
